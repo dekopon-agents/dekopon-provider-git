@@ -1,0 +1,703 @@
+use std::cmp::Ordering;
+use std::rc::Rc;
+
+use gix_hash::ObjectId;
+use gix_imara_diff::{Algorithm, Diff, Hunk, InternedInput, sources::byte_lines};
+use gix_object::Kind;
+
+use crate::error::GitError;
+use crate::format::is_space;
+use crate::odb::Odb;
+use crate::pool::Pool;
+use crate::run::Out;
+
+const MODE_TYPE: u32 = 0o170_000;
+const MODE_TREE: u32 = 0o040_000;
+const MODE_GITLINK: u32 = 0o160_000;
+const FUNCNAME_CAP: usize = 80;
+const BINARY_PROBE: usize = 8_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Side {
+    mode: u32,
+    id: ObjectId,
+}
+
+struct Change {
+    path: Vec<u8>,
+    old: Option<Side>,
+    new: Option<Side>,
+}
+
+struct Options {
+    name_only: bool,
+    name_status: bool,
+    numstat: bool,
+    patch: bool,
+    context: u32,
+    full_index: bool,
+}
+
+/// Pathspecs, normalized: `dir` and `dir/` select everything under the directory, a file
+/// path selects the file, and an empty spec selects everything.
+struct Pathspec {
+    items: Vec<(Vec<u8>, bool)>,
+}
+
+impl Pathspec {
+    fn parse(args: &[String]) -> Result<Self, GitError> {
+        let mut items = Vec::with_capacity(args.len());
+        for arg in args {
+            if arg.starts_with(':') {
+                return Err(GitError::unsupported(format!(
+                    "error: git diff: pathspec magic '{arg}' is not supported by this provider; name files and directories relative to the repository root"
+                )));
+            }
+            if arg.contains(['*', '?', '[', '\\']) {
+                return Err(GitError::unsupported(format!(
+                    "error: git diff: glob pathspec '{arg}' is not supported by this provider; name files and directories relative to the repository root"
+                )));
+            }
+            let outside = || GitError::fatal(format!("{arg}: '{arg}' is outside repository"));
+            if arg.starts_with('/') {
+                return Err(outside());
+            }
+            let mut parts: Vec<&str> = Vec::new();
+            for part in arg.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        if parts.pop().is_none() {
+                            return Err(outside());
+                        }
+                    }
+                    part => parts.push(part),
+                }
+            }
+            let dir_only = !parts.is_empty()
+                && (arg.ends_with('/') || arg.ends_with("/.") || arg.ends_with("/.."));
+            items.push((parts.join("/").into_bytes(), dir_only));
+        }
+        Ok(Self { items })
+    }
+
+    fn everything(&self) -> bool {
+        self.items.is_empty() || self.items.iter().any(|(item, _)| item.is_empty())
+    }
+
+    fn under(path: &[u8], dir: &[u8]) -> bool {
+        path.len() > dir.len() && path.starts_with(dir) && path[dir.len()] == b'/'
+    }
+
+    fn file(&self, path: &[u8]) -> bool {
+        self.everything()
+            || self.items.iter().any(|(item, dir_only)| {
+                (!dir_only && path == item.as_slice()) || Self::under(path, item)
+            })
+    }
+
+    fn dir(&self, path: &[u8]) -> bool {
+        self.everything()
+            || self.items.iter().any(|(item, _)| {
+                path == item.as_slice() || Self::under(path, item) || Self::under(item, path)
+            })
+    }
+}
+
+fn refuse(arg: &str, hint: &str) -> GitError {
+    GitError::unsupported(format!(
+        "error: git diff: '{arg}' is not supported by this provider{hint}"
+    ))
+}
+
+pub(crate) fn diff<P: Pool>(
+    odb: &mut Odb<'_, P>,
+    args: &[String],
+    out: &mut Out,
+) -> Result<(), GitError> {
+    let mut options = Options {
+        name_only: false,
+        name_status: false,
+        numstat: false,
+        patch: false,
+        context: 3,
+        full_index: false,
+    };
+    let mut revs: Vec<&str> = Vec::new();
+    let mut paths: &[String] = &[];
+    let mut refused: Option<GitError> = None;
+    let mut refuse_once = |error: GitError| {
+        refused.get_or_insert(error);
+    };
+    for (at, arg) in args.iter().enumerate() {
+        if arg == "--" {
+            paths = &args[at + 1..];
+            break;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            revs.push(arg);
+            continue;
+        }
+        let unified = arg
+            .strip_prefix("--unified")
+            .and_then(|rest| {
+                if rest.is_empty() {
+                    Some("")
+                } else {
+                    rest.strip_prefix('=')
+                }
+            })
+            .or_else(|| arg.strip_prefix("-U"));
+        if let Some(value) = unified {
+            options.patch = true;
+            if !value.is_empty() {
+                match value.parse::<i64>() {
+                    Ok(lines) if lines >= 0 => {
+                        options.context = u32::try_from(lines).unwrap_or(u32::MAX);
+                    }
+                    Ok(_) => {
+                        refuse_once(GitError::unsupported(
+                            "error: --unified expects a non-negative integer",
+                        ));
+                    }
+                    Err(_) => {
+                        refuse_once(GitError::unsupported(
+                            "error: --unified expects a numerical value",
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
+        match arg.as_str() {
+            "--name-only" => options.name_only = true,
+            "--name-status" => options.name_status = true,
+            "--numstat" => options.numstat = true,
+            "-p" | "-u" | "--patch" => options.patch = true,
+            "--full-index" => options.full_index = true,
+            "--no-ext-diff" | "--no-textconv" | "--no-color" | "--color=never" | "--no-renames"
+            | "--no-pager" => {}
+            "--stat" => refuse_once(refuse(
+                arg,
+                " (it is a documented difference); use --numstat for per-file counts",
+            )),
+            _ if arg.starts_with("--stat=") => refuse_once(refuse(
+                arg,
+                " (it is a documented difference); use --numstat for per-file counts",
+            )),
+            _ => refuse_once(refuse(
+                arg,
+                "; it takes --name-only, --name-status, --numstat and -U<n>",
+            )),
+        }
+    }
+    let mut positive: Vec<ObjectId> = Vec::new();
+    let mut negative: Vec<ObjectId> = Vec::new();
+    for arg in &revs {
+        if arg.contains("...") {
+            refuse_once(refuse(
+                arg,
+                "; A...B (diff from the merge base) is not resolved. Use BASE HEAD",
+            ));
+            continue;
+        }
+        if let Some((left, right)) = arg.split_once("..") {
+            let left = if left.is_empty() { "HEAD" } else { left };
+            let right = if right.is_empty() { "HEAD" } else { right };
+            match (odb.resolve(left)?, odb.resolve(right)?) {
+                (Ok(left), Ok(right)) => {
+                    negative.push(left);
+                    positive.push(right);
+                }
+                _ => return Err(GitError::ambiguous(arg)),
+            }
+            continue;
+        }
+        let (list, spec) = match arg.strip_prefix('^') {
+            Some(rest) => (&mut negative, rest),
+            None => (&mut positive, *arg),
+        };
+        match odb.resolve(spec)? {
+            Ok(id) => list.push(id),
+            Err(miss) => return Err(miss.error(arg)),
+        }
+    }
+    if let Some(error) = refused {
+        return Err(error);
+    }
+    if options.name_only && options.name_status {
+        return Err(GitError::fatal(
+            "options '--name-only', '--name-status', '--check', and '-s' cannot be used together",
+        ));
+    }
+    let (old, new) = match (negative.as_slice(), positive.as_slice()) {
+        ([old], [new]) | ([], [old, new]) => (*old, *new),
+        ([], [] | [_]) => {
+            return Err(GitError::fatal("this operation must be run in a work tree"));
+        }
+        _ => {
+            return Err(refuse(
+                &revs.join(" "),
+                "; diff compares exactly two revisions, BASE HEAD or BASE..HEAD",
+            ));
+        }
+    };
+    let pathspec = Pathspec::parse(paths)?;
+    let old_tree = tree_of(odb, old)?;
+    let new_tree = tree_of(odb, new)?;
+    let mut changes = Vec::new();
+    let mut base = Vec::new();
+    walk(
+        odb,
+        Some(old_tree),
+        Some(new_tree),
+        &mut base,
+        &pathspec,
+        &mut changes,
+    )?;
+    if changes.is_empty() {
+        return Ok(());
+    }
+    if options.name_only || options.name_status {
+        for change in &changes {
+            if options.name_status {
+                let status = match (change.old, change.new) {
+                    (None, _) => "A",
+                    (_, None) => "D",
+                    (Some(old), Some(new)) if (old.mode ^ new.mode) & MODE_TYPE != 0 => "T",
+                    _ => "M",
+                };
+                out.put(format!("{status}\t").as_bytes())?;
+            }
+            out.put(&quote(&change.path))?;
+            out.put(b"\n")?;
+        }
+        return Ok(());
+    }
+    let patch = options.patch || !options.numstat;
+    if options.numstat {
+        for change in &changes {
+            let old = content(odb, change.old)?;
+            let new = content(odb, change.new)?;
+            if is_binary(&old) || is_binary(&new) {
+                out.put(b"-\t-\t")?;
+            } else {
+                let (added, deleted) = counts(&old, &new);
+                out.put(format!("{added}\t{deleted}\t").as_bytes())?;
+            }
+            out.put(&quote(&change.path))?;
+            out.put(b"\n")?;
+        }
+        if patch {
+            out.put(b"\n")?;
+        }
+    }
+    if patch {
+        let abbrev = if options.full_index {
+            40
+        } else {
+            odb.default_abbrev()?
+        };
+        for change in &changes {
+            match (change.old, change.new) {
+                (Some(old), Some(new)) if (old.mode ^ new.mode) & MODE_TYPE != 0 => {
+                    file_patch(odb, &change.path, Some(old), None, abbrev, &options, out)?;
+                    file_patch(odb, &change.path, None, Some(new), abbrev, &options, out)?;
+                }
+                (old, new) => file_patch(odb, &change.path, old, new, abbrev, &options, out)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The tree a revision names: a tree, or a commit's or tag's.
+fn tree_of<P: Pool>(odb: &mut Odb<'_, P>, id: ObjectId) -> Result<ObjectId, GitError> {
+    let Some((id, object)) = odb.peel_tags(id)? else {
+        return Err(GitError::fatal(format!("bad object {id}")));
+    };
+    match object.kind {
+        Kind::Tree => Ok(id),
+        Kind::Commit => odb
+            .commit(&id)?
+            .map(|commit| commit.tree)
+            .ok_or_else(|| GitError::fatal(format!("bad object {id}"))),
+        _ => Err(refuse(
+            &id.to_hex().to_string(),
+            "; diff compares two commits or trees, not blobs",
+        )),
+    }
+}
+
+/// git's `base_name_compare`: a tree sorts as if its name ended in `/`.
+fn tree_order(a: &(Vec<u8>, u32, ObjectId), b: &(Vec<u8>, u32, ObjectId)) -> Ordering {
+    let len = a.0.len().min(b.0.len());
+    match a.0[..len].cmp(&b.0[..len]) {
+        Ordering::Equal => {}
+        other => return other,
+    }
+    let next = |entry: &(Vec<u8>, u32, ObjectId)| match entry.0.get(len) {
+        Some(&byte) => byte,
+        None if entry.1 & MODE_TYPE == MODE_TREE => b'/',
+        None => 0,
+    };
+    next(a).cmp(&next(b))
+}
+
+fn walk<P: Pool>(
+    odb: &mut Odb<'_, P>,
+    old: Option<ObjectId>,
+    new: Option<ObjectId>,
+    base: &mut Vec<u8>,
+    pathspec: &Pathspec,
+    changes: &mut Vec<Change>,
+) -> Result<(), GitError> {
+    let old_entries = match old {
+        Some(id) => odb.tree(&id)?,
+        None => Vec::new(),
+    };
+    let new_entries = match new {
+        Some(id) => odb.tree(&id)?,
+        None => Vec::new(),
+    };
+    let (mut i, mut j) = (0, 0);
+    while i < old_entries.len() || j < new_entries.len() {
+        let order = match (old_entries.get(i), new_entries.get(j)) {
+            (Some(a), Some(b)) => tree_order(a, b),
+            (Some(_), None) => Ordering::Less,
+            (None, _) => Ordering::Greater,
+        };
+        let (a, b) = match order {
+            Ordering::Less => {
+                i += 1;
+                (Some(&old_entries[i - 1]), None)
+            }
+            Ordering::Greater => {
+                j += 1;
+                (None, Some(&new_entries[j - 1]))
+            }
+            Ordering::Equal => {
+                i += 1;
+                j += 1;
+                (Some(&old_entries[i - 1]), Some(&new_entries[j - 1]))
+            }
+        };
+        let entry = a.or(b).expect("one side is present");
+        let len = base.len();
+        base.extend_from_slice(&entry.0);
+        let is_tree = entry.1 & MODE_TYPE == MODE_TREE;
+        if is_tree {
+            let same = matches!((a, b), (Some(a), Some(b)) if a.2 == b.2);
+            if !same && pathspec.dir(base) {
+                base.push(b'/');
+                walk(odb, a.map(|e| e.2), b.map(|e| e.2), base, pathspec, changes)?;
+            }
+        } else {
+            let side = |entry: Option<&(Vec<u8>, u32, ObjectId)>| {
+                entry.map(|entry| Side {
+                    mode: entry.1,
+                    id: entry.2,
+                })
+            };
+            let (old, new) = (side(a), side(b));
+            if old != new && pathspec.file(base) {
+                changes.push(Change {
+                    path: base.clone(),
+                    old,
+                    new,
+                });
+            }
+        }
+        base.truncate(len);
+    }
+    Ok(())
+}
+
+fn content<P: Pool>(odb: &mut Odb<'_, P>, side: Option<Side>) -> Result<Rc<Vec<u8>>, GitError> {
+    match side {
+        None => Ok(Rc::new(Vec::new())),
+        Some(side) if side.mode & MODE_TYPE == MODE_GITLINK => Ok(Rc::new(
+            format!("Subproject commit {}\n", side.id).into_bytes(),
+        )),
+        Some(side) => odb.blob(&side.id),
+    }
+}
+
+fn is_binary(data: &[u8]) -> bool {
+    data[..data.len().min(BINARY_PROBE)].contains(&0)
+}
+
+fn line_diff<'a>(old: &'a [u8], new: &'a [u8]) -> (InternedInput<&'a [u8]>, Vec<Hunk>) {
+    let input = InternedInput::new(byte_lines(old), byte_lines(new));
+    let mut diff = Diff::compute(Algorithm::Myers, &input);
+    diff.postprocess_lines(&input);
+    let hunks = diff.hunks().collect();
+    (input, hunks)
+}
+
+fn counts(old: &[u8], new: &[u8]) -> (u32, u32) {
+    let (_, hunks) = line_diff(old, new);
+    hunks.iter().fold((0, 0), |(added, deleted), hunk| {
+        (
+            added + hunk.after.len() as u32,
+            deleted + hunk.before.len() as u32,
+        )
+    })
+}
+
+/// git's `quote_c_style`, with `core.quotePath` at its default.
+fn quote_into(name: &[u8], out: &mut Vec<u8>) {
+    for &byte in name {
+        match byte {
+            0x07 => out.extend_from_slice(b"\\a"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            0x0b => out.extend_from_slice(b"\\v"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            byte if !(0x20..0x7f).contains(&byte) => {
+                out.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+            }
+            byte => out.push(byte),
+        }
+    }
+}
+
+fn needs_quote(name: &[u8]) -> bool {
+    name.iter()
+        .any(|&byte| !(0x20..0x7f).contains(&byte) || byte == b'"' || byte == b'\\')
+}
+
+fn quote(name: &[u8]) -> Vec<u8> {
+    quote_two(b"", name)
+}
+
+/// git's `quote_two`: the prefix goes inside the quotes when the name needs them.
+fn quote_two(prefix: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(prefix.len() + name.len() + 2);
+    if needs_quote(name) {
+        out.push(b'"');
+        quote_into(prefix, &mut out);
+        quote_into(name, &mut out);
+        out.push(b'"');
+    } else {
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(name);
+    }
+    out
+}
+
+fn file_patch<P: Pool>(
+    odb: &mut Odb<'_, P>,
+    path: &[u8],
+    old: Option<Side>,
+    new: Option<Side>,
+    abbrev: usize,
+    options: &Options,
+    out: &mut Out,
+) -> Result<(), GitError> {
+    let a_one = quote_two(b"a/", path);
+    let b_two = quote_two(b"b/", path);
+    let mut header = Vec::new();
+    header.extend_from_slice(b"diff --git ");
+    header.extend_from_slice(&a_one);
+    header.push(b' ');
+    header.extend_from_slice(&b_two);
+    header.push(b'\n');
+    let null = ObjectId::null(gix_hash::Kind::Sha1);
+    let old_id = old.map_or(null, |side| side.id);
+    let new_id = new.map_or(null, |side| side.id);
+    let mut must_show = false;
+    match (old, new) {
+        (None, Some(new)) => {
+            header.extend_from_slice(format!("new file mode {:06o}\n", new.mode).as_bytes());
+            must_show = true;
+        }
+        (Some(old), None) => {
+            header.extend_from_slice(format!("deleted file mode {:06o}\n", old.mode).as_bytes());
+            must_show = true;
+        }
+        (Some(old), Some(new)) if old.mode != new.mode => {
+            header.extend_from_slice(
+                format!("old mode {:06o}\nnew mode {:06o}\n", old.mode, new.mode).as_bytes(),
+            );
+            must_show = true;
+        }
+        _ => {}
+    }
+    if old_id != new_id {
+        let short = |odb: &mut Odb<'_, P>, id: &ObjectId| odb.abbrev(id, abbrev);
+        let from = short(odb, &old_id)?;
+        let to = short(odb, &new_id)?;
+        header.extend_from_slice(format!("index {from}..{to}").as_bytes());
+        let old_mode = old.map_or(0, |side| side.mode);
+        let new_mode = new.map_or(0, |side| side.mode);
+        if old_mode == new_mode {
+            header.extend_from_slice(format!(" {old_mode:06o}").as_bytes());
+        }
+        header.push(b'\n');
+    }
+    let label = |side: Option<Side>, label: &[u8]| -> Vec<u8> {
+        if side.is_some() {
+            label.to_vec()
+        } else {
+            b"/dev/null".to_vec()
+        }
+    };
+    let old_label = label(old, &a_one);
+    let new_label = label(new, &b_two);
+    let old_data = content(odb, old)?;
+    let new_data = content(odb, new)?;
+    if is_binary(&old_data) || is_binary(&new_data) {
+        if old_id == new_id {
+            if must_show {
+                out.put(&header)?;
+            }
+            return Ok(());
+        }
+        out.put(&header)?;
+        out.put(b"Binary files ")?;
+        out.put(&old_label)?;
+        out.put(b" and ")?;
+        out.put(&new_label)?;
+        out.put(b" differ\n")?;
+        return Ok(());
+    }
+    if must_show {
+        out.put(&header)?;
+        header.clear();
+    }
+    let mut labels = Vec::new();
+    for (sign, label) in [(b"--- ", &old_label), (b"+++ ", &new_label)] {
+        labels.extend_from_slice(sign);
+        labels.extend_from_slice(label);
+        if label.contains(&b' ') {
+            labels.push(b'\t');
+        }
+        labels.push(b'\n');
+    }
+    unified(
+        &old_data,
+        &new_data,
+        options.context,
+        &mut |hunk_start: bool, bytes: &[u8]| {
+            if hunk_start && (!header.is_empty() || !labels.is_empty()) {
+                out.put(&header)?;
+                out.put(&labels)?;
+                header.clear();
+                labels.clear();
+            }
+            out.put(bytes)
+        },
+    )
+}
+
+fn funcname(line: &[u8]) -> Option<&[u8]> {
+    let first = *line.first()?;
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
+        return None;
+    }
+    let mut name = &line[..line.len().min(FUNCNAME_CAP)];
+    while name.last().is_some_and(|&byte| is_space(byte)) {
+        name = &name[..name.len() - 1];
+    }
+    let tail = name
+        .iter()
+        .rev()
+        .take(4)
+        .take_while(|&&byte| byte & 0xC0 == 0x80)
+        .count();
+    if let Some(&lead) = name.len().checked_sub(tail + 1).map(|at| &name[at]) {
+        let need = match lead {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        if lead >= 0xC0 && tail + 1 < need {
+            name = &name[..name.len() - tail - 1];
+        }
+    }
+    Some(name)
+}
+
+/// Receives the unified diff's bytes; `true` marks the start of a hunk.
+type Emit<'a> = dyn FnMut(bool, &[u8]) -> Result<(), GitError> + 'a;
+
+/// git's unified diff of two texts: Myers with the indent heuristic, `context` lines around
+/// each change, hunks merged when at most twice the context apart, git's default funcname.
+fn unified(old: &[u8], new: &[u8], context: u32, emit: &mut Emit<'_>) -> Result<(), GitError> {
+    let (input, hunks) = line_diff(old, new);
+    let line = |token: gix_imara_diff::Token| -> &[u8] { input.interner[token] };
+    let range = |start: u32, len: u32| match len {
+        0 => format!("{start},0"),
+        1 => format!("{}", start + 1),
+        n => format!("{},{n}", start + 1),
+    };
+    let total = input.before.len() as u32;
+    let mut text = Vec::new();
+    let put = |prefix: u8, body: &[u8], text: &mut Vec<u8>| {
+        text.push(prefix);
+        text.extend_from_slice(body);
+        if !body.ends_with(b"\n") {
+            text.extend_from_slice(b"\n\\ No newline at end of file\n");
+        }
+    };
+    let mut i = 0;
+    while i < hunks.len() {
+        let mut j = i;
+        while j + 1 < hunks.len()
+            && hunks[j + 1].before.start - hunks[j].before.end <= context.saturating_mul(2)
+        {
+            j += 1;
+        }
+        let before_start = hunks[i].before.start.saturating_sub(context);
+        let after_start = hunks[i].after.start - (hunks[i].before.start - before_start);
+        let before_end = hunks[j].before.end.saturating_add(context).min(total);
+        let after_end = hunks[j].after.end + (before_end - hunks[j].before.end);
+        text.clear();
+        text.extend_from_slice(
+            format!(
+                "@@ -{} +{} @@",
+                range(before_start, before_end - before_start),
+                range(after_start, after_end - after_start)
+            )
+            .as_bytes(),
+        );
+        if let Some(name) = input.before[..before_start as usize]
+            .iter()
+            .rev()
+            .find_map(|&token| funcname(line(token)))
+        {
+            text.push(b' ');
+            text.extend_from_slice(name);
+        }
+        text.push(b'\n');
+        emit(true, &text)?;
+        text.clear();
+        let mut at = before_start;
+        for hunk in &hunks[i..=j] {
+            for &token in &input.before[at as usize..hunk.before.start as usize] {
+                put(b' ', line(token), &mut text);
+            }
+            for &token in &input.before[hunk.before.start as usize..hunk.before.end as usize] {
+                put(b'-', line(token), &mut text);
+            }
+            for &token in &input.after[hunk.after.start as usize..hunk.after.end as usize] {
+                put(b'+', line(token), &mut text);
+            }
+            at = hunk.before.end;
+            emit(false, &text)?;
+            text.clear();
+        }
+        for &token in &input.before[at as usize..before_end as usize] {
+            put(b' ', line(token), &mut text);
+        }
+        emit(false, &text)?;
+        i = j + 1;
+    }
+    Ok(())
+}

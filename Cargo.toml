@@ -1,0 +1,54 @@
+[workspace]
+
+[package]
+name = "dekopon-git-provider"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+license = "MIT OR Apache-2.0"
+description = "Read-only git over a bare repository in the conversation's workspace, for Dekopon"
+repository = "https://github.com/dekopon-agents/dekopon-provider-git"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The SDK's storage workspace imports are on dekopon main only after fs-core-storage releases;
+# until then the SDK, testkit and broker host are pinned to that commit.
+dekopon-provider-sdk = { git = "https://github.com/dekopon-agents/dekopon", rev = "dee551161d758792f5facccb7ea5eb00eab7c216" }
+clap = { version = "=4.6.6", features = ["derive"] }
+schemars = "=1.2.2"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.157"
+# gix component crates at the versions gix 0.90.0 resolves, as the 11-21 study pinned them;
+# high-level gix is bound to std::fs paths.
+gix-hash = { version = "=0.28.1", default-features = false, features = ["sha1"] }
+gix-object = { version = "=0.66.1", default-features = false }
+gix-pack = { version = "=0.77.0", default-features = false, features = ["sha1"] }
+gix-imara-diff = { version = "=0.3.3", default-features = false }
+gix-zlib = { version = "=0.4.0", default-features = false }
+
+[dev-dependencies]
+dekopon-provider-sdk-testkit = { git = "https://github.com/dekopon-agents/dekopon", rev = "dee551161d758792f5facccb7ea5eb00eab7c216" }
+dekopon-broker-host = { git = "https://github.com/dekopon-agents/dekopon", rev = "dee551161d758792f5facccb7ea5eb00eab7c216" }
+
+[lints.rust]
+# `deny`, not `forbid`: wit-bindgen's export glue is `unsafe` by construction and expands in this
+# crate, so `src/lib.rs` allows it on exactly the generated module. No handwritten `unsafe`.
+unsafe_code = "deny"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = 3
+panic = "abort"
+strip = "symbols"

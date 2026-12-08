@@ -1,0 +1,228 @@
+use gix_hash::ObjectId;
+use gix_object::Kind;
+
+use crate::error::GitError;
+use crate::odb::Odb;
+use crate::pool::Pool;
+
+/// Why a revision did not resolve, in the terms native git reports it.
+pub(crate) enum Miss {
+    /// Neither a revision nor (in a bare repository) a path: "ambiguous argument".
+    Unknown,
+    /// `REV:PATH` whose `REV` does not resolve: "invalid object name".
+    InvalidName(String),
+    /// `REV:PATH` whose path is not in the tree.
+    NoPath { rev: String, path: String },
+    /// `REV:./PATH`, relative to a working tree a bare repository does not have.
+    Relative,
+}
+
+impl Miss {
+    pub(crate) fn error(self, arg: &str) -> GitError {
+        match self {
+            Self::Unknown => GitError::ambiguous(arg),
+            Self::InvalidName(rev) => GitError::fatal(format!("invalid object name '{rev}'.")),
+            Self::NoPath { rev, path } => {
+                GitError::fatal(format!("path '{path}' does not exist in '{rev}'"))
+            }
+            Self::Relative => {
+                GitError::fatal("relative path syntax can't be used outside working tree")
+            }
+        }
+    }
+}
+
+pub(crate) type Resolution = Result<ObjectId, Miss>;
+
+const MIN_HEX: usize = 4;
+
+impl<P: Pool> Odb<'_, P> {
+    /// git's revision syntax: `REV`, `REV:PATH`, and the suffixes `~N`, `^N`, `^{TYPE}`, `^{}`
+    /// on refs, `@`, `HEAD`, full and unique abbreviated ids.
+    pub(crate) fn resolve(&mut self, spec: &str) -> Result<Resolution, GitError> {
+        if spec.starts_with(':') {
+            return Ok(Err(Miss::Unknown));
+        }
+        if let Some(colon) = path_colon(spec) {
+            let (rev, path) = (&spec[..colon], &spec[colon + 1..]);
+            let Ok(id) = self.revision(rev)? else {
+                return Ok(Err(Miss::InvalidName(rev.to_owned())));
+            };
+            if path == "." || path == ".." || path.starts_with("./") || path.starts_with("../") {
+                return Ok(Err(Miss::Relative));
+            }
+            let miss = || Miss::NoPath {
+                rev: rev.to_owned(),
+                path: path.to_owned(),
+            };
+            let Some(tree) = self.peel(id, Kind::Tree)? else {
+                return Ok(Err(miss()));
+            };
+            if path.is_empty() {
+                return Ok(Ok(tree));
+            }
+            return Ok(self
+                .tree_entry(tree, path.as_bytes())?
+                .map(|(_, id)| id)
+                .ok_or_else(miss));
+        }
+        self.revision(spec)
+    }
+
+    /// A revision without `:PATH`.
+    pub(crate) fn revision(&mut self, spec: &str) -> Result<Resolution, GitError> {
+        let split = spec.find(['^', '~']).unwrap_or(spec.len());
+        let (base, mut rest) = spec.split_at(split);
+        let Some(mut id) = self.base(base)? else {
+            return Ok(Err(Miss::Unknown));
+        };
+        while !rest.is_empty() {
+            let (op, tail) = rest.split_at(1);
+            if op == "^" && tail.starts_with('{') {
+                let Some(close) = tail.find('}') else {
+                    return Ok(Err(Miss::Unknown));
+                };
+                let peeled = match &tail[1..close] {
+                    "" => self.peel_tags(id)?.map(|(id, _)| id),
+                    "commit" => self.peel(id, Kind::Commit)?,
+                    "tree" => self.peel(id, Kind::Tree)?,
+                    "blob" => self.peel(id, Kind::Blob)?,
+                    "tag" => self
+                        .find(&id)?
+                        .filter(|object| object.kind == Kind::Tag)
+                        .map(|_| id),
+                    "object" => self.find(&id)?.map(|_| id),
+                    _ => None,
+                };
+                let Some(peeled) = peeled else {
+                    return Ok(Err(Miss::Unknown));
+                };
+                id = peeled;
+                rest = &tail[close + 1..];
+                continue;
+            }
+            let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+            let count = if digits == 0 {
+                1
+            } else {
+                match tail[..digits].parse::<usize>() {
+                    Ok(count) => count,
+                    Err(_) => return Ok(Err(Miss::Unknown)),
+                }
+            };
+            rest = &tail[digits..];
+            let Some(commit) = self.peel(id, Kind::Commit)? else {
+                return Ok(Err(Miss::Unknown));
+            };
+            id = commit;
+            if op == "^" {
+                if count == 0 {
+                    continue;
+                }
+                let parents = self.commit(&id)?.map(|commit| commit.parents);
+                match parents.and_then(|parents| parents.get(count - 1).copied()) {
+                    Some(parent) => id = parent,
+                    None => return Ok(Err(Miss::Unknown)),
+                }
+            } else {
+                for _ in 0..count {
+                    let parent = self
+                        .commit(&id)?
+                        .and_then(|commit| commit.parents.first().copied());
+                    match parent {
+                        Some(parent) => id = parent,
+                        None => return Ok(Err(Miss::Unknown)),
+                    }
+                }
+            }
+        }
+        Ok(Ok(id))
+    }
+
+    fn base(&mut self, base: &str) -> Result<Option<ObjectId>, GitError> {
+        if base.is_empty() || base.contains("@{") {
+            return Ok(None);
+        }
+        let all_hex = base.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if base.len() == 40 && all_hex {
+            return Ok(ObjectId::from_hex(base.as_bytes()).ok());
+        }
+        if let Some(id) = self.dwim_ref(base)? {
+            return Ok(Some(id));
+        }
+        if all_hex && base.len() >= MIN_HEX && base.len() < 40 {
+            return self.by_prefix(&base.to_ascii_lowercase());
+        }
+        Ok(None)
+    }
+
+    /// Peels tags, and a commit to its tree when a tree is wanted, until `kind`.
+    pub(crate) fn peel(&mut self, id: ObjectId, kind: Kind) -> Result<Option<ObjectId>, GitError> {
+        let Some((id, object)) = self.peel_tags(id)? else {
+            return Ok(None);
+        };
+        if object.kind == kind {
+            return Ok(Some(id));
+        }
+        if object.kind == Kind::Commit && kind == Kind::Tree {
+            let Some(tree) = self.commit(&id)?.map(|commit| commit.tree) else {
+                return Ok(None);
+            };
+            return Ok(self.find(&tree)?.map(|_| tree));
+        }
+        Ok(None)
+    }
+
+    /// git's `get_tree_entry`: `dir/` names the directory, `file/` names nothing.
+    pub(crate) fn tree_entry(
+        &mut self,
+        tree: ObjectId,
+        name: &[u8],
+    ) -> Result<Option<(u32, ObjectId)>, GitError> {
+        let mut tree = tree;
+        let mut name = name;
+        'level: loop {
+            for (entry, mode, id) in self.tree(&tree)? {
+                let len = entry.len();
+                if len > name.len() {
+                    continue;
+                }
+                match name[..len].cmp(&entry) {
+                    std::cmp::Ordering::Greater => continue,
+                    std::cmp::Ordering::Less => break,
+                    std::cmp::Ordering::Equal => {}
+                }
+                if len == name.len() {
+                    return Ok(Some((mode, id)));
+                }
+                if name[len] != b'/' {
+                    continue;
+                }
+                if mode & 0o170_000 != 0o040_000 {
+                    break;
+                }
+                if len + 1 == name.len() {
+                    return Ok(Some((mode, id)));
+                }
+                tree = id;
+                name = &name[len + 1..];
+                continue 'level;
+            }
+            return Ok(None);
+        }
+    }
+}
+
+/// The first `:` outside `{...}`, which splits `REV:PATH`.
+fn path_colon(spec: &str) -> Option<usize> {
+    let mut depth = 0_usize;
+    for (at, byte) in spec.bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' if depth > 0 => depth -= 1,
+            b':' if depth == 0 => return Some(at),
+            _ => {}
+        }
+    }
+    None
+}
