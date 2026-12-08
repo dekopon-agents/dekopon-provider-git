@@ -867,6 +867,8 @@ fn stats_count_every_range_read() {
 
 /// The study's sweep: `diff c~1 c` for the last 500 first-parent, non-merge commits of main at
 /// 20cc387a, and `log v0.9.0..main`, on a full staged clone named by `GIT_PROVIDER_SWEEP_REPO`.
+/// The study's one exception, 8a5a41bb, is a 4,456,069-byte diff its 4 MiB output cap refused;
+/// under this provider's 8 MiB output cap it is byte-identical, so all 500 must match.
 #[test]
 #[ignore = "needs a staged dekopon clone in GIT_PROVIDER_SWEEP_REPO"]
 fn study_sweep() {
