@@ -979,5 +979,5 @@ fn study_sweep() {
         }
     }
     println!("24 blobs byte-identical; the most one show read: {blob_bytes} bytes");
-    assert_eq!(identical + refusals.len(), commits.len());
+    assert_eq!(identical, commits.len());
 }
