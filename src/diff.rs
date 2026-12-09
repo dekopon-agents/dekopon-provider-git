@@ -9,7 +9,8 @@ use crate::error::GitError;
 use crate::format::is_space;
 use crate::odb::Odb;
 use crate::pool::Pool;
-use crate::run::Out;
+use crate::revs::is_parent_shorthand;
+use crate::run::{Out, SHORTHAND};
 
 const MODE_TYPE: u32 = 0o170_000;
 const MODE_TREE: u32 = 0o040_000;
@@ -38,8 +39,6 @@ struct Options {
     full_index: bool,
 }
 
-/// Pathspecs, normalized: `dir` and `dir/` select everything under the directory, a file
-/// path selects the file, and an empty spec selects everything.
 struct Pathspec {
     items: Vec<(Vec<u8>, bool)>,
 }
@@ -48,6 +47,11 @@ impl Pathspec {
     fn parse(args: &[String]) -> Result<Self, GitError> {
         let mut items = Vec::with_capacity(args.len());
         for arg in args {
+            if arg.is_empty() {
+                return Err(GitError::fatal(
+                    "empty string is not a valid pathspec. please use . instead if you meant to match all paths",
+                ));
+            }
             if arg.starts_with(':') {
                 return Err(GitError::unsupported(format!(
                     "error: git diff: pathspec magic '{arg}' is not supported by this provider; name files and directories relative to the repository root"
@@ -139,33 +143,27 @@ pub(crate) fn diff<P: Pool>(
             continue;
         }
         let unified = arg
-            .strip_prefix("--unified")
-            .and_then(|rest| {
-                if rest.is_empty() {
-                    Some("")
-                } else {
-                    rest.strip_prefix('=')
-                }
-            })
+            .strip_prefix("--unified=")
             .or_else(|| arg.strip_prefix("-U"));
         if let Some(value) = unified {
+            if value.is_empty() {
+                refuse_once(refuse(
+                    arg,
+                    "; give the context lines, as -U<n> or --unified=<n>",
+                ));
+                continue;
+            }
             options.patch = true;
-            if !value.is_empty() {
-                match value.parse::<i64>() {
-                    Ok(lines) if lines >= 0 => {
-                        options.context = u32::try_from(lines).unwrap_or(u32::MAX);
-                    }
-                    Ok(_) => {
-                        refuse_once(GitError::unsupported(
-                            "error: --unified expects a non-negative integer",
-                        ));
-                    }
-                    Err(_) => {
-                        refuse_once(GitError::unsupported(
-                            "error: --unified expects a numerical value",
-                        ));
-                    }
+            match value.parse::<i64>() {
+                Ok(lines) if lines >= 0 => {
+                    options.context = u32::try_from(lines).unwrap_or(u32::MAX);
                 }
+                Ok(_) => refuse_once(GitError::unsupported(
+                    "error: --unified expects a non-negative integer",
+                )),
+                Err(_) => refuse_once(GitError::unsupported(
+                    "error: --unified expects a numerical value",
+                )),
             }
             continue;
         }
@@ -173,10 +171,8 @@ pub(crate) fn diff<P: Pool>(
             "--name-only" => options.name_only = true,
             "--name-status" => options.name_status = true,
             "--numstat" => options.numstat = true,
-            "-p" | "-u" | "--patch" => options.patch = true,
             "--full-index" => options.full_index = true,
-            "--no-ext-diff" | "--no-textconv" | "--no-color" | "--color=never" | "--no-renames"
-            | "--no-pager" => {}
+            "--no-ext-diff" | "--no-textconv" | "--no-color" | "--no-renames" => {}
             "--stat" => refuse_once(refuse(
                 arg,
                 " (it is a documented difference); use --numstat for per-file counts",
@@ -187,7 +183,7 @@ pub(crate) fn diff<P: Pool>(
             )),
             _ => refuse_once(refuse(
                 arg,
-                "; it takes --name-only, --name-status, --numstat and -U<n>",
+                "; it takes --name-only, --name-status, --numstat, -U<n>, --full-index and the no-op --no-ext-diff, --no-textconv, --no-color and --no-renames",
             )),
         }
     }
@@ -211,6 +207,10 @@ pub(crate) fn diff<P: Pool>(
                 }
                 _ => return Err(GitError::ambiguous(arg)),
             }
+            continue;
+        }
+        if is_parent_shorthand(arg) {
+            refuse_once(refuse(arg, SHORTHAND));
             continue;
         }
         let (list, spec) = match arg.strip_prefix('^') {
@@ -282,7 +282,7 @@ pub(crate) fn diff<P: Pool>(
             if is_binary(&old) || is_binary(&new) {
                 out.put(b"-\t-\t")?;
             } else {
-                let (added, deleted) = counts(&old, &new);
+                let (added, deleted) = counts(&old, &new, options.context);
                 out.put(format!("{added}\t{deleted}\t").as_bytes())?;
             }
             out.put(&quote(&change.path))?;
@@ -311,7 +311,6 @@ pub(crate) fn diff<P: Pool>(
     Ok(())
 }
 
-/// The tree a revision names: a tree, or a commit's or tag's.
 fn tree_of<P: Pool>(odb: &mut Odb<'_, P>, id: ObjectId) -> Result<ObjectId, GitError> {
     let Some((id, object)) = odb.peel_tags(id)? else {
         return Err(GitError::fatal(format!("bad object {id}")));
@@ -329,7 +328,6 @@ fn tree_of<P: Pool>(odb: &mut Odb<'_, P>, id: ObjectId) -> Result<ObjectId, GitE
     }
 }
 
-/// git's `base_name_compare`: a tree sorts as if its name ended in `/`.
 fn tree_order(a: &(Vec<u8>, u32, ObjectId), b: &(Vec<u8>, u32, ObjectId)) -> Ordering {
     let len = a.0.len().min(b.0.len());
     match a.0[..len].cmp(&b.0[..len]) {
@@ -435,7 +433,30 @@ fn line_diff<'a>(old: &'a [u8], new: &'a [u8]) -> (InternedInput<&'a [u8]>, Vec<
     (input, hunks)
 }
 
-fn counts(old: &[u8], new: &[u8]) -> (u32, u32) {
+// git's xdi_diff trims the common tail at zero context, which moves where equivalent hunks land.
+fn trim_common_tail<'a>(old: &'a [u8], new: &'a [u8], context: u32) -> (&'a [u8], &'a [u8]) {
+    const BLOCK: usize = 1024;
+    if context > 0 {
+        return (old, new);
+    }
+    let smaller = old.len().min(new.len());
+    let mut trimmed = 0;
+    while trimmed + BLOCK <= smaller
+        && old[old.len() - trimmed - BLOCK..old.len() - trimmed]
+            == new[new.len() - trimmed - BLOCK..new.len() - trimmed]
+    {
+        trimmed += BLOCK;
+    }
+    let recovered = old[old.len() - trimmed..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map_or(trimmed, |at| at + 1);
+    let cut = trimmed - recovered;
+    (&old[..old.len() - cut], &new[..new.len() - cut])
+}
+
+fn counts(old: &[u8], new: &[u8], context: u32) -> (u32, u32) {
+    let (old, new) = trim_common_tail(old, new, context);
     let (_, hunks) = line_diff(old, new);
     hunks.iter().fold((0, 0), |(added, deleted), hunk| {
         (
@@ -445,7 +466,6 @@ fn counts(old: &[u8], new: &[u8]) -> (u32, u32) {
     })
 }
 
-/// git's `quote_c_style`, with `core.quotePath` at its default.
 fn quote_into(name: &[u8], out: &mut Vec<u8>) {
     for &byte in name {
         match byte {
@@ -475,7 +495,6 @@ fn quote(name: &[u8]) -> Vec<u8> {
     quote_two(b"", name)
 }
 
-/// git's `quote_two`: the prefix goes inside the quotes when the name needs them.
 fn quote_two(prefix: &[u8], name: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(prefix.len() + name.len() + 2);
     if needs_quote(name) {
@@ -624,12 +643,10 @@ fn funcname(line: &[u8]) -> Option<&[u8]> {
     Some(name)
 }
 
-/// Receives the unified diff's bytes; `true` marks the start of a hunk.
 type Emit<'a> = dyn FnMut(bool, &[u8]) -> Result<(), GitError> + 'a;
 
-/// git's unified diff of two texts: Myers with the indent heuristic, `context` lines around
-/// each change, hunks merged when at most twice the context apart, git's default funcname.
 fn unified(old: &[u8], new: &[u8], context: u32, emit: &mut Emit<'_>) -> Result<(), GitError> {
+    let (old, new) = trim_common_tail(old, new, context);
     let (input, hunks) = line_diff(old, new);
     let line = |token: gix_imara_diff::Token| -> &[u8] { input.interner[token] };
     let range = |start: u32, len: u32| match len {

@@ -25,15 +25,12 @@ pub use odb::OBJECT_CAP;
 pub use pool::{CALL_LIMIT, Pool, READ_LIMIT, Stats};
 pub use run::OUTPUT_CAP;
 
-/// The most piped stdin `git.hash` takes.
 pub const HASH_CAP: usize = 16 * 1024 * 1024;
 
 pub struct GitProvider;
 
-/// `git rev-parse`, `log`, `show REV:PATH` and `diff` over a bare repository in the workspace.
 pub struct Read;
 
-/// `git hash-object --stdin`, with no workspace.
 pub struct Hash;
 
 impl Provider for GitProvider {
@@ -103,21 +100,18 @@ mod export {
     dekopon_provider_sdk::export!(super::GitProvider);
 }
 
-/// What one `git.read` call printed, how it failed, and what it took from the workspace.
 pub struct Outcome {
     pub stdout: Vec<u8>,
     pub error: Option<GitError>,
     pub stats: Stats,
 }
 
-/// The git blob id of `data`.
 #[must_use]
 pub fn hash(data: &[u8]) -> String {
     gix_object::compute_hash(gix_hash::Kind::Sha1, gix_object::Kind::Blob, data)
         .map_or_else(|_| String::new(), |id| id.to_hex().to_string())
 }
 
-/// Runs `git -C repository argv...`, where `argv[0]` is rev-parse, log, show or diff.
 pub fn git<P: Pool>(pool: &P, repository: Option<&str>, argv: &[&str]) -> Outcome {
     let Some((command, args)) = argv.split_first() else {
         return failed(GitError::fatal("no git command"));
@@ -145,7 +139,6 @@ fn failed(error: GitError) -> Outcome {
     }
 }
 
-/// Runs one `git.read` input against a pool.
 pub fn read<P: Pool>(pool: &P, input: &ReadInput) -> Outcome {
     let shown = input.repository.as_deref().unwrap_or(".");
     let gitdir = match gitdir(input.repository.as_deref()) {
@@ -173,7 +166,6 @@ pub fn read<P: Pool>(pool: &P, input: &ReadInput) -> Outcome {
     }
 }
 
-/// The repository's directory in the pool: relative, without `..`.
 fn gitdir(repository: Option<&str>) -> Result<String, GitError> {
     let Some(repository) = repository else {
         return Ok(String::new());

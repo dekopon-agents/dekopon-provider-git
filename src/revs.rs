@@ -5,15 +5,10 @@ use crate::error::GitError;
 use crate::odb::Odb;
 use crate::pool::Pool;
 
-/// Why a revision did not resolve, in the terms native git reports it.
 pub(crate) enum Miss {
-    /// Neither a revision nor (in a bare repository) a path: "ambiguous argument".
     Unknown,
-    /// `REV:PATH` whose `REV` does not resolve: "invalid object name".
     InvalidName(String),
-    /// `REV:PATH` whose path is not in the tree.
     NoPath { rev: String, path: String },
-    /// `REV:./PATH`, relative to a working tree a bare repository does not have.
     Relative,
 }
 
@@ -34,11 +29,18 @@ impl Miss {
 
 pub(crate) type Resolution = Result<ObjectId, Miss>;
 
+pub(crate) fn is_parent_shorthand(arg: &str) -> bool {
+    if arg.ends_with("^@") || arg.ends_with("^!") {
+        return true;
+    }
+    arg.split_once("^-").is_some_and(|(_, count)| {
+        count.is_empty() || count.parse::<u32>().is_ok_and(|count| count >= 1)
+    })
+}
+
 const MIN_HEX: usize = 4;
 
 impl<P: Pool> Odb<'_, P> {
-    /// git's revision syntax: `REV`, `REV:PATH`, and the suffixes `~N`, `^N`, `^{TYPE}`, `^{}`
-    /// on refs, `@`, `HEAD`, full and unique abbreviated ids.
     pub(crate) fn resolve(&mut self, spec: &str) -> Result<Resolution, GitError> {
         if spec.starts_with(':') {
             return Ok(Err(Miss::Unknown));
@@ -69,7 +71,6 @@ impl<P: Pool> Odb<'_, P> {
         self.revision(spec)
     }
 
-    /// A revision without `:PATH`.
     pub(crate) fn revision(&mut self, spec: &str) -> Result<Resolution, GitError> {
         let split = spec.find(['^', '~']).unwrap_or(spec.len());
         let (base, mut rest) = spec.split_at(split);
@@ -77,8 +78,12 @@ impl<P: Pool> Odb<'_, P> {
             return Ok(Err(Miss::Unknown));
         };
         while !rest.is_empty() {
-            let (op, tail) = rest.split_at(1);
-            if op == "^" && tail.starts_with('{') {
+            let (parent, tail) = match (rest.strip_prefix('^'), rest.strip_prefix('~')) {
+                (Some(tail), _) => (true, tail),
+                (None, Some(tail)) => (false, tail),
+                (None, None) => return Ok(Err(Miss::Unknown)),
+            };
+            if parent && tail.starts_with('{') {
                 let Some(close) = tail.find('}') else {
                     return Ok(Err(Miss::Unknown));
                 };
@@ -115,7 +120,7 @@ impl<P: Pool> Odb<'_, P> {
                 return Ok(Err(Miss::Unknown));
             };
             id = commit;
-            if op == "^" {
+            if parent {
                 if count == 0 {
                     continue;
                 }
@@ -156,7 +161,6 @@ impl<P: Pool> Odb<'_, P> {
         Ok(None)
     }
 
-    /// Peels tags, and a commit to its tree when a tree is wanted, until `kind`.
     pub(crate) fn peel(&mut self, id: ObjectId, kind: Kind) -> Result<Option<ObjectId>, GitError> {
         let Some((id, object)) = self.peel_tags(id)? else {
             return Ok(None);
@@ -173,7 +177,6 @@ impl<P: Pool> Odb<'_, P> {
         Ok(None)
     }
 
-    /// git's `get_tree_entry`: `dir/` names the directory, `file/` names nothing.
     pub(crate) fn tree_entry(
         &mut self,
         tree: ObjectId,
@@ -213,7 +216,6 @@ impl<P: Pool> Odb<'_, P> {
     }
 }
 
-/// The first `:` outside `{...}`, which splits `REV:PATH`.
 fn path_colon(spec: &str) -> Option<usize> {
     let mut depth = 0_usize;
     for (at, byte) in spec.bytes().enumerate() {

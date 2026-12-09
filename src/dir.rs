@@ -11,8 +11,6 @@ use crate::pool::Pool;
 const READ_CALL_BYTES: u32 = 256 * 1024;
 const LIST_ENTRIES: usize = 1_024;
 
-/// A host directory read as the workspace's path rules read a pool, for running the provider
-/// natively: tests and the proof of concept.
 pub struct Dir {
     root: PathBuf,
 }

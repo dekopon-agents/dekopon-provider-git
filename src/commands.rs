@@ -54,6 +54,14 @@ pub(crate) fn propose(git: Git, _stdin_piped: bool) -> Result<Proposal<GitProvid
     };
     let mut parts: Vec<String> = git.directory;
     parts.extend(git.git_dir);
+    if let Some(part) = parts
+        .iter()
+        .find(|part| part.starts_with('/') || part.split('/').any(|part| part == ".."))
+    {
+        return Err(Usage::new(format!(
+            "git: repository path '{part}' is refused; -C and --git-dir are relative to the workspace root, with no leading '/' and no '..'"
+        )));
+    }
     let repository = (!parts.is_empty()).then(|| parts.join("/"));
     Ok(Proposal::to::<Read>(ReadInput {
         repository,

@@ -8,11 +8,8 @@ use gix_pack::data::entry::Header;
 use crate::error::GitError;
 use crate::pool::{Io, Pool, READ_LIMIT};
 
-/// The largest object this provider decodes; native git has no such cap.
 pub const OBJECT_CAP: u64 = 8 * 1024 * 1024;
-/// Read-ahead past an entry grows from nothing while reads run sequentially through a pack (a
-/// commit walk) and drops back on a seek (a delta chain), so scattered reads cost only their
-/// own bytes.
+// Read-ahead grows only on sequential reads: fixed read-ahead pushed scattered blob reads past the 16 MiB budget.
 const AHEAD_MIN: u64 = 4 * 1024;
 const AHEAD_MAX: u64 = 64 * 1024;
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -40,7 +37,6 @@ struct Pack<F> {
 
 const WINDOWS: usize = 4;
 
-/// A parsed commit: what log and revision syntax need.
 #[derive(Clone)]
 pub(crate) struct Commit {
     pub(crate) tree: ObjectId,
@@ -49,8 +45,6 @@ pub(crate) struct Commit {
     pub(crate) raw: Rc<Vec<u8>>,
 }
 
-/// The object database and refs of one bare repository, read through the workspace with
-/// index-directed range reads.
 pub(crate) struct Odb<'a, P: Pool> {
     pub(crate) io: Io<'a, P>,
     head: Vec<u8>,
@@ -67,7 +61,6 @@ fn corrupt(what: impl std::fmt::Display) -> GitError {
 }
 
 impl<'a, P: Pool> Odb<'a, P> {
-    /// Opens the repository at `gitdir`, failing as native git does when there is none.
     pub(crate) fn open(io: Io<'a, P>, shown: &str) -> Result<Self, GitError> {
         let Some(head) = io.read_file("HEAD")? else {
             return Err(match io.stat("")? {
@@ -178,7 +171,6 @@ impl<'a, P: Pool> Odb<'a, P> {
         }
     }
 
-    /// The object, or native git's "bad object" when it is missing.
     pub(crate) fn object(&mut self, id: &oid) -> Result<Object, GitError> {
         self.find(id)?
             .ok_or_else(|| GitError::fatal(format!("bad object {id}")))
@@ -324,7 +316,6 @@ impl<'a, P: Pool> Odb<'a, P> {
         }))
     }
 
-    /// The loose object names under `objects/<fan>`, listed once per invocation.
     fn loose_names(&mut self, fan: &str) -> Result<&[String], GitError> {
         if self.loose_dirs.is_none() {
             let dirs = self
@@ -355,7 +346,6 @@ impl<'a, P: Pool> Odb<'a, P> {
         Ok(names.as_deref().unwrap_or_default())
     }
 
-    /// git's automatic abbreviation length: from the packed object count, at least 7.
     pub(crate) fn default_abbrev(&mut self) -> Result<usize, GitError> {
         self.packs()?;
         let count: u64 = self
@@ -369,11 +359,9 @@ impl<'a, P: Pool> Odb<'a, P> {
         } else {
             64 - count.leading_zeros() as usize - 1
         };
-        Ok((msb + 2).div_ceil(2).max(7))
+        Ok((msb + 1).div_ceil(2).max(7))
     }
 
-    /// git's `find_unique_abbrev`: the shortest prefix of at least `len` hex digits that no
-    /// other object in the repository shares.
     pub(crate) fn abbrev(&mut self, id: &oid, len: usize) -> Result<String, GitError> {
         let hex = id.to_hex().to_string();
         if len >= hex.len() || len == 0 {
@@ -436,8 +424,6 @@ impl<'a, P: Pool> Odb<'a, P> {
         Ok(hex[..cur.min(hex.len())].to_owned())
     }
 
-    /// Ids in every pack and loose directory starting with `prefix`; more than one is
-    /// ambiguous.
     pub(crate) fn by_prefix(&mut self, hex: &str) -> Result<Option<ObjectId>, GitError> {
         let Ok(prefix) = gix_hash::Prefix::from_hex(hex) else {
             return Ok(None);
@@ -487,8 +473,7 @@ impl<'a, P: Pool> Odb<'a, P> {
         Ok(self.packed_refs.get_or_insert_default())
     }
 
-    /// Resolves a full ref name, following symbolic refs. Only names that pass
-    /// [`refname_ok`] are read, so the path stays inside the repository.
+    // Only names that pass refname_ok are opened, so a symbolic ref cannot leave the repository.
     fn read_ref(&mut self, name: &str, depth: u32) -> Result<Option<ObjectId>, GitError> {
         if depth > MAX_REF_DEPTH || !refname_ok(name) {
             return Ok(None);
@@ -517,8 +502,6 @@ impl<'a, P: Pool> Odb<'a, P> {
         Ok(None)
     }
 
-    /// git's ref lookup rules for a short name: `NAME`, `refs/NAME`, `refs/tags/NAME`,
-    /// `refs/heads/NAME`, `refs/remotes/NAME`, `refs/remotes/NAME/HEAD`.
     pub(crate) fn dwim_ref(&mut self, name: &str) -> Result<Option<ObjectId>, GitError> {
         let name = if name == "@" { "HEAD" } else { name };
         if name.is_empty() {
@@ -585,7 +568,6 @@ impl<'a, P: Pool> Odb<'a, P> {
         }))
     }
 
-    /// Follows tags until something that is not a tag.
     pub(crate) fn peel_tags(
         &mut self,
         mut id: ObjectId,
@@ -605,7 +587,6 @@ impl<'a, P: Pool> Odb<'a, P> {
         Err(corrupt("tags nest too deeply"))
     }
 
-    /// The entries of a tree as (name, mode, id), in the tree's order.
     pub(crate) fn tree(&mut self, id: &oid) -> Result<Vec<(Vec<u8>, u32, ObjectId)>, GitError> {
         let object = self
             .find(id)?
@@ -643,7 +624,6 @@ impl<'a, P: Pool> Odb<'a, P> {
     }
 }
 
-/// Seconds since the epoch from a raw `name <email> seconds tz` signature.
 pub(crate) fn signature_time(signature: &[u8]) -> i64 {
     let after = signature
         .iter()
@@ -656,8 +636,6 @@ pub(crate) fn signature_time(signature: &[u8]) -> i64 {
         .unwrap_or(0)
 }
 
-/// git's `check_refname_format`, as far as reading a loose ref needs: no component is empty,
-/// `.` or `..` or starts with `.`, none ends with `.lock`, and no byte git forbids appears.
 pub(crate) fn refname_ok(name: &str) -> bool {
     if name.is_empty() || name.ends_with('/') || name.ends_with('.') || name.contains("@{") {
         return false;
@@ -716,7 +694,6 @@ fn delta_size(delta: &[u8], at: &mut usize) -> Result<u64, GitError> {
     }
 }
 
-/// git's delta format: base and result sizes, then copy-from-base and insert instructions.
 fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, GitError> {
     let mut at = 0;
     let base_size = delta_size(delta, &mut at)?;

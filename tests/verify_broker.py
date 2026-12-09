@@ -371,10 +371,14 @@ def main():
             latencies.append(elapsed)
             elapsed, _ = check(broker, source, at, ["log", "--format=%H %s", f"{BASE}..{HEAD}"])
             print(f"log base..head: {elapsed * 1000:.0f} ms")
-            for path in ["crates/dekopon-gatewayd/src/session.rs", "crates/dekopon-model/src/http.rs",
-                         "crates/dekopon-model-token-governor/src/metering.rs"]:
+            blobs = 0
+            for path in native(source, ["diff", "--name-only", BASE, HEAD])[0].decode().split():
                 for rev in [BASE, HEAD]:
-                    check(broker, source, at, ["show", f"{rev}:{path}"])
+                    if native(source, ["cat-file", "-e", f"{rev}:{path}"])[1] == 0:
+                        check(broker, source, at, ["show", f"{rev}:{path}"])
+                        blobs += 1
+            assert blobs == 24, blobs
+            print(f"show: {blobs} base and head blobs byte-identical")
             for argv in [
                 ["diff", *STUDY, BASE, HEAD, "--", "crates/dekopon-model/"],
                 ["diff", *STUDY, BASE, HEAD, "--", "crates/dekopon-gateway"],
@@ -382,6 +386,10 @@ def main():
                 ["diff", "--name-status", f"{BASE}..{HEAD}"],
                 ["diff", "-U0", BASE, HEAD, "--", "crates/dekopon-model/src/http.rs"],
                 ["diff", BASE, HEAD, "crates/dekopon-model/src/http.rs"],
+                ["diff", *STUDY, "-U0", BASE, HEAD],
+                ["diff", "-U0", "--numstat", BASE, HEAD],
+                ["rev-parse", "HEAD~1x"],
+                ["diff", BASE, HEAD, "--", ""],
                 ["log", "--oneline", "-n", "3", HEAD],
             ]:
                 check(broker, source, at, argv)

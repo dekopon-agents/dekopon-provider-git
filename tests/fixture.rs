@@ -369,6 +369,13 @@ fn log_matches_native() {
     refused(repo, &["log", "--", "crates"], 129, "pathspec");
     refused(repo, &["log", "--stat"], 129, "--stat");
     refused(repo, &["log", "--format=%ar"], 129, "%ar");
+    refused(repo, &["log", "--no-pager"], 129, "--no-pager");
+    refused(
+        repo,
+        &["show", "--no-pager", &format!("{HEAD}:Cargo.toml")],
+        129,
+        "--no-pager",
+    );
 }
 
 #[test]
@@ -423,12 +430,10 @@ fn diff_flags_match_native() {
         vec!["-U0"],
         vec!["-U10"],
         vec!["--unified=1"],
-        vec!["--unified"],
-        vec!["-U"],
         vec!["-U1", "-U5"],
         vec!["--numstat", "-U0"],
         vec!["-U0", "--numstat"],
-        vec!["--numstat", "--patch"],
+        vec!["--numstat", "-U3"],
         vec!["--name-only", "--numstat"],
         vec!["--numstat", "--name-only"],
         vec!["--name-status", "-U0"],
@@ -487,6 +492,29 @@ fn diff_refusals_name_the_form() {
     );
     refused(repo, &["diff", "--bogus", BASE, HEAD], 129, "--bogus");
     refused(repo, &["diff", "-z", BASE, HEAD], 129, "-z");
+    for flag in [
+        "-p",
+        "-u",
+        "--patch",
+        "--color",
+        "--color=never",
+        "--no-pager",
+        "-U",
+        "--unified",
+        "--unified=",
+    ] {
+        refused(repo, &["diff", flag, BASE, HEAD], 129, &format!("'{flag}'"));
+    }
+    refused(
+        repo,
+        &["diff", &format!("{BASE}:{path}"), &format!("{HEAD}:{path}")],
+        129,
+        "not blobs",
+    );
+    let got = same(repo, &["diff", BASE, HEAD, "--", ""]);
+    let native_stderr = native(repo, &["diff", BASE, HEAD, "--", ""]).stderr;
+    assert_eq!(format!("{}\n", message(&got)), native_stderr);
+    same(repo, &["diff", BASE, HEAD, "--", "crates", ""]);
     refused(repo, &["diff", &format!("{BASE}...{HEAD}")], 129, "...");
     refused(
         repo,
@@ -494,6 +522,55 @@ fn diff_refusals_name_the_form() {
         129,
         "two revisions",
     );
+}
+
+#[test]
+fn malformed_revisions_fail_as_native() {
+    let repo = pr976();
+    let path = "crates/dekopon-model/src/http.rs";
+    for spec in [
+        "HEAD~1x",
+        "HEAD^x",
+        "HEAD~1foo",
+        "HEAD^{commit}garbage",
+        "HEAD^{nope}",
+        "HEAD~1\u{e9}",
+        "HEAD^\u{e9}",
+        "HEAD~~x",
+        "HEAD^-x",
+        "HEAD^{tree}~1",
+    ] {
+        same(repo, &["rev-parse", spec]);
+        same(repo, &["rev-parse", "--verify", spec]);
+        same(repo, &["log", "--format=%H", spec]);
+        same(repo, &["diff", spec, HEAD]);
+        same(repo, &["show", &format!("{spec}:{path}")]);
+    }
+    same(
+        repo,
+        &[
+            "rev-parse",
+            "HEAD~",
+            "HEAD^",
+            "HEAD~0",
+            "HEAD^0",
+            "HEAD~2^1~1",
+        ],
+    );
+}
+
+#[test]
+fn parent_shorthands_are_refused_by_name() {
+    let repo = pr976();
+    same(repo, &["rev-parse", "HEAD^@"]);
+    for spec in ["HEAD^!", "HEAD^-", "HEAD^-1"] {
+        refused(repo, &["rev-parse", spec], 129, spec);
+    }
+    for spec in ["HEAD^@", "HEAD^!", "HEAD^-", "HEAD^-2", "^HEAD^@"] {
+        refused(repo, &["log", spec], 129, spec);
+        refused(repo, &["diff", spec], 129, spec);
+        refused(repo, &["show", spec], 129, spec);
+    }
 }
 
 #[test]
@@ -634,12 +711,23 @@ const X_RS_OLD: &[u8] = b"use std::fmt;\n\nfn helper(value: u32) -> u32 {\n    v
 const X_RS_NEW: &[u8] = b"use std::fmt;\n\nfn helper(value: u32) -> u32 {\n    value + 2\n}\n\npub fn a_function_with_a_very_long_name_that_goes_past_the_eighty_byte_funcname_cap\xc3\xa9(x: u32) {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 40;\n    let e = 5;\n    let f = 6;\n    println!(\"{a}{b}{c}{d}{e}{f}{x}\");\n}\n\n\tfn tabbed() { }\n";
 
 /// A repository whose two commits change files in every way a diff prints differently.
+fn slide(run: usize) -> Vec<u8> {
+    let mut text = b"start\n".to_vec();
+    text.extend(b"x\n".repeat(run));
+    text.extend(b"end\n");
+    for line in 0..300 {
+        text.extend(format!("filler {line}\n").into_bytes());
+    }
+    text
+}
+
 fn synthetic() -> &'static (PathBuf, String, String) {
     static REPO: OnceLock<(PathBuf, String, String)> = OnceLock::new();
     REPO.get_or_init(|| {
         let repo = bare("synthetic.git");
         let gitlink_old = "1111111111111111111111111111111111111111";
         let gitlink_new = "2222222222222222222222222222222222222222";
+        let (slide_old, slide_new) = (slide(1000), slide(1001));
         let old = [
             file("a.txt", b"one\ntwo\nthree\n"),
             file("mode.sh", b"echo hi\n"),
@@ -658,6 +746,7 @@ fn synthetic() -> &'static (PathBuf, String, String) {
             file("grows", b""),
             entry("module", "160000", gitlink_old.as_bytes()),
             file("binary-mode", b"\0bin"),
+            file("slide.txt", &slide_old),
         ];
         let new = [
             file("a.txt", b"one\n2\nthree\nfour\n"),
@@ -677,6 +766,7 @@ fn synthetic() -> &'static (PathBuf, String, String) {
             file("grows", b"now\nhas\nlines\n"),
             entry("module", "160000", gitlink_new.as_bytes()),
             entry("binary-mode", "100755", b"\0bin"),
+            file("slide.txt", &slide_new),
         ];
         let old_tree = tree(&repo, &old, "");
         let new_tree = tree(&repo, &new, "");
@@ -754,6 +844,65 @@ fn synthetic_diffs_match_native() {
                 path,
             ],
         );
+    }
+}
+
+#[test]
+fn zero_context_trims_the_common_tail_as_native() {
+    let (repo, first, second) = synthetic();
+    let (first, second) = (first.as_str(), second.as_str());
+    let got = same(repo, &["diff", "-U0", first, second, "--", "slide.txt"]);
+    let text = String::from_utf8_lossy(&got.stdout);
+    assert!(text.contains("@@ -39,0 +40 @@ x\n"), "{text}");
+    let wider = same(repo, &["diff", "-U1", first, second, "--", "slide.txt"]);
+    assert!(String::from_utf8_lossy(&wider.stdout).contains("@@ -1001,2 +1001,3 @@ x\n"));
+    same(
+        repo,
+        &["diff", "-U0", "--numstat", "--no-renames", first, second],
+    );
+    same(
+        repo,
+        &["diff", "--unified=0", second, first, "--", "slide.txt"],
+    );
+}
+
+fn counted(objects: usize) -> PathBuf {
+    let repo = bare(&format!("abbrev-{objects}.git"));
+    let mut stream = String::new();
+    let data = |stream: &mut String, text: &str| {
+        stream.push_str(&format!("data {}\n{text}\n", text.len()));
+    };
+    for blob in 0..objects - 6 {
+        stream.push_str("blob\n");
+        data(&mut stream, &format!("filler {blob}\n"));
+    }
+    for (round, when) in [(1, 1_700_000_000), (2, 1_700_000_100)] {
+        stream.push_str(&format!(
+            "commit refs/heads/main\ncommitter A <a@example.com> {when} +0000\n"
+        ));
+        data(&mut stream, &format!("round {round}\n"));
+        stream.push_str("M 100644 inline a.txt\n");
+        data(&mut stream, &format!("{round}\n"));
+    }
+    piped(&repo, &["fast-import", "--quiet"], stream.as_bytes(), &[]);
+    let count = native(&repo, &["count-objects", "-v"]);
+    let in_pack = String::from_utf8(count.stdout).unwrap();
+    assert!(
+        in_pack.contains(&format!("in-pack: {objects}\n")),
+        "{in_pack}"
+    );
+    repo
+}
+
+#[test]
+fn default_abbreviation_matches_native_at_band_edges() {
+    for (objects, digits) in [(8_191, 7), (8_192, 7), (16_383, 7), (16_384, 8)] {
+        let repo = counted(objects);
+        let got = same(&repo, &["rev-parse", "--short", "HEAD"]);
+        assert_eq!(got.stdout.len(), digits + 1, "{objects} objects");
+        same(&repo, &["log", "--oneline"]);
+        same(&repo, &["log", "--format=%h %t %p"]);
+        same(&repo, &["diff", "HEAD~1", "HEAD"]);
     }
 }
 
@@ -893,6 +1042,7 @@ fn study_sweep() {
         pr.stats.calls,
         pr.stats.reads
     );
+    let mut zero_context = 0;
     let mut identical = 0;
     let mut refusals = Vec::new();
     let mut worst = (0_u64, 0_u32, String::new());
@@ -907,6 +1057,18 @@ fn study_sweep() {
         if got.stats.read_bytes > worst.0 {
             worst = (got.stats.read_bytes, got.stats.calls, commit.clone());
         }
+        for flags in [&["-U0"][..], &["-U0", "--numstat"]] {
+            let mut args = study(flags);
+            args.extend([parent.clone(), commit.clone()]);
+            let args = refs(&args);
+            let got = run(&repo, &args);
+            assert!(got.error.is_none(), "{commit} {flags:?}: {:?}", got.error);
+            assert!(
+                got.stdout == native(&repo, &args).stdout,
+                "{commit} {flags:?}: provider output differs from native"
+            );
+        }
+        zero_context += 1;
         match &got.error {
             None if got.stdout == expected.stdout => identical += 1,
             None => panic!("{commit}: provider output differs from native"),
@@ -918,6 +1080,10 @@ fn study_sweep() {
         }
     }
     println!("sweep: {identical} of {} byte-identical", commits.len());
+    println!(
+        "sweep -U0 and -U0 --numstat: {zero_context} of {} byte-identical",
+        commits.len()
+    );
     println!(
         "most read: {} bytes in {} calls, {}",
         worst.0, worst.1, worst.2

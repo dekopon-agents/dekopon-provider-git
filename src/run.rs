@@ -7,12 +7,11 @@ use crate::error::GitError;
 use crate::format::{self, DateStyle, Field, Pretty};
 use crate::odb::{Commit, Odb};
 use crate::pool::Pool;
-use crate::revs::Miss;
+use crate::revs::{Miss, is_parent_shorthand};
 
-/// The most a command prints; native git has no such cap.
 pub const OUTPUT_CAP: usize = 8 * 1024 * 1024;
 
-/// Standard output, held until the command finishes so a refusal writes nothing.
+// Held until the command finishes so a refusal writes nothing.
 pub(crate) struct Out {
     pub(crate) bytes: Vec<u8>,
 }
@@ -34,13 +33,15 @@ impl Out {
     }
 }
 
+pub(crate) const SHORTHAND: &str =
+    "; REV^@, REV^! and REV^-N are not expanded. Name the revisions, as BASE HEAD or BASE..HEAD";
+
 fn refuse(command: &str, arg: &str, hint: &str) -> GitError {
     GitError::unsupported(format!(
         "error: git {command}: '{arg}' is not supported by this provider{hint}"
     ))
 }
 
-/// Parses `-n N`, `-nN`, `-N` and `--max-count[=]N`; `None` when `arg` is not one.
 fn count_option(arg: &str, next: Option<&String>) -> Option<(Option<String>, usize)> {
     if let Some(value) = arg.strip_prefix("--max-count=") {
         return Some((Some(value.to_owned()), 0));
@@ -145,8 +146,12 @@ pub(crate) fn rev_parse<P: Pool>(
             out.put(format!("{arg}\n").as_bytes())?;
             return Err(GitError::ambiguous(arg));
         }
-        if spec.ends_with("^!") || spec.ends_with("^-") {
-            return Err(refuse("rev-parse", arg, ""));
+        if is_parent_shorthand(spec) {
+            return Err(refuse(
+                "rev-parse",
+                arg,
+                "; REV^! and REV^-N are not expanded. Name the revisions",
+            ));
         }
         match odb.resolve(spec)? {
             Ok(id) => {
@@ -187,7 +192,7 @@ pub(crate) fn show<P: Pool>(
     let mut specs = Vec::new();
     for arg in args {
         match arg.as_str() {
-            "--no-color" | "--no-pager" | "--no-ext-diff" | "--no-textconv" => {}
+            "--no-color" | "--no-ext-diff" | "--no-textconv" => {}
             "--" => {
                 return Err(refuse(
                     "show",
@@ -210,6 +215,9 @@ pub(crate) fn show<P: Pool>(
     }
     let mut objects = Vec::with_capacity(specs.len());
     for spec in &specs {
+        if is_parent_shorthand(spec) {
+            return Err(refuse("show", spec, SHORTHAND));
+        }
         let id = odb.resolve(spec)?.map_err(|miss| miss.error(spec))?;
         let object = odb.object(&id)?;
         match object.kind {
@@ -249,7 +257,6 @@ pub(crate) fn show<P: Pool>(
 const SEEN: u8 = 1;
 const UNINTERESTING: u8 = 2;
 const ADDED: u8 = 4;
-/// git's `SLOP`: how many extra uninteresting commits the walk reads before it stops.
 const SLOP: u32 = 5;
 
 struct Walk<'o, 'a, P: Pool> {
@@ -291,7 +298,6 @@ impl<P: Pool> Walk<'_, '_, P> {
         list.insert(at, id);
     }
 
-    /// git's `mark_parents_uninteresting`: only through commits already parsed.
     fn mark_parents_uninteresting(&mut self, id: ObjectId) {
         let mut pending: Vec<ObjectId> = self
             .commits
@@ -309,7 +315,6 @@ impl<P: Pool> Walk<'_, '_, P> {
         }
     }
 
-    /// git's `process_parents`.
     fn process_parents(&mut self, id: ObjectId, list: &mut Vec<ObjectId>) -> Result<(), GitError> {
         if self.flag(&id) & ADDED != 0 {
             return Ok(());
@@ -356,8 +361,6 @@ impl<P: Pool> Walk<'_, '_, P> {
         list.iter().all(|id| self.flag(id) & UNINTERESTING != 0)
     }
 
-    /// git's `limit_list`, which reads until five uninteresting commits past the last
-    /// interesting one.
     fn limit(&mut self, mut list: Vec<ObjectId>) -> Result<Vec<ObjectId>, GitError> {
         let mut slop = SLOP;
         let mut date = i64::MAX;
@@ -451,7 +454,6 @@ pub(crate) fn log<P: Pool>(
             "--pretty" => options.pretty = Pretty::Medium,
             "--no-color"
             | "--no-decorate"
-            | "--no-pager"
             | "--no-show-signature"
             | "--no-mailmap"
             | "--no-use-mailmap"
@@ -506,6 +508,9 @@ pub(crate) fn log<P: Pool>(
             start.push((left_commit, false));
             start.push((right_commit, true));
             continue;
+        }
+        if is_parent_shorthand(arg) {
+            return Err(refuse("log", arg, SHORTHAND));
         }
         let (positive, spec) = arg
             .strip_prefix('^')

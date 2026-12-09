@@ -1,15 +1,12 @@
 use crate::error::GitError;
 
-/// git's `isspace`: space, tab, newline and carriage return only.
 pub(crate) const fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
 }
 
-/// A parsed commit: its header fields and message, from the raw object.
 pub(crate) struct Fields<'a> {
     pub(crate) author: &'a [u8],
     pub(crate) committer: &'a [u8],
-    /// Everything after the blank line that ends the header.
     pub(crate) message: &'a [u8],
 }
 
@@ -38,7 +35,6 @@ pub(crate) fn fields(raw: &[u8]) -> Fields<'_> {
     }
 }
 
-/// git's `split_ident_line`: name, email, seconds and timezone.
 pub(crate) struct Ident<'a> {
     pub(crate) name: &'a [u8],
     pub(crate) email: &'a [u8],
@@ -205,7 +201,6 @@ fn tz_text(tz: i32) -> String {
     format!("{}{:04}", if tz < 0 { '-' } else { '+' }, tz.abs())
 }
 
-/// One line of `message` with its terminating newline, as git's `get_one_line`.
 fn one_line(message: &[u8]) -> usize {
     message
         .iter()
@@ -213,7 +208,6 @@ fn one_line(message: &[u8]) -> usize {
         .map_or(message.len(), |at| at + 1)
 }
 
-/// The line's length without trailing whitespace, and whether nothing is left.
 fn trimmed(line: &[u8]) -> (usize, bool) {
     let mut len = line.len();
     while len > 0 && is_space(line[len - 1]) {
@@ -232,7 +226,6 @@ pub(crate) fn skip_blank_lines(mut message: &[u8]) -> &[u8] {
     }
 }
 
-/// git's `format_subject`: the first paragraph, its lines trimmed and joined by `separator`.
 pub(crate) fn subject<'a>(mut message: &'a [u8], separator: &[u8], out: &mut Vec<u8>) -> &'a [u8] {
     let mut first = true;
     loop {
@@ -251,7 +244,6 @@ pub(crate) fn subject<'a>(mut message: &'a [u8], separator: &[u8], out: &mut Vec
     }
 }
 
-/// The named formats `git log --pretty` takes, and user formats.
 #[derive(Clone)]
 pub(crate) enum Pretty {
     Oneline,
@@ -259,11 +251,7 @@ pub(crate) enum Pretty {
     Medium,
     Full,
     Fuller,
-    /// `format:` separates commits; `tformat:` terminates each.
-    User {
-        format: Vec<u8>,
-        terminator: bool,
-    },
+    User { format: Vec<u8>, terminator: bool },
 }
 
 impl Pretty {
@@ -299,8 +287,6 @@ impl Pretty {
         })
     }
 
-    /// Whether each commit's text is followed by a newline (`true`) or commits are separated
-    /// by one (`false`).
     pub(crate) const fn terminates(&self) -> bool {
         match self {
             Self::Oneline => true,
@@ -324,7 +310,6 @@ impl Pretty {
     }
 }
 
-/// What a user-format placeholder prints.
 #[derive(Clone, Copy)]
 pub(crate) enum Field {
     Literal(u8),
@@ -342,12 +327,9 @@ pub(crate) enum Field {
     Body,
     Raw,
     Newline,
-    /// Not a placeholder: native git prints the `%` and what follows.
     Verbatim,
 }
 
-/// The placeholder after a `%`: its byte length and field. Placeholders git has and this
-/// provider does not print are refused rather than printed wrong.
 pub(crate) fn placeholder(rest: &[u8]) -> Result<(usize, Field), GitError> {
     let refuse = |name: &[u8]| {
         Err(GitError::unsupported(format!(
@@ -402,9 +384,6 @@ pub(crate) fn placeholder(rest: &[u8]) -> Result<(usize, Field), GitError> {
     Ok((1, field))
 }
 
-/// Appends `line` indented by four spaces, with tabs expanded to every eighth column as
-/// git's `strbuf_add_tabexpand` does; it stops aligning at a control character or invalid
-/// UTF-8.
 pub(crate) fn indent_line(line: &[u8], expand: bool, out: &mut Vec<u8>) {
     out.extend_from_slice(b"    ");
     if !expand {
@@ -447,8 +426,6 @@ fn display_width(text: &[u8]) -> Option<usize> {
     Some(width)
 }
 
-/// git's `pp_remainder`: the message's lines, trailing whitespace trimmed, each indented; the
-/// short format stops at the first blank line.
 pub(crate) fn remainder(message: &[u8], stop_at_blank: bool, expand: bool, out: &mut Vec<u8>) {
     let mut message = message;
     let mut first = true;

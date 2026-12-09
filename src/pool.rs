@@ -7,17 +7,11 @@ use dekopon_provider_sdk::provider::{Storage, Workspace};
 
 use crate::error::GitError;
 
-/// The broker's default per-invocation workspace read budget (`maxReadBytesPerInvocation`).
 pub const READ_LIMIT: u64 = 16 * 1024 * 1024;
-/// The broker's default per-invocation workspace call budget (`maxHostCallsPerInvocation`).
 pub const CALL_LIMIT: u32 = 4_096;
-/// The broker's default cap on one `read-at` (`maxReadBytesPerCall`).
 const READ_CALL_BYTES: u64 = 256 * 1024;
 const LIST_ENTRIES: u32 = 1_024;
 
-/// The workspace calls the provider makes: `open`, `stat`, `list` and a file's `read-at` and
-/// `stat`. Implemented for the broker's `Storage<Workspace>`; tests implement it over a
-/// directory.
 pub trait Pool {
     type File;
     fn open(&self, path: &str) -> Result<Self::File, StorageError>;
@@ -51,20 +45,14 @@ impl Pool for Storage<Workspace> {
     }
 }
 
-/// What one invocation took from the workspace.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Stats {
-    /// Bytes returned by every `read-at`.
     pub read_bytes: u64,
-    /// Every workspace call: `open`, `stat`, `list`, `read-at`.
     pub calls: u32,
-    /// The `read-at` calls among them.
     pub reads: u32,
 }
 
-/// Budgeted access to one repository directory in the pool. Every path it builds is the
-/// repository's path joined to a relative path the provider made, so nothing it reads is
-/// outside the repository.
+// Every path read is the repository directory joined to a path built from git's layout or a ref name that passed refname_ok.
 pub(crate) struct Io<'a, P: Pool> {
     pool: &'a P,
     gitdir: String,
@@ -120,7 +108,6 @@ impl<'a, P: Pool> Io<'a, P> {
         ))
     }
 
-    /// `None` when nothing is at the path.
     pub(crate) fn stat(&self, rel: &str) -> Result<Option<EntryStat>, GitError> {
         let path = self.path(rel);
         self.call(&path)?;
@@ -129,7 +116,6 @@ impl<'a, P: Pool> Io<'a, P> {
             .map_err(|error| Self::failed(&path, &error))
     }
 
-    /// `None` when no file is at the path.
     pub(crate) fn open(&self, rel: &str) -> Result<Option<Opened<P::File>>, GitError> {
         let path = self.path(rel);
         self.call(&path)?;
@@ -149,8 +135,7 @@ impl<'a, P: Pool> Io<'a, P> {
         Ok(Some(Opened { file, size }))
     }
 
-    /// Exactly `len` bytes at `offset`, counted against the invocation's read budget before any
-    /// is read.
+    // The budget is checked before the host call so the refusal names the limit instead of the host failing the invocation.
     pub(crate) fn read(
         &self,
         file: &P::File,
@@ -195,7 +180,6 @@ impl<'a, P: Pool> Io<'a, P> {
         Ok(out)
     }
 
-    /// A whole small file, or `None` when absent.
     pub(crate) fn read_file(&self, rel: &str) -> Result<Option<Vec<u8>>, GitError> {
         let Some(opened) = self.open(rel)? else {
             return Ok(None);
@@ -203,7 +187,6 @@ impl<'a, P: Pool> Io<'a, P> {
         self.read(&opened.file, rel, 0, opened.size).map(Some)
     }
 
-    /// Every entry of a directory, or `None` when it is absent.
     pub(crate) fn list(&self, rel: &str) -> Result<Option<Vec<DirEntry>>, GitError> {
         let path = self.path(rel);
         let mut entries = Vec::new();

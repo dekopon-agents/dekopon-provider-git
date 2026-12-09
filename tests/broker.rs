@@ -83,6 +83,24 @@ fn read_commands_keep_every_argument_and_the_double_dash() {
 }
 
 #[test]
+fn every_repository_selector_is_checked_before_joining() {
+    for words in [
+        &["-C", "/repos/app.git", "log"][..],
+        &["-C", "repos", "-C", "/app.git", "log"],
+        &["-C", "repos", "--git-dir", "/app.git", "log"],
+        &["--git-dir", "/app.git", "log"],
+        &["-C", "repos/../app.git", "log"],
+        &["-C", "repos", "--git-dir", "..", "log"],
+        &["-C", "..", "-C", "repos", "log"],
+    ] {
+        assert!(
+            usage(words).contains("no leading '/' and no '..'"),
+            "{words:?}"
+        );
+    }
+}
+
+#[test]
 fn hash_object_stdin_is_its_own_capability() {
     assert_eq!(
         proposed(&["hash-object", "--stdin"]),
