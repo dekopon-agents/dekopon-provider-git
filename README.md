@@ -55,7 +55,7 @@ Native git accepts each of these. This provider refuses it with exit 129 and a m
 - every other diff option, among them `-p`, `-u`, `--patch`, `--color`, a `--no-pager` after the command word (also refused by `log` and `show`, as native git refuses it there), `-U` or `--unified` without a number, `-M`/`--find-renames`, `-z`, `--exit-code` and `--word-diff`;
 - `diff` of two blobs (`diff REV:PATH REV:PATH`); use `diff BASE HEAD -- PATH`;
 - `REV^@`, `REV^!` and `REV^-N` in `log`, `show` and `diff`, and `REV^!` and `REV^-N` in `rev-parse`. Name the revisions instead, as `BASE..HEAD`;
-- `A...B` in `diff` and `log`;
+- `A...B` in `rev-parse`, `diff` and `log`;
 - three or more revisions to `diff`;
 - a pathspec on `log` or `show`;
 - `show` of a commit or tag (`show REV`). Use `show REV:PATH`, or `diff BASE HEAD -- PATH` for a commit's changes;

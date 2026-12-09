@@ -190,22 +190,15 @@ pub(crate) fn diff<P: Pool>(
     let mut positive: Vec<ObjectId> = Vec::new();
     let mut negative: Vec<ObjectId> = Vec::new();
     for arg in &revs {
-        if arg.contains("...") {
-            refuse_once(refuse(
-                arg,
-                "; A...B (diff from the merge base) is not resolved. Use BASE HEAD",
-            ));
-            continue;
-        }
-        if let Some((left, right)) = arg.split_once("..") {
-            let left = if left.is_empty() { "HEAD" } else { left };
-            let right = if right.is_empty() { "HEAD" } else { right };
-            match (odb.resolve(left)?, odb.resolve(right)?) {
-                (Ok(left), Ok(right)) => {
-                    negative.push(left);
-                    positive.push(right);
-                }
-                _ => return Err(GitError::ambiguous(arg)),
+        if let Some(range) = odb.range(arg)? {
+            if range.symmetric {
+                refuse_once(refuse(
+                    arg,
+                    "; A...B (diff from the merge base) is not resolved. Use BASE HEAD",
+                ));
+            } else {
+                negative.push(range.from);
+                positive.push(range.to);
             }
             continue;
         }

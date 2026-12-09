@@ -93,7 +93,7 @@ pub(crate) fn rev_parse<P: Pool>(
     }
     if verify {
         let resolved = match revs.as_slice() {
-            [one] if !one.starts_with('^') && !one.contains("..") => odb.resolve(one)?.ok(),
+            [one] if !one.starts_with('^') => odb.resolve(one)?.ok(),
             _ => None,
         };
         let Some(id) = resolved else {
@@ -103,50 +103,42 @@ pub(crate) fn rev_parse<P: Pool>(
         return out.put(format!("{text}\n").as_bytes());
     }
     for arg in revs {
-        if let Some((left, right)) = arg.split_once("..")
-            && !right.starts_with('.')
-        {
-            let left_id = odb.resolve(if left.is_empty() { "HEAD" } else { left })?;
-            let right_id = odb.resolve(if right.is_empty() { "HEAD" } else { right })?;
-            if let (Ok(left_id), Ok(right_id)) = (left_id, right_id) {
-                let right_text = shortened(odb, right_id, short)?;
-                let left_text = shortened(odb, left_id, short)?;
-                out.put(format!("{right_text}\n^{left_text}\n").as_bytes())?;
-                continue;
+        if let Some(range) = odb.range(arg)? {
+            if range.symmetric {
+                return Err(refuse(
+                    "rev-parse",
+                    arg,
+                    "; A...B (merge base) is not resolved",
+                ));
             }
-            out.put(format!("{arg}\n").as_bytes())?;
-            return Err(GitError::ambiguous(arg));
-        }
-        if arg.contains("...") {
-            return Err(refuse(
-                "rev-parse",
-                arg,
-                "; A...B (merge base) is not resolved",
-            ));
+            let to = shortened(odb, range.to, short)?;
+            let from = shortened(odb, range.from, short)?;
+            out.put(format!("{to}\n^{from}\n").as_bytes())?;
+            continue;
         }
         let (negated, spec) = arg
             .strip_prefix('^')
             .map_or((false, arg), |rest| (true, rest));
-        if let Some(base) = spec.strip_suffix("^@") {
-            let commit = match odb.revision(base)? {
-                Ok(id) => odb.peel(id, Kind::Commit)?,
-                Err(_) => None,
-            };
-            let parents = match commit {
-                Some(commit) => odb.commit(&commit)?.map(|c| c.parents),
-                None => None,
-            };
-            if let Some(parents) = parents {
-                for parent in parents {
-                    let text = shortened(odb, parent, short)?;
-                    out.put(format!("{text}\n").as_bytes())?;
-                }
-                continue;
-            }
-            out.put(format!("{arg}\n").as_bytes())?;
-            return Err(GitError::ambiguous(arg));
-        }
         if is_parent_shorthand(spec) {
+            if let Some(base) = spec.strip_suffix("^@") {
+                let commit = match odb.revision(base)? {
+                    Ok(id) => odb.peel(id, Kind::Commit)?,
+                    Err(_) => None,
+                };
+                let parents = match commit {
+                    Some(commit) => odb.commit(&commit)?.map(|c| c.parents),
+                    None => None,
+                };
+                if let Some(parents) = parents {
+                    for parent in parents {
+                        let text = shortened(odb, parent, short)?;
+                        out.put(format!("{text}\n").as_bytes())?;
+                    }
+                    continue;
+                }
+                out.put(format!("{arg}\n").as_bytes())?;
+                return Err(GitError::ambiguous(arg));
+            }
             return Err(refuse(
                 "rev-parse",
                 arg,
@@ -486,27 +478,21 @@ pub(crate) fn log<P: Pool>(
         revs.push("HEAD");
     }
     for arg in &revs {
-        if arg.contains("...") {
-            return Err(refuse(
-                "log",
-                arg,
-                "; A...B (symmetric difference) is not walked. Use A..B",
-            ));
-        }
-        if let Some((left, right)) = arg.split_once("..") {
-            let left = if left.is_empty() { "HEAD" } else { left };
-            let right = if right.is_empty() { "HEAD" } else { right };
-            let (Ok(left_id), Ok(right_id)) = (walk.odb.revision(left)?, walk.odb.revision(right)?)
-            else {
-                return Err(GitError::ambiguous(arg));
-            };
-            let left_commit = walk.odb.peel(left_id, Kind::Commit)?;
-            let right_commit = walk.odb.peel(right_id, Kind::Commit)?;
-            let (Some(left_commit), Some(right_commit)) = (left_commit, right_commit) else {
+        if let Some(range) = walk.odb.range(arg)? {
+            if range.symmetric {
+                return Err(refuse(
+                    "log",
+                    arg,
+                    "; A...B (symmetric difference) is not walked. Use A..B",
+                ));
+            }
+            let from = walk.odb.peel(range.from, Kind::Commit)?;
+            let to = walk.odb.peel(range.to, Kind::Commit)?;
+            let (Some(from), Some(to)) = (from, to) else {
                 return Err(GitError::fatal(format!("Invalid revision range {arg}")));
             };
-            start.push((left_commit, false));
-            start.push((right_commit, true));
+            start.push((from, false));
+            start.push((to, true));
             continue;
         }
         if is_parent_shorthand(arg) {

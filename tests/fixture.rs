@@ -573,6 +573,79 @@ fn parent_shorthands_are_refused_by_name() {
     }
 }
 
+const LITERAL_NAMES: [&str; 7] = [
+    "file^-1", "file^@", "file^!", "file^-2", "file^-", "a..b", "a...b",
+];
+
+/// Files and directories whose names end in what would be revision operators in a revision.
+fn literal_names() -> &'static Path {
+    static REPO: OnceLock<PathBuf> = OnceLock::new();
+    REPO.get_or_init(|| {
+        let repo = bare("literal-names.git");
+        let mut entries: Vec<Entry<'_>> = LITERAL_NAMES
+            .iter()
+            .map(|name| file(name, name.as_bytes()))
+            .collect();
+        entries.extend([
+            file("dir^-1/x", b"one\n"),
+            file("dir^@/x", b"two\n"),
+            file("dir^!/x", b"three\n"),
+            file("dir^-2/x", b"four\n"),
+            file("dir..a/x", b"five\n"),
+            file("dir...b/x", b"six\n"),
+        ]);
+        let root = tree(&repo, &entries, "");
+        let main = commit(&repo, &root, &[], "Literal names\n", "1700000000 +0000");
+        set_ref(&repo, "refs/heads/main", &main);
+        repo
+    })
+}
+
+#[test]
+fn literal_paths_are_not_revision_operators() {
+    let repo = literal_names();
+    for name in LITERAL_NAMES {
+        let spec = format!("HEAD:{name}");
+        let got = same(repo, &["show", &spec]);
+        assert_eq!(got.stdout, name.as_bytes());
+        same(repo, &["rev-parse", &spec]);
+        same(repo, &["rev-parse", "--verify", &spec]);
+    }
+    same(
+        repo,
+        &["rev-parse", "HEAD:file^-1", "HEAD:a..b", "HEAD:a...b"],
+    );
+    for (old, new) in [
+        ("dir^-1", "dir^-2"),
+        ("dir^@", "dir^!"),
+        ("dir^!", "dir^-1"),
+        ("dir..a", "dir...b"),
+    ] {
+        let got = same(
+            repo,
+            &["diff", &format!("HEAD:{old}"), &format!("HEAD:{new}")],
+        );
+        assert!(!got.stdout.is_empty(), "diff {old} {new}");
+    }
+    for spec in [
+        "HEAD^!:file^-1",
+        "HEAD^@:file^@",
+        "HEAD:dir..a..HEAD:dir...b",
+        "HEAD...nope",
+        "HEAD..HEAD^!",
+    ] {
+        same(repo, &["rev-parse", spec]);
+        same(repo, &["diff", spec, "HEAD"]);
+    }
+    for spec in ["HEAD...nope", "HEAD..HEAD^!"] {
+        same(repo, &["log", "--format=%H", spec]);
+    }
+    refused(repo, &["rev-parse", "HEAD^!"], 129, "HEAD^!");
+    for command in ["rev-parse", "diff", "log"] {
+        refused(repo, &[command, "HEAD...HEAD"], 129, "...");
+    }
+}
+
 #[test]
 fn repository_paths_stay_in_the_workspace() {
     let repo = pr976();
@@ -710,7 +783,6 @@ fn set_ref(repo: &Path, name: &str, id: &str) {
 const X_RS_OLD: &[u8] = b"use std::fmt;\n\nfn helper(value: u32) -> u32 {\n    value + 1\n}\n\npub fn a_function_with_a_very_long_name_that_goes_past_the_eighty_byte_funcname_cap\xc3\xa9(x: u32) {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 5;\n    let f = 6;\n    println!(\"{a}{b}{c}{d}{e}{f}{x}\");\n}\n\n\tfn tabbed() {}\n";
 const X_RS_NEW: &[u8] = b"use std::fmt;\n\nfn helper(value: u32) -> u32 {\n    value + 2\n}\n\npub fn a_function_with_a_very_long_name_that_goes_past_the_eighty_byte_funcname_cap\xc3\xa9(x: u32) {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 40;\n    let e = 5;\n    let f = 6;\n    println!(\"{a}{b}{c}{d}{e}{f}{x}\");\n}\n\n\tfn tabbed() { }\n";
 
-/// A repository whose two commits change files in every way a diff prints differently.
 fn slide(run: usize) -> Vec<u8> {
     let mut text = b"start\n".to_vec();
     text.extend(b"x\n".repeat(run));
@@ -721,6 +793,7 @@ fn slide(run: usize) -> Vec<u8> {
     text
 }
 
+/// A repository whose two commits change files in every way a diff prints differently.
 fn synthetic() -> &'static (PathBuf, String, String) {
     static REPO: OnceLock<(PathBuf, String, String)> = OnceLock::new();
     REPO.get_or_init(|| {

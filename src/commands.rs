@@ -1,7 +1,7 @@
 use clap::Parser;
 use dekopon_provider_sdk::provider::{Proposal, Usage};
 
-use crate::input::{HashInput, ReadCommand, ReadInput};
+use crate::input::{HashInput, ReadCommand, ReadInput, repository_dir};
 use crate::{GitProvider, Hash, Read};
 
 #[derive(Parser)]
@@ -54,10 +54,7 @@ pub(crate) fn propose(git: Git, _stdin_piped: bool) -> Result<Proposal<GitProvid
     };
     let mut parts: Vec<String> = git.directory;
     parts.extend(git.git_dir);
-    if let Some(part) = parts
-        .iter()
-        .find(|part| part.starts_with('/') || part.split('/').any(|part| part == ".."))
-    {
+    if let Some(part) = parts.iter().find(|part| repository_dir(part).is_err()) {
         return Err(Usage::new(format!(
             "git: repository path '{part}' is refused; -C and --git-dir are relative to the workspace root, with no leading '/' and no '..'"
         )));

@@ -46,3 +46,23 @@ pub struct ReadInput {
     description = "Hash piped stdin as a git blob id, as git hash-object --stdin does. No repository is read and nothing is written."
 )]
 pub struct HashInput {}
+
+pub(crate) enum Outside {
+    Absolute,
+    Parent,
+}
+
+pub(crate) fn repository_dir(path: &str) -> Result<String, Outside> {
+    if path.starts_with('/') {
+        return Err(Outside::Absolute);
+    }
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return Err(Outside::Parent),
+            part => parts.push(part),
+        }
+    }
+    Ok(parts.join("/"))
+}

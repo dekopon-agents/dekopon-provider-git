@@ -21,6 +21,7 @@ use dekopon_provider_sdk::{EffectKind, RiskLevel};
 pub use dir::Dir;
 pub use error::GitError;
 pub use input::{HashInput, ReadCommand, ReadInput};
+use input::{Outside, repository_dir};
 pub use odb::OBJECT_CAP;
 pub use pool::{CALL_LIMIT, Pool, READ_LIMIT, Stats};
 pub use run::OUTPUT_CAP;
@@ -170,22 +171,14 @@ fn gitdir(repository: Option<&str>) -> Result<String, GitError> {
     let Some(repository) = repository else {
         return Ok(String::new());
     };
-    if repository.starts_with('/') {
-        return Err(GitError::fatal(format!(
-            "cannot change to '{repository}': repository paths are relative to the workspace root"
-        )));
-    }
-    let mut parts = Vec::new();
-    for part in repository.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                return Err(GitError::fatal(format!(
-                    "cannot change to '{repository}': '..' is not allowed in a repository path"
-                )));
-            }
-            part => parts.push(part),
-        }
-    }
-    Ok(parts.join("/"))
+    repository_dir(repository).map_err(|outside| {
+        GitError::fatal(match outside {
+            Outside::Absolute => format!(
+                "cannot change to '{repository}': repository paths are relative to the workspace root"
+            ),
+            Outside::Parent => format!(
+                "cannot change to '{repository}': '..' is not allowed in a repository path"
+            ),
+        })
+    })
 }

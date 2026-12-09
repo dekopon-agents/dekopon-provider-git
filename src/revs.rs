@@ -30,6 +30,9 @@ impl Miss {
 pub(crate) type Resolution = Result<ObjectId, Miss>;
 
 pub(crate) fn is_parent_shorthand(arg: &str) -> bool {
+    if path_colon(arg).is_some() || arg.contains("..") {
+        return false;
+    }
     if arg.ends_with("^@") || arg.ends_with("^!") {
         return true;
     }
@@ -38,9 +41,32 @@ pub(crate) fn is_parent_shorthand(arg: &str) -> bool {
     })
 }
 
+pub(crate) struct Range {
+    pub(crate) from: ObjectId,
+    pub(crate) to: ObjectId,
+    pub(crate) symmetric: bool,
+}
+
 const MIN_HEX: usize = 4;
 
 impl<P: Pool> Odb<'_, P> {
+    pub(crate) fn range(&mut self, arg: &str) -> Result<Option<Range>, GitError> {
+        let Some((from, to)) = arg.split_once("..") else {
+            return Ok(None);
+        };
+        let (symmetric, to) = to.strip_prefix('.').map_or((false, to), |to| (true, to));
+        Ok(
+            match (self.resolve(or_head(from))?, self.resolve(or_head(to))?) {
+                (Ok(from), Ok(to)) => Some(Range {
+                    from,
+                    to,
+                    symmetric,
+                }),
+                _ => None,
+            },
+        )
+    }
+
     pub(crate) fn resolve(&mut self, spec: &str) -> Result<Resolution, GitError> {
         if spec.starts_with(':') {
             return Ok(Err(Miss::Unknown));
@@ -214,6 +240,10 @@ impl<P: Pool> Odb<'_, P> {
             return Ok(None);
         }
     }
+}
+
+const fn or_head(side: &str) -> &str {
+    if side.is_empty() { "HEAD" } else { side }
 }
 
 fn path_colon(spec: &str) -> Option<usize> {
