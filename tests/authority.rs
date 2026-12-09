@@ -1,0 +1,114 @@
+//! Each capability is read-only and needs its own grant: `git.read` imports the workspace, so
+//! the broker refuses it without a storage grant; `git.hash` imports nothing and runs without a
+//! storage host.
+
+use dekopon_broker_host::BrokerHostError;
+use dekopon_git_provider::{GitProvider, Hash, Read};
+use dekopon_provider_sdk::provider::{self, Capabilities, Capability, ImportSet, Needs, Provider};
+use dekopon_provider_sdk::{EffectKind, RiskLevel};
+use dekopon_provider_sdk_testkit::{Harness, HarnessError, conformance};
+use serde_json::json;
+use std::path::PathBuf;
+
+fn component() -> PathBuf {
+    std::env::var_os("DEKOPON_PROVIDER_COMPONENT")
+        .expect("DEKOPON_PROVIDER_COMPONENT must point at a freshly built component")
+        .into()
+}
+
+#[test]
+fn read_imports_the_workspace_and_hash_imports_nothing() {
+    assert_eq!(<Read as Capability>::NAME, "read");
+    assert_eq!(<Hash as Capability>::NAME, "hash");
+    assert_eq!(
+        <<Read as Capability>::Needs as Needs>::IMPORTS,
+        ImportSet::WORKSPACE
+    );
+    assert_eq!(
+        <<Hash as Capability>::Needs as Needs>::IMPORTS,
+        ImportSet::EMPTY
+    );
+    assert_eq!(
+        <<GitProvider as Provider>::Capabilities as Capabilities<GitProvider>>::IMPORTS,
+        ImportSet::WORKSPACE
+    );
+}
+
+#[test]
+fn the_manifest_names_two_read_only_capabilities_with_closed_inputs() {
+    let manifest = provider::manifest::<GitProvider>().expect("typed manifest");
+    let snapshot = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&manifest).expect("manifest JSON")
+    );
+    assert_eq!(snapshot, include_str!("fixtures/typed-manifest.json"));
+    assert_eq!(manifest.id.as_str(), "git");
+    assert_eq!(manifest.command_words, ["git"]);
+    let ids: Vec<&str> = manifest
+        .capabilities
+        .iter()
+        .map(|cap| cap.id.as_str())
+        .collect();
+    assert_eq!(ids, ["git.read", "git.hash"]);
+    for cap in &manifest.capabilities {
+        assert_eq!(cap.effect, EffectKind::ReadOnly, "{}", cap.id.as_str());
+        assert_eq!(cap.risk, RiskLevel::Low, "{}", cap.id.as_str());
+        assert_eq!(cap.input_schema["additionalProperties"], false);
+    }
+    let read = &manifest.capabilities[0].input_schema;
+    assert_eq!(read["required"], json!(["command"]));
+    assert_eq!(
+        read["properties"]["command"]["enum"],
+        json!(["rev-parse", "log", "show", "diff"])
+    );
+    assert_eq!(read["properties"]["args"]["maxItems"], 256);
+    let hash = &manifest.capabilities[1].input_schema;
+    assert!(hash.get("required").is_none());
+    assert!(hash.get("properties").is_none());
+}
+
+#[test]
+fn the_component_conforms() {
+    conformance::<GitProvider>(&component()).expect("conformance");
+}
+
+#[test]
+fn hash_runs_with_no_storage_host() {
+    let hashed = Harness::<GitProvider>::get(component())
+        .stdin(b"hello\n".to_vec())
+        .call("git.hash", json!({}))
+        .expect("git.hash runs");
+    assert_eq!(hashed.status, 0, "{}", hashed.stderr);
+    assert_eq!(hashed.stdout, b"ce013625030ba8dba906f756967f9e9ca394464a\n");
+    let empty = Harness::<GitProvider>::get(component())
+        .call("git.hash", json!({}))
+        .expect("git.hash runs without stdin");
+    assert_eq!(empty.stdout, b"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\n");
+    let closed = Harness::<GitProvider>::get(component())
+        .call("git.hash", json!({"path": "x"}))
+        .expect("schema refusal is a guest exit");
+    assert_eq!(closed.status, 2);
+    assert!(closed.stdout.is_empty());
+}
+
+#[test]
+fn read_without_a_storage_grant_is_refused_by_the_host() {
+    let denied = Harness::<GitProvider>::get(component()).call(
+        "git.read",
+        json!({"repository": "repo.git", "command": "rev-parse", "args": ["HEAD"]}),
+    );
+    let Err(HarnessError::Invocation(failure)) = denied else {
+        panic!("git.read without a grant must be a host refusal")
+    };
+    assert!(
+        matches!(
+            *failure.error,
+            BrokerHostError::StorageCallRejected {
+                reason: "disabled",
+                ..
+            }
+        ),
+        "{}",
+        failure.error
+    );
+}

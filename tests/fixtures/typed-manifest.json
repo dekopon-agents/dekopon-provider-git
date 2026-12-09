@@ -1,0 +1,65 @@
+{
+  "apiVersion": "dekopon.dev/provider/v1alpha1",
+  "id": "git",
+  "description": "Read-only git: rev-parse, log, show REV:PATH and diff over a bare repository in the conversation's workspace, and hash-object --stdin",
+  "capabilities": [
+    {
+      "id": "git.read",
+      "description": "Run git rev-parse, log, show REV:PATH or diff on a bare repository in the workspace, read-only, within the per-call workspace read budget",
+      "effect": "read-only",
+      "risk": "Low",
+      "inputSchema": {
+        "additionalProperties": false,
+        "description": "Run one read-only git command (rev-parse, log, show REV:PATH or diff) on a bare repository in the conversation's workspace. Nothing is written.",
+        "properties": {
+          "args": {
+            "default": [],
+            "description": "The command's arguments as git takes them, for example `[\"BASE\", \"HEAD\", \"--\", \"src/\"]`.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "command": {
+            "description": "The read-only git commands `git.read` runs.",
+            "enum": [
+              "rev-parse",
+              "log",
+              "show",
+              "diff"
+            ],
+            "type": "string"
+          },
+          "repository": {
+            "description": "The bare repository's directory in the workspace, relative to its root, as `git -C` takes it; the workspace root when absent. No leading `/` and no `..`.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "id": "git.hash",
+      "description": "Print the git blob id of piped stdin, as git hash-object --stdin; no repository is read",
+      "effect": "read-only",
+      "risk": "Low",
+      "inputSchema": {
+        "additionalProperties": false,
+        "description": "Hash piped stdin as a git blob id, as git hash-object --stdin does. No repository is read and nothing is written.",
+        "type": "object"
+      }
+    }
+  ],
+  "commandWords": [
+    "git"
+  ]
+}
