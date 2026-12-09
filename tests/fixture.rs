@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-use dekopon_git_provider::{Dir, Outcome, READ_LIMIT, git};
+use dekopon_git_provider::{Dir, GitProvider, Outcome, READ_LIMIT, git};
+use dekopon_provider_sdk::{CommandRunOutcome, provider};
 
 const BASE: &str = "62e4b0bc0d29f132db46e0b7d321be300f64c99f";
 const HEAD: &str = "a38545633ed74ca37edddab8dac8ff13eca7d93a";
@@ -587,6 +588,8 @@ fn literal_names() -> &'static Path {
             .map(|name| file(name, name.as_bytes()))
             .collect();
         entries.extend([
+            file("a", b"a\n"),
+            file("a..HEAD", b"a range's spelling\n"),
             file("dir^-1/x", b"one\n"),
             file("dir^@/x", b"two\n"),
             file("dir^!/x", b"three\n"),
@@ -643,6 +646,63 @@ fn literal_paths_are_not_revision_operators() {
     refused(repo, &["rev-parse", "HEAD^!"], 129, "HEAD^!");
     for command in ["rev-parse", "diff", "log"] {
         refused(repo, &[command, "HEAD...HEAD"], 129, "...");
+    }
+}
+
+#[test]
+fn verification_mode_classifies_ranges_before_paths_as_native() {
+    let repo = literal_names();
+    for mode in ["--verify", "--short", "--short=10"] {
+        for spec in ["HEAD:a..HEAD", "HEAD:a..b", "HEAD:nope..HEAD", "^HEAD"] {
+            same(repo, &["rev-parse", mode, spec]);
+        }
+    }
+    let repo = pr976();
+    for args in [
+        &["HEAD~1..HEAD"][..],
+        &["HEAD~1..HEAD", "HEAD"],
+        &["HEAD", "HEAD~1..HEAD"],
+        &["HEAD~1..HEAD", "nope"],
+        &["nope", "HEAD~1..HEAD"],
+        &["HEAD^@"],
+        &["HEAD^@", "HEAD"],
+        &["nope^@"],
+        &["HEAD", "HEAD"],
+        &["HEAD:./x"],
+    ] {
+        for mode in ["--verify", "--short"] {
+            let mut argv = vec!["rev-parse", mode];
+            argv.extend(args);
+            same(repo, &argv);
+        }
+    }
+}
+
+#[test]
+fn the_command_line_and_the_typed_input_refuse_the_same_repository_paths() {
+    let repo = bare("selectors/app.git");
+    let root = Dir::new(repo.parent().expect("parent"));
+    for path in [
+        "app.git",
+        "./app.git",
+        "app.git/",
+        ".//app.git/.",
+        "/app.git",
+        "/",
+        "..",
+        "../app.git",
+        "app.git/..",
+        "x/../app.git",
+        "./../app.git",
+    ] {
+        let argv = ["-C", path, "rev-parse"].map(str::to_owned);
+        let refused = match provider::command::<GitProvider>(&argv, false) {
+            CommandRunOutcome::Proposed { .. } => false,
+            CommandRunOutcome::Failed { .. } => true,
+            other => panic!("{path}: {other:?}"),
+        };
+        let typed = git(&root, Some(path), &["rev-parse"]);
+        assert_eq!(typed.error.is_some(), refused, "{path}");
     }
 }
 

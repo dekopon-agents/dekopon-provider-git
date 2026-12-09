@@ -1,6 +1,6 @@
 //! The command line the agent types, as the broker proposes it.
 
-use dekopon_git_provider::{Dir, GitProvider, git};
+use dekopon_git_provider::GitProvider;
 use dekopon_provider_sdk::{CommandRunOutcome, provider};
 use serde_json::{Value, json};
 
@@ -97,28 +97,6 @@ fn every_repository_selector_is_checked_before_joining() {
             usage(words).contains("no leading '/' and no '..'"),
             "{words:?}"
         );
-    }
-}
-
-#[test]
-fn the_command_line_and_the_typed_input_refuse_the_same_repository_paths() {
-    let root = Dir::new(env!("CARGO_TARGET_TMPDIR"));
-    for path in [
-        "/repos", "/", "..", "../x", "x/..", "x/../y", "./..", "x", "./x", "x/./y", "x//y", "x/",
-        "..x", "x..", ".x", "x/.../y",
-    ] {
-        let typed = git(&root, Some(path), &["rev-parse", "HEAD"])
-            .error
-            .is_some_and(|error| {
-                let message = error.to_string();
-                message.contains("relative to the workspace root")
-                    || message.contains("'..' is not allowed")
-            });
-        let command_line = matches!(
-            propose(&["-C", path, "log"], false),
-            CommandRunOutcome::Failed { .. }
-        );
-        assert_eq!(command_line, typed, "{path}");
     }
 }
 

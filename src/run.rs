@@ -33,6 +33,8 @@ impl Out {
     }
 }
 
+const NEEDED_ONE: &str = "Needed a single revision";
+
 pub(crate) const SHORTHAND: &str =
     "; REV^@, REV^! and REV^-N are not expanded. Name the revisions, as BASE HEAD or BASE..HEAD";
 
@@ -91,17 +93,7 @@ pub(crate) fn rev_parse<P: Pool>(
             _ => revs.push(arg.as_str()),
         }
     }
-    if verify {
-        let resolved = match revs.as_slice() {
-            [one] if !one.starts_with('^') => odb.resolve(one)?.ok(),
-            _ => None,
-        };
-        let Some(id) = resolved else {
-            return Err(GitError::fatal("Needed a single revision"));
-        };
-        let text = shortened(odb, id, short)?;
-        return out.put(format!("{text}\n").as_bytes());
-    }
+    let mut singles = Vec::new();
     for arg in revs {
         if let Some(range) = odb.range(arg)? {
             if range.symmetric {
@@ -120,43 +112,52 @@ pub(crate) fn rev_parse<P: Pool>(
             .strip_prefix('^')
             .map_or((false, arg), |rest| (true, rest));
         if is_parent_shorthand(spec) {
-            if let Some(base) = spec.strip_suffix("^@") {
-                let commit = match odb.revision(base)? {
-                    Ok(id) => odb.peel(id, Kind::Commit)?,
-                    Err(_) => None,
-                };
-                let parents = match commit {
-                    Some(commit) => odb.commit(&commit)?.map(|c| c.parents),
-                    None => None,
-                };
-                if let Some(parents) = parents {
-                    for parent in parents {
-                        let text = shortened(odb, parent, short)?;
-                        out.put(format!("{text}\n").as_bytes())?;
-                    }
-                    continue;
+            let Some(base) = spec.strip_suffix("^@") else {
+                return Err(refuse(
+                    "rev-parse",
+                    arg,
+                    "; REV^! and REV^-N are not expanded. Name the revisions",
+                ));
+            };
+            let commit = match odb.revision(base)? {
+                Ok(id) => odb.peel(id, Kind::Commit)?,
+                Err(_) => None,
+            };
+            let parents = match commit {
+                Some(commit) => odb.commit(&commit)?.map(|c| c.parents),
+                None => None,
+            };
+            if let Some(parents) = parents {
+                for parent in parents {
+                    let text = shortened(odb, parent, short)?;
+                    out.put(format!("{text}\n").as_bytes())?;
                 }
-                out.put(format!("{arg}\n").as_bytes())?;
-                return Err(GitError::ambiguous(arg));
+                continue;
             }
-            return Err(refuse(
-                "rev-parse",
-                arg,
-                "; REV^! and REV^-N are not expanded. Name the revisions",
-            ));
         }
         match odb.resolve(spec)? {
             Ok(id) => {
-                let text = shortened(odb, id, short)?;
                 let caret = if negated { "^" } else { "" };
-                out.put(format!("{caret}{text}\n").as_bytes())?;
+                let line = format!("{caret}{}\n", shortened(odb, id, short)?);
+                if verify {
+                    singles.push(line);
+                } else {
+                    out.put(line.as_bytes())?;
+                }
             }
             Err(Miss::Relative) => return Err(Miss::Relative.error(arg)),
+            Err(_) if verify => return Err(GitError::fatal(NEEDED_ONE)),
             Err(miss) => {
                 out.put(format!("{arg}\n").as_bytes())?;
                 return Err(miss.error(arg));
             }
         }
+    }
+    if verify {
+        let [line] = singles.as_slice() else {
+            return Err(GitError::fatal(NEEDED_ONE));
+        };
+        out.put(line.as_bytes())?;
     }
     Ok(())
 }
