@@ -679,6 +679,30 @@ fn verification_mode_classifies_ranges_before_paths_as_native() {
 }
 
 #[test]
+fn rev_parse_classifies_a_shorthand_before_removing_its_negation() {
+    let repo = pr976();
+    for args in [
+        &["^HEAD^@"][..],
+        &["^HEAD^@", "HEAD"],
+        &["HEAD", "^HEAD^@"],
+        &["^HEAD^!"],
+        &["^HEAD^-"],
+        &["^HEAD^-1", "HEAD"],
+        &["^HEAD~1..HEAD", "HEAD"],
+        &["^HEAD^"],
+        &["nope^@"],
+        &["nope^!"],
+    ] {
+        for mode in [&[][..], &["--verify"], &["--short"], &["--short=10"]] {
+            let mut argv = vec!["rev-parse"];
+            argv.extend(mode);
+            argv.extend(args);
+            same(repo, &argv);
+        }
+    }
+}
+
+#[test]
 fn the_command_line_and_the_typed_input_refuse_the_same_repository_paths() {
     let repo = bare("selectors/app.git");
     let root = Dir::new(repo.parent().expect("parent"));

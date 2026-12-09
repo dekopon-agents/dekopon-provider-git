@@ -9,7 +9,7 @@ use crate::error::GitError;
 use crate::format::is_space;
 use crate::odb::Odb;
 use crate::pool::Pool;
-use crate::revs::is_parent_shorthand;
+use crate::revs::shorthand_base;
 use crate::run::{Out, SHORTHAND};
 
 const MODE_TYPE: u32 = 0o170_000;
@@ -202,7 +202,7 @@ pub(crate) fn diff<P: Pool>(
             }
             continue;
         }
-        if is_parent_shorthand(arg) {
+        if shorthand_base(arg).is_some() {
             refuse_once(refuse(arg, SHORTHAND));
             continue;
         }

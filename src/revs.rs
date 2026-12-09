@@ -29,16 +29,15 @@ impl Miss {
 
 pub(crate) type Resolution = Result<ObjectId, Miss>;
 
-pub(crate) fn is_parent_shorthand(arg: &str) -> bool {
+pub(crate) fn shorthand_base(arg: &str) -> Option<&str> {
     if path_colon(arg).is_some() || arg.contains("..") {
-        return false;
+        return None;
     }
-    if arg.ends_with("^@") || arg.ends_with("^!") {
-        return true;
+    if let Some(base) = arg.strip_suffix("^@").or_else(|| arg.strip_suffix("^!")) {
+        return Some(base);
     }
-    arg.split_once("^-").is_some_and(|(_, count)| {
-        count.is_empty() || count.parse::<u32>().is_ok_and(|count| count >= 1)
-    })
+    let (base, count) = arg.split_once("^-")?;
+    (count.is_empty() || count.parse::<u32>().is_ok_and(|count| count >= 1)).then_some(base)
 }
 
 pub(crate) struct Range {

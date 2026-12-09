@@ -7,7 +7,7 @@ use crate::error::GitError;
 use crate::format::{self, DateStyle, Field, Pretty};
 use crate::odb::{Commit, Odb};
 use crate::pool::Pool;
-use crate::revs::{Miss, is_parent_shorthand};
+use crate::revs::{Miss, shorthand_base};
 
 pub const OUTPUT_CAP: usize = 8 * 1024 * 1024;
 
@@ -108,33 +108,31 @@ pub(crate) fn rev_parse<P: Pool>(
             out.put(format!("{to}\n^{from}\n").as_bytes())?;
             continue;
         }
-        let (negated, spec) = arg
-            .strip_prefix('^')
-            .map_or((false, arg), |rest| (true, rest));
-        if is_parent_shorthand(spec) {
-            let Some(base) = spec.strip_suffix("^@") else {
-                return Err(refuse(
-                    "rev-parse",
-                    arg,
-                    "; REV^! and REV^-N are not expanded. Name the revisions",
-                ));
-            };
+        if let Some(base) = shorthand_base(arg) {
             let commit = match odb.revision(base)? {
                 Ok(id) => odb.peel(id, Kind::Commit)?,
                 Err(_) => None,
             };
-            let parents = match commit {
-                Some(commit) => odb.commit(&commit)?.map(|c| c.parents),
-                None => None,
-            };
-            if let Some(parents) = parents {
-                for parent in parents {
-                    let text = shortened(odb, parent, short)?;
-                    out.put(format!("{text}\n").as_bytes())?;
+            if let Some(commit) = commit {
+                if !arg.ends_with("^@") {
+                    return Err(refuse(
+                        "rev-parse",
+                        arg,
+                        "; REV^! and REV^-N are not expanded. Name the revisions",
+                    ));
                 }
-                continue;
+                if let Some(parents) = odb.commit(&commit)?.map(|c| c.parents) {
+                    for parent in parents {
+                        let text = shortened(odb, parent, short)?;
+                        out.put(format!("{text}\n").as_bytes())?;
+                    }
+                    continue;
+                }
             }
         }
+        let (negated, spec) = arg
+            .strip_prefix('^')
+            .map_or((false, arg), |rest| (true, rest));
         match odb.resolve(spec)? {
             Ok(id) => {
                 let caret = if negated { "^" } else { "" };
@@ -208,7 +206,7 @@ pub(crate) fn show<P: Pool>(
     }
     let mut objects = Vec::with_capacity(specs.len());
     for spec in &specs {
-        if is_parent_shorthand(spec) {
+        if shorthand_base(spec).is_some() {
             return Err(refuse("show", spec, SHORTHAND));
         }
         let id = odb.resolve(spec)?.map_err(|miss| miss.error(spec))?;
@@ -496,7 +494,7 @@ pub(crate) fn log<P: Pool>(
             start.push((to, true));
             continue;
         }
-        if is_parent_shorthand(arg) {
+        if shorthand_base(arg).is_some() {
             return Err(refuse("log", arg, SHORTHAND));
         }
         let (positive, spec) = arg
