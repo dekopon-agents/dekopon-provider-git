@@ -95,7 +95,7 @@ pub(crate) fn rev_parse<P: Pool>(
     }
     let mut singles = Vec::new();
     for arg in revs {
-        if let Some(range) = odb.range(arg)? {
+        if let Some(range) = odb.range(arg, false)? {
             if range.symmetric {
                 return Err(refuse(
                     "rev-parse",
@@ -114,19 +114,28 @@ pub(crate) fn rev_parse<P: Pool>(
                 Err(_) => None,
             };
             if let Some(commit) = commit {
-                if !arg.ends_with("^@") {
-                    return Err(refuse(
-                        "rev-parse",
-                        arg,
-                        "; REV^! and REV^-N are not expanded. Name the revisions",
-                    ));
-                }
-                if let Some(parents) = odb.commit(&commit)?.map(|c| c.parents) {
-                    for parent in parents {
-                        let text = shortened(odb, parent, short)?;
-                        out.put(format!("{text}\n").as_bytes())?;
+                let parents = odb.commit(&commit)?.map(|c| c.parents);
+                let excluded = match &arg[base.len()..] {
+                    "^@" => None,
+                    "^!" => Some(0),
+                    without => Some(without[2..].parse().unwrap_or(1)),
+                };
+                match (excluded, parents) {
+                    (None, Some(parents)) => {
+                        for parent in parents {
+                            let text = shortened(odb, parent, short)?;
+                            out.put(format!("{text}\n").as_bytes())?;
+                        }
+                        continue;
                     }
-                    continue;
+                    (Some(excluded), Some(parents)) if excluded <= parents.len() => {
+                        return Err(refuse(
+                            "rev-parse",
+                            arg,
+                            "; REV^! and REV^-N are not expanded. Name the revisions",
+                        ));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -476,8 +485,9 @@ pub(crate) fn log<P: Pool>(
     if revs.is_empty() {
         revs.push("HEAD");
     }
+    let dashdash = args.iter().any(|arg| arg == "--");
     for arg in &revs {
-        if let Some(range) = walk.odb.range(arg)? {
+        if let Some(range) = walk.odb.range(arg, dashdash)? {
             if range.symmetric {
                 return Err(refuse(
                     "log",

@@ -189,8 +189,9 @@ pub(crate) fn diff<P: Pool>(
     }
     let mut positive: Vec<ObjectId> = Vec::new();
     let mut negative: Vec<ObjectId> = Vec::new();
+    let dashdash = args.iter().any(|arg| arg == "--");
     for arg in &revs {
-        if let Some(range) = odb.range(arg)? {
+        if let Some(range) = odb.range(arg, dashdash)? {
             if range.symmetric {
                 refuse_once(refuse(
                     arg,

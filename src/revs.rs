@@ -49,7 +49,10 @@ pub(crate) struct Range {
 const MIN_HEX: usize = 4;
 
 impl<P: Pool> Odb<'_, P> {
-    pub(crate) fn range(&mut self, arg: &str) -> Result<Option<Range>, GitError> {
+    pub(crate) fn range(&mut self, arg: &str, dashdash: bool) -> Result<Option<Range>, GitError> {
+        if arg == ".." && !dashdash {
+            return Ok(None);
+        }
         let Some((from, to)) = arg.split_once("..") else {
             return Ok(None);
         };
@@ -75,7 +78,7 @@ impl<P: Pool> Odb<'_, P> {
             let Ok(id) = self.revision(rev)? else {
                 return Ok(Err(Miss::InvalidName(rev.to_owned())));
             };
-            if path == "." || path == ".." || path.starts_with("./") || path.starts_with("../") {
+            if path.starts_with("./") || path.starts_with("../") {
                 return Ok(Err(Miss::Relative));
             }
             let miss = || Miss::NoPath {

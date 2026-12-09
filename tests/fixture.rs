@@ -643,6 +643,17 @@ fn literal_paths_are_not_revision_operators() {
     for spec in ["HEAD...nope", "HEAD..HEAD^!"] {
         same(repo, &["log", "--format=%H", spec]);
     }
+    for args in [
+        &["rev-parse", "HEAD:."][..],
+        &["rev-parse", "^HEAD:.."],
+        &["rev-parse", "--verify", "HEAD:."],
+        &["rev-parse", "HEAD^-"],
+        &["rev-parse", "--verify", "HEAD^-1"],
+        &["show", "HEAD:."],
+        &["diff", "HEAD:.", "HEAD"],
+    ] {
+        same(repo, args);
+    }
     refused(repo, &["rev-parse", "HEAD^!"], 129, "HEAD^!");
     for command in ["rev-parse", "diff", "log"] {
         refused(repo, &[command, "HEAD...HEAD"], 129, "...");
@@ -692,6 +703,8 @@ fn rev_parse_classifies_a_shorthand_before_removing_its_negation() {
         &["^HEAD^"],
         &["nope^@"],
         &["nope^!"],
+        &["HEAD^-2"],
+        &["HEAD^-9", "HEAD"],
     ] {
         for mode in [&[][..], &["--verify"], &["--short"], &["--short=10"]] {
             let mut argv = vec!["rev-parse"];
@@ -699,6 +712,30 @@ fn rev_parse_classifies_a_shorthand_before_removing_its_negation() {
             argv.extend(args);
             same(repo, &argv);
         }
+    }
+}
+
+#[test]
+fn a_bare_dotdot_is_a_range_only_after_a_double_dash() {
+    let repo = pr976();
+    let path = "crates/dekopon-model/src/http.rs";
+    for args in [
+        &["rev-parse", "--verify", ".."][..],
+        &["rev-parse", "--verify", "HEAD", ".."],
+        &["rev-parse", "--short", "HEAD", ".."],
+        &["rev-parse", "--short=10", "..", "HEAD"],
+        &["log", "--format=%H", ".."],
+        &["diff", ".."],
+    ] {
+        same(repo, args);
+    }
+    for args in [
+        &["log", "--format=%H", "..", "--"][..],
+        &["diff", "..", "--", path],
+        &["diff", "--numstat", "..", "--", path],
+    ] {
+        let got = same(repo, args);
+        assert!(got.stdout.is_empty(), "{args:?}");
     }
 }
 
