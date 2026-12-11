@@ -1,15 +1,16 @@
 use clap::Parser;
 use dekopon_provider_sdk::provider::{Proposal, Usage};
 
+use crate::fetch::{FetchCommand, FetchInput};
 use crate::input::{HashInput, ReadCommand, ReadInput, repository_dir};
-use crate::{GitProvider, Hash, Read};
+use crate::{Fetch, GitProvider, Hash, Read};
 
 #[derive(Parser)]
 #[command(
     name = "git",
     version,
-    about = "Read-only git over a bare repository in the conversation's workspace",
-    after_help = "Commands: rev-parse, log, show REV:PATH, diff BASE HEAD [-- PATH...], and hash-object --stdin.\nPoint -C at the repository's directory in the workspace, as in `git -C repos/app.git diff main topic -- src/`."
+    about = "git over repositories in the conversation's workspace",
+    after_help = "Read: rev-parse, log, show REV:PATH, diff BASE HEAD [-- PATH...], and hash-object --stdin.\nFetch: clone [--depth N] [--bare] OWNER/REPO DIR, fetch [--depth N | --deepen N] [origin] REV..., checkout REV [-- PATH...], worktree add [--no-checkout] PATH REV.\nPoint -C at the repository's directory in the workspace, as in `git -C repos/app.git diff main topic -- src/`."
 )]
 pub struct Git {
     /// Run as if git started in PATH, a directory in the workspace; repeated, each is relative to the last
@@ -21,7 +22,7 @@ pub struct Git {
     /// Accepted; output is never paged
     #[arg(short = 'P', long = "no-pager")]
     no_pager: bool,
-    /// rev-parse, log, show, diff or hash-object
+    /// rev-parse, log, show, diff, hash-object, clone, fetch, checkout or worktree
     #[arg(value_name = "COMMAND")]
     command: String,
     /// The command's arguments, as git takes them
@@ -46,13 +47,21 @@ pub(crate) fn propose(git: Git, _stdin_piped: bool) -> Result<Proposal<GitProvid
             )),
         };
     }
-    let Some(command) = ReadCommand::parse(&git.command) else {
+    let read = ReadCommand::parse(&git.command);
+    let fetch = FetchCommand::parse(&git.command);
+    if read.is_none() && fetch.is_none() {
         return Err(Usage::new(format!(
-            "git: '{}' is not supported; this provider runs rev-parse, log, show, diff and hash-object --stdin, read-only",
+            "git: '{}' is not supported; this provider runs rev-parse, log, show, diff, hash-object --stdin, clone, fetch, checkout and worktree add",
             git.command
         )));
-    };
+    }
     let mut parts: Vec<String> = git.directory;
+    if fetch.is_some() && git.git_dir.is_some() {
+        return Err(Usage::new(format!(
+            "git: --git-dir is not taken by git {}; point -C at the repository or working tree",
+            git.command
+        )));
+    }
     parts.extend(git.git_dir);
     if let Some(part) = parts.iter().find(|part| repository_dir(part).is_err()) {
         return Err(Usage::new(format!(
@@ -60,9 +69,16 @@ pub(crate) fn propose(git: Git, _stdin_piped: bool) -> Result<Proposal<GitProvid
         )));
     }
     let repository = (!parts.is_empty()).then(|| parts.join("/"));
+    if let Some(command) = fetch {
+        return Ok(Proposal::to::<Fetch>(FetchInput {
+            repository,
+            command,
+            args: git.args,
+        }));
+    }
     Ok(Proposal::to::<Read>(ReadInput {
         repository,
-        command,
+        command: read.expect("checked above"),
         args: git.args,
     }))
 }

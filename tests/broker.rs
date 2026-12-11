@@ -101,6 +101,34 @@ fn every_repository_selector_is_checked_before_joining() {
 }
 
 #[test]
+fn clone_fetch_checkout_and_worktree_add_go_to_git_fetch() {
+    assert_eq!(
+        proposed(&["clone", "--depth", "1", "dekopon-agents/dekopon", "repos/dekopon.git", "--bare"]),
+        (
+            "git.fetch".to_owned(),
+            json!({"command": "clone", "args": ["--depth", "1", "dekopon-agents/dekopon", "repos/dekopon.git", "--bare"]})
+        )
+    );
+    assert_eq!(
+        proposed(&["-C", "repos/dekopon.git", "fetch", "origin", "pull/1062/head"]),
+        (
+            "git.fetch".to_owned(),
+            json!({"repository": "repos/dekopon.git", "command": "fetch", "args": ["origin", "pull/1062/head"]})
+        )
+    );
+    assert_eq!(
+        proposed(&["-C", "repos/head", "checkout", "HEAD", "--", "src/"]).1,
+        json!({"repository": "repos/head", "command": "checkout", "args": ["HEAD", "--", "src/"]})
+    );
+    assert_eq!(
+        proposed(&["-C", "repos/dekopon.git", "worktree", "add", "--no-checkout", "../base", "BASE"]).1,
+        json!({"repository": "repos/dekopon.git", "command": "worktree", "args": ["add", "--no-checkout", "../base", "BASE"]})
+    );
+    assert!(usage(&["--git-dir", "x.git", "fetch", "origin", "main"]).contains("--git-dir"));
+    assert!(usage(&["-C", "../x", "fetch", "origin", "main"]).contains("no leading '/' and no '..'"));
+}
+
+#[test]
 fn hash_object_stdin_is_its_own_capability() {
     assert_eq!(
         proposed(&["hash-object", "--stdin"]),
@@ -112,9 +140,7 @@ fn hash_object_stdin_is_its_own_capability() {
 
 #[test]
 fn other_git_commands_are_refused_by_name() {
-    for command in [
-        "push", "commit", "fetch", "clone", "checkout", "status", "blame",
-    ] {
+    for command in ["push", "commit", "status", "blame", "pull", "switch"] {
         assert!(
             usage(&[command]).contains(&format!("'{command}'")),
             "{command}"

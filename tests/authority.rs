@@ -1,9 +1,9 @@
-//! Each capability is read-only and needs its own grant: `git.read` imports the workspace, so
-//! the broker refuses it without a storage grant; `git.hash` imports nothing and runs without a
-//! storage host.
+//! Each capability needs its own grant. `git.read` imports the workspace and nothing else, so it
+//! can read the pool but never reach the network; `git.hash` imports nothing. Only `git.fetch`
+//! imports HTTP, and only it writes.
 
 use dekopon_broker_host::BrokerHostError;
-use dekopon_git_provider::{GitProvider, Hash, Read};
+use dekopon_git_provider::{Fetch, GitProvider, Hash, Read};
 use dekopon_provider_sdk::provider::{self, Capabilities, Capability, ImportSet, Needs, Provider};
 use dekopon_provider_sdk::{EffectKind, RiskLevel};
 use dekopon_provider_sdk_testkit::{Harness, HarnessError, conformance};
@@ -28,14 +28,24 @@ fn read_imports_the_workspace_and_hash_imports_nothing() {
         <<Hash as Capability>::Needs as Needs>::IMPORTS,
         ImportSet::EMPTY
     );
+    let fetch = <<Fetch as Capability>::Needs as Needs>::IMPORTS;
+    assert!(fetch.contains(ImportSet::HTTP) && fetch.contains(ImportSet::WORKSPACE));
+    assert!(fetch.contains(ImportSet::SETTINGS));
+    for read_only in [
+        <<Read as Capability>::Needs as Needs>::IMPORTS,
+        <<Hash as Capability>::Needs as Needs>::IMPORTS,
+    ] {
+        assert!(!read_only.contains(ImportSet::HTTP));
+        assert!(!read_only.contains(ImportSet::SETTINGS));
+    }
     assert_eq!(
         <<GitProvider as Provider>::Capabilities as Capabilities<GitProvider>>::IMPORTS,
-        ImportSet::WORKSPACE
+        fetch
     );
 }
 
 #[test]
-fn the_manifest_names_two_read_only_capabilities_with_closed_inputs() {
+fn the_manifest_names_two_read_only_capabilities_and_a_write_one_with_closed_inputs() {
     let manifest = provider::manifest::<GitProvider>().expect("typed manifest");
     let snapshot = format!(
         "{}\n",
@@ -49,12 +59,21 @@ fn the_manifest_names_two_read_only_capabilities_with_closed_inputs() {
         .iter()
         .map(|cap| cap.id.as_str())
         .collect();
-    assert_eq!(ids, ["git.read", "git.hash"]);
-    for cap in &manifest.capabilities {
+    assert_eq!(ids, ["git.read", "git.hash", "git.fetch"]);
+    for cap in &manifest.capabilities[..2] {
         assert_eq!(cap.effect, EffectKind::ReadOnly, "{}", cap.id.as_str());
         assert_eq!(cap.risk, RiskLevel::Low, "{}", cap.id.as_str());
+    }
+    for cap in &manifest.capabilities {
         assert_eq!(cap.input_schema["additionalProperties"], false);
     }
+    let fetch = &manifest.capabilities[2];
+    assert_eq!(fetch.effect, EffectKind::LocalWrite);
+    assert_eq!(fetch.risk, RiskLevel::Medium);
+    assert_eq!(
+        fetch.input_schema["properties"]["command"]["enum"],
+        json!(["clone", "fetch", "checkout", "worktree"])
+    );
     let read = &manifest.capabilities[0].input_schema;
     assert_eq!(read["required"], json!(["command"]));
     assert_eq!(

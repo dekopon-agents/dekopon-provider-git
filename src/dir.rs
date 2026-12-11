@@ -1,9 +1,11 @@
+use std::cell::{Cell, RefCell};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use dekopon_provider_sdk::provider::workspace::{
-    DirEntry, EntryKind, EntryStat, Failure, Listing, StorageError,
+    DirEntry, EntryKind, EntryStat, Failure, Listing, PoolUsage, QuotaLimit, QuotaRefusal,
+    StorageError,
 };
 
 use crate::pool::Pool;
@@ -11,14 +13,95 @@ use crate::pool::Pool;
 const READ_CALL_BYTES: u32 = 256 * 1024;
 const LIST_ENTRIES: usize = 1_024;
 
+/// A directory standing in for a workspace pool in native tests, with the pool's quota rules:
+/// a staged file reserves bytes as it grows and counts beside the file it replaces until it is
+/// published, and every file and directory is one entry.
 pub struct Dir {
     root: PathBuf,
+    quota: Quota,
+    used: Cell<(u64, u64)>,
+    staged: Cell<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Quota {
+    pub max_bytes: u64,
+    pub max_files: u64,
+    pub max_file_bytes: u64,
+}
+
+impl Quota {
+    /// The workspace's defaults: `perPool.maxBytes` 250 MiB, `maxFiles` 100,000 and
+    /// `maxFileBytes` 100 MiB.
+    pub const DEFAULT: Self = Self {
+        max_bytes: 262_144_000,
+        max_files: 100_000,
+        max_file_bytes: 104_857_600,
+    };
+}
+
+pub struct Staged {
+    path: String,
+    host: PathBuf,
+    bytes: RefCell<Vec<u8>>,
+}
+
+fn count(path: &Path) -> (u64, u64) {
+    let mut total = (0, 0);
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            total.1 += 1;
+            if meta.is_dir() {
+                let (bytes, files) = count(&entry.path());
+                total.0 += bytes;
+                total.1 += files;
+            } else {
+                total.0 += meta.len();
+            }
+        }
+    }
+    total
 }
 
 impl Dir {
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self::with_quota(root, Quota::DEFAULT)
+    }
+
+    #[must_use]
+    pub fn with_quota(root: impl Into<PathBuf>, quota: Quota) -> Self {
+        let root = root.into();
+        let used = count(&root);
+        Self {
+            root,
+            quota,
+            used: Cell::new(used),
+            staged: Cell::new(0),
+        }
+    }
+
+    fn refuse(&self, path: &str, limit: QuotaLimit, used: u64, cap: u64, requested: u64) -> StorageError {
+        let _ = self;
+        error(
+            path,
+            Failure::QuotaExceeded(QuotaRefusal {
+                limit,
+                used,
+                cap,
+                requested,
+            }),
+        )
+    }
+
+    fn reserve_entry(&self, path: &str) -> Result<(), StorageError> {
+        let (bytes, files) = self.used.get();
+        if files + 1 > self.quota.max_files {
+            return Err(self.refuse(path, QuotaLimit::PoolFiles, files, self.quota.max_files, 1));
+        }
+        self.used.set((bytes, files + 1));
+        Ok(())
     }
 
     fn resolve(&self, raw: &str) -> Result<PathBuf, StorageError> {
@@ -79,6 +162,112 @@ fn entry_stat(meta: &fs::Metadata) -> EntryStat {
 
 impl Pool for Dir {
     type File = (String, fs::File);
+    type Staged = Staged;
+
+    fn stage(&self, path: &str) -> Result<Staged, StorageError> {
+        let host = self.resolve(path)?;
+        let parent = host.parent().map(fs::metadata);
+        if !matches!(parent, Some(Ok(meta)) if meta.is_dir()) {
+            return Err(error(path, Failure::NotFound));
+        }
+        if host.is_dir() {
+            return Err(error(path, Failure::IsADirectory));
+        }
+        Ok(Staged {
+            path: path.to_owned(),
+            host,
+            bytes: RefCell::new(Vec::new()),
+        })
+    }
+
+    fn write_at(&self, staged: &Staged, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        let mut data = staged.bytes.borrow_mut();
+        let end = usize::try_from(offset).unwrap_or(usize::MAX).saturating_add(bytes.len());
+        let grow = (end as u64).saturating_sub(data.len() as u64);
+        if end as u64 > self.quota.max_file_bytes {
+            return Err(self.refuse(&staged.path, QuotaLimit::FileBytes, data.len() as u64, self.quota.max_file_bytes, grow));
+        }
+        let used = self.used.get().0 + self.staged.get();
+        if used + grow > self.quota.max_bytes {
+            return Err(self.refuse(&staged.path, QuotaLimit::PoolBytes, used, self.quota.max_bytes, grow));
+        }
+        self.staged.set(self.staged.get() + grow);
+        if data.len() < end {
+            data.resize(end, 0);
+        }
+        let at = usize::try_from(offset).unwrap_or(usize::MAX);
+        data[at..end].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn publish(&self, staged: Staged) -> Result<(), StorageError> {
+        let data = staged.bytes.into_inner();
+        let old = fs::metadata(&staged.host).ok().map(|meta| meta.len());
+        if old.is_none() {
+            if let Err(refused) = self.reserve_entry(&staged.path) {
+                self.staged.set(self.staged.get() - data.len() as u64);
+                return Err(refused);
+            }
+        }
+        fs::write(&staged.host, &data).map_err(|err| io_error(&staged.path, &err))?;
+        self.staged.set(self.staged.get() - data.len() as u64);
+        let (bytes, files) = self.used.get();
+        self.used.set((bytes + data.len() as u64 - old.unwrap_or(0), files));
+        Ok(())
+    }
+
+    fn discard(&self, staged: Staged) {
+        self.staged.set(self.staged.get() - staged.bytes.borrow().len() as u64);
+    }
+
+    fn create_directory(&self, path: &str) -> Result<(), StorageError> {
+        let host = self.resolve(path)?;
+        if host.exists() {
+            return Err(error(path, Failure::AlreadyExists));
+        }
+        self.reserve_entry(path)?;
+        fs::create_dir(&host).map_err(|err| io_error(path, &err))
+    }
+
+    fn remove(&self, path: &str) -> Result<(), StorageError> {
+        let host = self.resolve(path)?;
+        let meta = fs::metadata(&host).map_err(|err| io_error(path, &err))?;
+        if meta.is_dir() {
+            fs::remove_dir(&host).map_err(|_| error(path, Failure::NotEmpty))?;
+        } else {
+            fs::remove_file(&host).map_err(|err| io_error(path, &err))?;
+        }
+        let (bytes, files) = self.used.get();
+        self.used.set((bytes - if meta.is_dir() { 0 } else { meta.len() }, files - 1));
+        Ok(())
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
+        let source = self.resolve(from)?;
+        let target = self.resolve(to)?;
+        let replaced = fs::metadata(&target).ok();
+        fs::rename(&source, &target).map_err(|err| io_error(from, &err))?;
+        if let Some(meta) = replaced {
+            let (bytes, files) = self.used.get();
+            self.used.set((bytes - if meta.is_dir() { 0 } else { meta.len() }, files - 1));
+        }
+        Ok(())
+    }
+
+    fn usage(&self) -> PoolUsage {
+        let (bytes, files) = self.used.get();
+        let used = bytes + self.staged.get();
+        PoolUsage {
+            used_bytes: used,
+            max_bytes: self.quota.max_bytes,
+            files,
+            max_files: self.quota.max_files,
+            max_file_bytes: self.quota.max_file_bytes,
+            broker_headroom_bytes: u64::MAX,
+            headroom_bytes: self.quota.max_bytes.saturating_sub(used),
+            limiting: QuotaLimit::PoolBytes,
+        }
+    }
 
     fn open(&self, path: &str) -> Result<Self::File, StorageError> {
         let host = self.resolve(path)?;

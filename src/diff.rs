@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use gix_hash::ObjectId;
@@ -114,6 +115,66 @@ fn refuse(arg: &str, hint: &str) -> GitError {
     ))
 }
 
+enum Bases {
+    None,
+    One(ObjectId),
+    Many,
+}
+
+/// `A...B`'s merge base, as git finds it: the common ancestors of A and B that are not
+/// ancestors of another common one. A shallow boundary has no parents, so a shallow repository
+/// can have none.
+fn merge_base<P: Pool>(odb: &mut Odb<'_, P>, a: ObjectId, b: ObjectId) -> Result<Bases, GitError> {
+    let ancestors = |odb: &mut Odb<'_, P>, from: ObjectId| -> Result<HashSet<ObjectId>, GitError> {
+        let mut seen = HashSet::from([from]);
+        let mut pending = vec![from];
+        while let Some(id) = pending.pop() {
+            for parent in odb.commit(&id)?.map(|commit| commit.parents).unwrap_or_default() {
+                if seen.insert(parent) {
+                    pending.push(parent);
+                }
+            }
+        }
+        Ok(seen)
+    };
+    let (Some(a), Some(b)) = (odb.peel(a, Kind::Commit)?, odb.peel(b, Kind::Commit)?) else {
+        return Ok(Bases::None);
+    };
+    let of_a = ancestors(odb, a)?;
+    let mut common = Vec::new();
+    let mut seen = HashSet::from([b]);
+    let mut pending = vec![b];
+    while let Some(id) = pending.pop() {
+        if of_a.contains(&id) {
+            common.push(id);
+            continue;
+        }
+        for parent in odb.commit(&id)?.map(|commit| commit.parents).unwrap_or_default() {
+            if seen.insert(parent) {
+                pending.push(parent);
+            }
+        }
+    }
+    let mut best = Vec::new();
+    for &candidate in &common {
+        let mut redundant = false;
+        for &other in &common {
+            if other != candidate && ancestors(odb, other)?.contains(&candidate) {
+                redundant = true;
+                break;
+            }
+        }
+        if !redundant {
+            best.push(candidate);
+        }
+    }
+    Ok(match best.as_slice() {
+        [] => Bases::None,
+        [one] => Bases::One(*one),
+        _ => Bases::Many,
+    })
+}
+
 pub(crate) fn diff<P: Pool>(
     odb: &mut Odb<'_, P>,
     args: &[String],
@@ -193,10 +254,17 @@ pub(crate) fn diff<P: Pool>(
     for arg in &revs {
         if let Some(range) = odb.range(arg, dashdash)? {
             if range.symmetric {
-                refuse_once(refuse(
-                    arg,
-                    "; A...B (diff from the merge base) is not resolved. Use BASE HEAD",
-                ));
+                match merge_base(odb, range.from, range.to)? {
+                    Bases::One(base) => {
+                        negative.push(base);
+                        positive.push(range.to);
+                    }
+                    Bases::None => return Err(GitError::fatal(format!("{arg}: no merge base"))),
+                    Bases::Many => refuse_once(refuse(
+                        arg,
+                        "; it has several merge bases. Name the base, as BASE HEAD",
+                    )),
+                }
             } else {
                 negative.push(range.from);
                 positive.push(range.to);

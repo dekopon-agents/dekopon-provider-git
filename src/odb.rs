@@ -6,7 +6,7 @@ use gix_object::Kind;
 use gix_pack::data::entry::Header;
 
 use crate::error::GitError;
-use crate::pool::{Io, Pool, READ_LIMIT};
+use crate::pool::{Io, Pool};
 
 pub const OBJECT_CAP: u64 = 8 * 1024 * 1024;
 // Read-ahead grows only on sequential reads: fixed read-ahead pushed scattered blob reads past the 16 MiB budget.
@@ -85,6 +85,75 @@ impl<'a, P: Pool> Odb<'a, P> {
             cache: HashMap::new(),
             cache_bytes: 0,
         })
+    }
+
+    /// A linked worktree's HEAD lives in its own git directory; everything else is common.
+    pub(crate) fn with_head(io: Io<'a, P>, head: Vec<u8>) -> Self {
+        Self {
+            io,
+            head,
+            packs: None,
+            packed_refs: None,
+            shallow: None,
+            loose_dirs: None,
+            cache: HashMap::new(),
+            cache_bytes: 0,
+        }
+    }
+
+    /// An object's kind and size, read from its pack entry header (and a delta's own header)
+    /// without inflating the object.
+    pub(crate) fn header(&mut self, id: &oid) -> Result<Option<u64>, GitError> {
+        self.packs()?;
+        let found = self.packs.as_ref().and_then(|packs| {
+            packs.iter().enumerate().find_map(|(at, pack)| {
+                pack.index
+                    .lookup(id)
+                    .map(|index| (at, pack.index.pack_offset_at_index(index)))
+            })
+        });
+        let Some((pack, offset)) = found else {
+            return Ok(self.loose(id)?.map(|object| object.data.len() as u64));
+        };
+        let (entry, data) = self.entry(pack, offset)?;
+        match entry.header {
+            Header::OfsDelta { .. } | Header::RefDelta { .. } => {
+                let mut head = [0_u8; 32];
+                let (_, _, written) = gix_zlib::Inflate::default()
+                    .prefix(&data, &mut head)
+                    .map_err(|error| corrupt(format_args!("zlib: {error}")))?;
+                let mut at = 0;
+                let head = &head[..written];
+                delta_size(head, &mut at)?;
+                delta_size(head, &mut at).map(Some)
+            }
+            _ => Ok(Some(entry.decompressed_size)),
+        }
+    }
+
+    pub(crate) fn shallow_ids(&mut self) -> Result<Vec<ObjectId>, GitError> {
+        let mut ids: Vec<ObjectId> = self.shallow()?.iter().copied().collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// Every ref, loose over packed, by name.
+    pub(crate) fn refs(&mut self) -> Result<BTreeMap<String, ObjectId>, GitError> {
+        let mut refs = self.packed_refs()?.clone();
+        let mut dirs = vec!["refs".to_owned()];
+        while let Some(dir) = dirs.pop() {
+            for entry in self.io.list(&dir)?.unwrap_or_default() {
+                let name = format!("{dir}/{}", entry.name);
+                if crate::pool::is_dir(&entry.stat) {
+                    dirs.push(name);
+                } else if refname_ok(&name)
+                    && let Some(id) = self.read_ref(&name, 0)?
+                {
+                    refs.insert(name, id);
+                }
+            }
+        }
+        Ok(refs)
     }
 
     fn packs(&mut self) -> Result<(), GitError> {
@@ -205,7 +274,7 @@ impl<'a, P: Pool> Odb<'a, P> {
                 0
             };
             let mut want = (len + pack.ahead).min(pack.data_end - at);
-            if io.stats().read_bytes + want > READ_LIMIT {
+            if io.stats().read_bytes + want > io.limits().read_bytes {
                 want = len;
             }
             let window = io.read(&pack.file, &pack.rel, at, want)?;
@@ -235,7 +304,7 @@ impl<'a, P: Pool> Odb<'a, P> {
             let (entry, data) = self.entry(pack, at)?;
             match entry.header {
                 Header::OfsDelta { base_distance } => {
-                    chain.push((at, inflate(&data, entry.decompressed_size)?));
+                    chain.push((at, inflate(&data, entry.decompressed_size, self.io.limits().object_bytes)?));
                     at = entry
                         .checked_base_pack_offset(base_distance)
                         .ok_or_else(|| {
@@ -243,7 +312,7 @@ impl<'a, P: Pool> Odb<'a, P> {
                         })?;
                 }
                 Header::RefDelta { base_id } => {
-                    chain.push((at, inflate(&data, entry.decompressed_size)?));
+                    chain.push((at, inflate(&data, entry.decompressed_size, self.io.limits().object_bytes)?));
                     if depth >= MAX_BASE_DEPTH {
                         return Err(corrupt("delta bases nest too deeply"));
                     }
@@ -257,7 +326,7 @@ impl<'a, P: Pool> Odb<'a, P> {
                         .ok_or_else(|| corrupt(format_args!("entry at {at}")))?;
                     let object = Object {
                         kind,
-                        data: Rc::new(inflate(&data, entry.decompressed_size)?),
+                        data: Rc::new(inflate(&data, entry.decompressed_size, self.io.limits().object_bytes)?),
                     };
                     self.remember(pack, at, &object);
                     break object;
@@ -270,7 +339,7 @@ impl<'a, P: Pool> Odb<'a, P> {
         for (at, delta) in chain.into_iter().rev() {
             object = Object {
                 kind: object.kind,
-                data: Rc::new(apply_delta(&object.data, &delta)?),
+                data: Rc::new(apply_delta_capped(&object.data, &delta, self.io.limits().object_bytes)?),
             };
             self.remember(pack, at, &object);
         }
@@ -309,7 +378,7 @@ impl<'a, P: Pool> Odb<'a, P> {
             .map_err(|error| corrupt(format_args!("{rel}: {error}")))?;
         let (kind, size, header) = gix_object::decode::loose_header(&head[..written])
             .map_err(|error| corrupt(format_args!("{rel}: {error}")))?;
-        let whole = inflate(&bytes, header as u64 + size)?;
+        let whole = inflate(&bytes, header as u64 + size, self.io.limits().object_bytes + header as u64)?;
         Ok(Some(Object {
             kind,
             data: Rc::new(whole[header..].to_vec()),
@@ -655,10 +724,10 @@ pub(crate) fn refname_ok(name: &str) -> bool {
         && (name.starts_with("refs/") || !name.contains('/'))
 }
 
-fn inflate(input: &[u8], size: u64) -> Result<Vec<u8>, GitError> {
-    if size > OBJECT_CAP {
+fn inflate(input: &[u8], size: u64, cap: u64) -> Result<Vec<u8>, GitError> {
+    if size > cap {
         return Err(GitError::limit(format!(
-            "an object of {size} bytes is over the {OBJECT_CAP}-byte object limit"
+            "an object of {size} bytes is over the {cap}-byte object limit"
         )));
     }
     let len = usize::try_from(size).unwrap_or(usize::MAX);
@@ -694,16 +763,20 @@ fn delta_size(delta: &[u8], at: &mut usize) -> Result<u64, GitError> {
     }
 }
 
-fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, GitError> {
+pub(crate) fn apply_delta_capped(
+    base: &[u8],
+    delta: &[u8],
+    cap: u64,
+) -> Result<Vec<u8>, GitError> {
     let mut at = 0;
     let base_size = delta_size(delta, &mut at)?;
     let result_size = delta_size(delta, &mut at)?;
     if base_size != base.len() as u64 {
         return Err(corrupt("delta base size mismatch"));
     }
-    if result_size > OBJECT_CAP {
+    if result_size > cap {
         return Err(GitError::limit(format!(
-            "an object of {result_size} bytes is over the {OBJECT_CAP}-byte object limit"
+            "an object of {result_size} bytes is over the {cap}-byte object limit"
         )));
     }
     let mut out = Vec::with_capacity(usize::try_from(result_size).unwrap_or(0));

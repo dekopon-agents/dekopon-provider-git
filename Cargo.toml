@@ -28,6 +28,8 @@ gix-object = { version = "=0.66.1", default-features = false }
 gix-pack = { version = "=0.77.0", default-features = false, features = ["sha1"] }
 gix-imara-diff = { version = "=0.3.3", default-features = false }
 gix-zlib = { version = "=0.4.0", default-features = false }
+# The fetch's index-pack: a CRC-32 per pack entry, as the .idx records it.
+crc32fast = { version = "=1.5.6", default-features = false }
 
 [dev-dependencies]
 dekopon-provider-sdk-testkit = { git = "https://github.com/dekopon-agents/dekopon", rev = "dee551161d758792f5facccb7ea5eb00eab7c216" }

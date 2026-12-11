@@ -1,7 +1,9 @@
 use std::cell::Cell;
+use std::rc::Rc;
 
 use dekopon_provider_sdk::provider::workspace::{
-    DirEntry, EntryKind, EntryStat, Failure, File, Listing, StorageError,
+    DirEntry, EntryKind, EntryStat, Failure, File, Listing, PoolUsage, QuotaLimit, StageFrom,
+    StagedFile, StorageError,
 };
 use dekopon_provider_sdk::provider::{Storage, Workspace};
 
@@ -10,10 +12,43 @@ use crate::error::GitError;
 pub const READ_LIMIT: u64 = 16 * 1024 * 1024;
 pub const CALL_LIMIT: u32 = 4_096;
 const READ_CALL_BYTES: u64 = 256 * 1024;
+const WRITE_CALL_BYTES: usize = 1024 * 1024;
 const LIST_ENTRIES: u32 = 1_024;
+
+/// What one invocation may spend on the workspace. `git.read` keeps the broker's defaults;
+/// `git.fetch` takes the pool-sized caps the owner set for clones (D2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Limits {
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub calls: u32,
+    pub object_bytes: u64,
+    hint: &'static str,
+}
+
+pub const READ_LIMITS: Limits = Limits {
+    read_bytes: READ_LIMIT,
+    write_bytes: 0,
+    calls: CALL_LIMIT,
+    object_bytes: crate::odb::OBJECT_CAP,
+    hint: "; narrow it, for example with -- PATH",
+};
+
+pub const FETCH_LIMITS: Limits = Limits {
+    read_bytes: 262_144_000,
+    write_bytes: 262_144_000,
+    calls: 400_000,
+    object_bytes: crate::pack::FETCH_OBJECT_CAP,
+    hint: "; check out fewer paths with checkout REV -- PATH...",
+};
+
+fn mib(bytes: u64) -> String {
+    format!("{} MiB ({bytes} bytes)", bytes / 1024 / 1024)
+}
 
 pub trait Pool {
     type File;
+    type Staged;
     fn open(&self, path: &str) -> Result<Self::File, StorageError>;
     fn size(&self, file: &Self::File) -> Result<u64, StorageError>;
     fn read_at(
@@ -24,10 +59,20 @@ pub trait Pool {
     ) -> Result<Vec<u8>, StorageError>;
     fn stat(&self, path: &str) -> Result<Option<EntryStat>, StorageError>;
     fn list(&self, dir: &str, cursor: Option<&str>) -> Result<Listing, StorageError>;
+    fn stage(&self, path: &str) -> Result<Self::Staged, StorageError>;
+    fn write_at(&self, staged: &Self::Staged, offset: u64, bytes: &[u8])
+    -> Result<(), StorageError>;
+    fn publish(&self, staged: Self::Staged) -> Result<(), StorageError>;
+    fn discard(&self, staged: Self::Staged);
+    fn create_directory(&self, path: &str) -> Result<(), StorageError>;
+    fn remove(&self, path: &str) -> Result<(), StorageError>;
+    fn rename(&self, from: &str, to: &str) -> Result<(), StorageError>;
+    fn usage(&self) -> PoolUsage;
 }
 
 impl Pool for Storage<Workspace> {
     type File = File;
+    type Staged = StagedFile;
     fn open(&self, path: &str) -> Result<File, StorageError> {
         Self::open(self, path)
     }
@@ -43,6 +88,30 @@ impl Pool for Storage<Workspace> {
     fn list(&self, dir: &str, cursor: Option<&str>) -> Result<Listing, StorageError> {
         Self::list(self, dir, cursor, LIST_ENTRIES)
     }
+    fn stage(&self, path: &str) -> Result<StagedFile, StorageError> {
+        Self::stage(self, path, StageFrom::Empty)
+    }
+    fn write_at(&self, staged: &StagedFile, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        staged.write_at(offset, bytes)
+    }
+    fn publish(&self, staged: StagedFile) -> Result<(), StorageError> {
+        staged.publish()
+    }
+    fn discard(&self, staged: StagedFile) {
+        staged.discard();
+    }
+    fn create_directory(&self, path: &str) -> Result<(), StorageError> {
+        Self::create_directory(self, path)
+    }
+    fn remove(&self, path: &str) -> Result<(), StorageError> {
+        Self::remove(self, path)
+    }
+    fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
+        Self::rename(self, from, to)
+    }
+    fn usage(&self) -> PoolUsage {
+        Self::usage(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -50,13 +119,16 @@ pub struct Stats {
     pub read_bytes: u64,
     pub calls: u32,
     pub reads: u32,
+    pub write_bytes: u64,
+    pub writes: u32,
 }
 
 // Every path read is the repository directory joined to a path built from git's layout or a ref name that passed refname_ok.
 pub(crate) struct Io<'a, P: Pool> {
     pool: &'a P,
     gitdir: String,
-    stats: Cell<Stats>,
+    stats: Rc<Cell<Stats>>,
+    limits: Limits,
 }
 
 pub(crate) struct Opened<F> {
@@ -64,16 +136,35 @@ pub(crate) struct Opened<F> {
     pub(crate) size: u64,
 }
 
+pub(crate) fn join(dir: &str, rel: &str) -> String {
+    match (dir.is_empty(), rel.is_empty()) {
+        (true, _) => rel.to_owned(),
+        (false, true) => dir.to_owned(),
+        (false, false) => format!("{dir}/{rel}"),
+    }
+}
+
 impl<'a, P: Pool> Io<'a, P> {
-    pub(crate) const fn new(pool: &'a P, gitdir: String) -> Self {
+    pub(crate) fn new(pool: &'a P, gitdir: String) -> Self {
+        Self::with_limits(pool, gitdir, READ_LIMITS)
+    }
+
+    pub(crate) fn with_limits(pool: &'a P, gitdir: String, limits: Limits) -> Self {
         Self {
             pool,
             gitdir,
-            stats: Cell::new(Stats {
-                read_bytes: 0,
-                calls: 0,
-                reads: 0,
-            }),
+            stats: Rc::new(Cell::new(Stats::default())),
+            limits,
+        }
+    }
+
+    /// The same pool and budget, rooted at another directory.
+    pub(crate) fn at(&self, dir: &str) -> Self {
+        Self {
+            pool: self.pool,
+            gitdir: dir.to_owned(),
+            stats: Rc::clone(&self.stats),
+            limits: self.limits,
         }
     }
 
@@ -81,19 +172,20 @@ impl<'a, P: Pool> Io<'a, P> {
         self.stats.get()
     }
 
-    fn path(&self, rel: &str) -> String {
-        match (self.gitdir.is_empty(), rel.is_empty()) {
-            (true, _) => rel.to_owned(),
-            (false, true) => self.gitdir.clone(),
-            (false, false) => format!("{}/{rel}", self.gitdir),
-        }
+    pub(crate) const fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    pub(crate) fn path(&self, rel: &str) -> String {
+        join(&self.gitdir, rel)
     }
 
     fn call(&self, path: &str) -> Result<(), GitError> {
         let mut stats = self.stats.get();
-        if stats.calls >= CALL_LIMIT {
+        if stats.calls >= self.limits.calls {
             return Err(GitError::limit(format!(
-                "reading '{path}' would take this git call past the {CALL_LIMIT} workspace calls one invocation may make; narrow it, for example with -- PATH"
+                "reading '{path}' would take this git call past the {} workspace calls one invocation may make{}",
+                self.limits.calls, self.limits.hint
             )));
         }
         stats.calls += 1;
@@ -144,10 +236,12 @@ impl<'a, P: Pool> Io<'a, P> {
         len: u64,
     ) -> Result<Vec<u8>, GitError> {
         let used = self.stats.get().read_bytes;
-        if used.saturating_add(len) > READ_LIMIT {
+        if used.saturating_add(len) > self.limits.read_bytes {
             return Err(GitError::limit(format!(
-                "reading {len} bytes of '{}' would take this git call past the 16 MiB ({READ_LIMIT} bytes) one invocation may read from the workspace ({used} read so far); narrow it, for example with -- PATH",
-                self.path(rel)
+                "reading {len} bytes of '{}' would take this git call past the {} one invocation may read from the workspace ({used} read so far){}",
+                self.path(rel),
+                mib(self.limits.read_bytes),
+                self.limits.hint
             )));
         }
         let mut out = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
@@ -208,10 +302,140 @@ impl<'a, P: Pool> Io<'a, P> {
             }
         }
     }
+
+    fn spend_write(&self, path: &str, len: u64) -> Result<(), GitError> {
+        let used = self.stats.get().write_bytes;
+        if used.saturating_add(len) > self.limits.write_bytes {
+            return Err(GitError::limit(format!(
+                "writing {len} bytes to '{path}' would take this git call past the {} one invocation may write to the workspace ({used} written so far){}",
+                mib(self.limits.write_bytes),
+                self.limits.hint
+            )));
+        }
+        let mut stats = self.stats.get();
+        stats.write_bytes += len;
+        stats.writes += 1;
+        self.stats.set(stats);
+        Ok(())
+    }
+
+    /// Writes a whole file through a staged write, published at once. Any failure discards the
+    /// staged bytes and leaves the committed file as it was.
+    pub(crate) fn write_file(&self, rel: &str, bytes: &[u8]) -> Result<(), GitError> {
+        let path = self.path(rel);
+        self.call(&path)?;
+        let staged = self
+            .pool
+            .stage(&path)
+            .map_err(|error| write_failed(&error))?;
+        let written = (|| {
+            for (at, chunk) in bytes.chunks(WRITE_CALL_BYTES).enumerate() {
+                self.call(&path)?;
+                self.spend_write(&path, chunk.len() as u64)?;
+                self.pool
+                    .write_at(&staged, (at * WRITE_CALL_BYTES) as u64, chunk)
+                    .map_err(|error| write_failed(&error))?;
+            }
+            self.call(&path)
+        })();
+        match written {
+            Ok(()) => self
+                .pool
+                .publish(staged)
+                .map_err(|error| write_failed(&error)),
+            Err(error) => {
+                self.pool.discard(staged);
+                Err(error)
+            }
+        }
+    }
+
+    /// Creates the directory and any missing parents; an existing directory is fine.
+    pub(crate) fn create_dirs(&self, rel: &str) -> Result<(), GitError> {
+        let mut at = String::new();
+        for part in rel.split('/').filter(|part| !part.is_empty()) {
+            at = join(&at, part);
+            let path = self.path(&at);
+            if let Some(stat) = self.stat(&at)? {
+                if is_dir(&stat) {
+                    continue;
+                }
+                return Err(GitError::fatal(format!(
+                    "cannot create directory '{path}': a file is in the way"
+                )));
+            }
+            self.call(&path)?;
+            match self.pool.create_directory(&path) {
+                Ok(())
+                | Err(StorageError {
+                    failure: Failure::AlreadyExists,
+                    ..
+                }) => {}
+                Err(error) => return Err(write_failed(&error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates one directory whose parent exists.
+    pub(crate) fn create_directory(&self, rel: &str) -> Result<(), GitError> {
+        let path = self.path(rel);
+        self.call(&path)?;
+        self.pool
+            .create_directory(&path)
+            .map_err(|error| write_failed(&error))
+    }
+
+    pub(crate) fn remove(&self, rel: &str) -> Result<(), GitError> {
+        let path = self.path(rel);
+        self.call(&path)?;
+        match self.pool.remove(&path) {
+            Ok(())
+            | Err(StorageError {
+                failure: Failure::NotFound,
+                ..
+            }) => Ok(()),
+            Err(error) => Err(write_failed(&error)),
+        }
+    }
+
+    pub(crate) fn usage(&self) -> Result<PoolUsage, GitError> {
+        self.call("")?;
+        Ok(self.pool.usage())
+    }
 }
 
 pub(crate) const fn is_dir(stat: &EntryStat) -> bool {
     matches!(stat.kind, EntryKind::Directory)
+}
+
+pub(crate) const fn limit_name(limit: QuotaLimit) -> &'static str {
+    match limit {
+        QuotaLimit::FileBytes => "file-bytes (perPool.maxFileBytes)",
+        QuotaLimit::PoolBytes => "pool-bytes (perPool.maxBytes)",
+        QuotaLimit::PoolFiles => "pool-files (perPool.maxFiles)",
+        QuotaLimit::TotalBytes => "total-bytes (maxTotalBytes)",
+        QuotaLimit::FreeDisk => "free-disk (minFreeDiskBytes)",
+    }
+}
+
+/// A workspace refusal, passed on unchanged: the limit, used, cap, requested and the path.
+pub(crate) fn write_failed(error: &StorageError) -> GitError {
+    match &error.failure {
+        Failure::QuotaExceeded(refusal) => GitError::quota(format!(
+            "cannot write '{}': the workspace refused it at its {} limit: used {}, cap {}, requested {}; nothing was evicted",
+            error.path,
+            limit_name(refusal.limit),
+            refusal.used,
+            refusal.cap,
+            refusal.requested
+        )),
+        other => GitError::fatal(format!(
+            "cannot write '{}' to the workspace: {}",
+            error.path,
+            failure(other)
+        )),
+    }
 }
 
 const fn failure(failure: &Failure) -> &'static str {

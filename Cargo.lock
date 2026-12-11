@@ -734,6 +734,7 @@ name = "dekopon-git-provider"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "crc32fast",
  "dekopon-broker-host",
  "dekopon-provider-sdk",
  "dekopon-provider-sdk-testkit",

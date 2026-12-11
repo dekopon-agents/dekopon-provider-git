@@ -1,0 +1,949 @@
+//! `git.fetch` natively: protocol-v2 fetches through the `dekopon:http/client` shape into a
+//! workspace-shaped pool, against `git http-backend` on loopback, each compared with native git
+//! fetching the same wants from the same server.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+use dekopon_git_provider::{
+    Dir, FetchCommand, FetchInput, FetchOutcome, Loopback, Pool, Quota, git, run_fetch,
+};
+use dekopon_provider_sdk::provider::endpoint::Base;
+use dekopon_provider_sdk::provider::workspace::{
+    EntryStat, Failure, Listing, PoolUsage, QuotaLimit, QuotaRefusal, StorageError,
+};
+
+fn git_env(command: &mut Command) -> &mut Command {
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("LC_ALL", "C")
+}
+
+fn native(dir: &Path, args: &[&str]) -> (Vec<u8>, Vec<u8>, i32) {
+    let out = git_env(Command::new("git").arg("-C").arg(dir).args(args))
+        .output()
+        .expect("git runs");
+    (out.stdout, out.stderr, out.status.code().unwrap_or(-1))
+}
+
+fn ok(dir: &Path, args: &[&str]) -> String {
+    let (stdout, stderr, status) = native(dir, args);
+    assert_eq!(
+        status,
+        0,
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    String::from_utf8(stdout).unwrap().trim_end().to_owned()
+}
+
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let unique = format!(
+            "git-fetch-{label}-{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path.canonicalize().unwrap())
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `git http-backend` behind a minimal HTTP/1.1 server on loopback, one CGI run per request.
+struct Server {
+    port: u16,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+fn serve(root: PathBuf) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&log);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let root = root.clone();
+            let seen = Arc::clone(&seen);
+            std::thread::spawn(move || handle(stream, &root, &seen));
+        }
+    });
+    Server { port, log }
+}
+
+fn handle(stream: TcpStream, root: &Path, seen: &Mutex<Vec<String>>) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut writer = stream;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+            return;
+        };
+        let (method, target) = (method.to_owned(), target.to_owned());
+        let mut headers = BTreeMap::new();
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            let header = header.trim_end();
+            if header.is_empty() {
+                break;
+            }
+            let (name, value) = header.split_once(':').unwrap();
+            headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+        }
+        let mut body = Vec::new();
+        if headers
+            .get("transfer-encoding")
+            .is_some_and(|value| value == "chunked")
+        {
+            loop {
+                let mut size = String::new();
+                reader.read_line(&mut size).unwrap();
+                let size = usize::from_str_radix(size.trim(), 16).unwrap();
+                let mut chunk = vec![0; size + 2];
+                reader.read_exact(&mut chunk).unwrap();
+                if size == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..size]);
+            }
+        } else if let Some(length) = headers.get("content-length") {
+            body.resize(length.parse().unwrap(), 0);
+            reader.read_exact(&mut body).unwrap();
+        }
+        if headers
+            .get("content-encoding")
+            .is_some_and(|value| value == "gzip")
+        {
+            let mut gunzip = Command::new("gzip")
+                .arg("-dc")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            gunzip.stdin.take().unwrap().write_all(&body).unwrap();
+            body = gunzip.wait_with_output().unwrap().stdout;
+        }
+        let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+        let mut cgi = git_env(&mut Command::new("git"))
+            .arg("http-backend")
+            .env("GIT_PROJECT_ROOT", root)
+            .env("GIT_HTTP_EXPORT_ALL", "1")
+            .env("PATH_INFO", path)
+            .env("QUERY_STRING", query)
+            .env("REQUEST_METHOD", &method)
+            .env("REMOTE_ADDR", "127.0.0.1")
+            .env(
+                "CONTENT_TYPE",
+                headers.get("content-type").cloned().unwrap_or_default(),
+            )
+            .env("CONTENT_LENGTH", body.len().to_string())
+            .env(
+                "GIT_PROTOCOL",
+                headers.get("git-protocol").cloned().unwrap_or_default(),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        cgi.stdin.take().unwrap().write_all(&body).unwrap();
+        let out = cgi.wait_with_output().unwrap().stdout;
+        let split = out
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap_or(0);
+        let (head, payload) = (&out[..split], &out[(split + 4).min(out.len())..]);
+        let mut status = "200 OK".to_owned();
+        let mut response = String::new();
+        for line in String::from_utf8_lossy(head).split("\r\n") {
+            match line.split_once(':') {
+                Some((name, value)) if name.eq_ignore_ascii_case("status") => {
+                    value.trim().clone_into(&mut status);
+                }
+                Some(_) => response.push_str(&format!("{line}\r\n")),
+                None => {}
+            }
+        }
+        seen.lock()
+            .unwrap()
+            .push(format!("{method} {}", path.rsplit('/').next().unwrap()));
+        writer
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\n{response}Content-Length: {}\r\n\r\n",
+                    payload.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        writer.write_all(payload).unwrap();
+        if headers
+            .get("connection")
+            .is_some_and(|value| value == "close")
+        {
+            return;
+        }
+    }
+}
+
+struct Fixture {
+    tmp: TempDir,
+    server: Server,
+    base: String,
+    head: String,
+    r3: String,
+}
+
+fn write(path: &Path, bytes: &[u8]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn commit_all(work: &Path, message: &str, date: u64) -> String {
+    ok(work, &["add", "-A"]);
+    let date = format!("{date} +0000");
+    let out = git_env(Command::new("git").arg("-C").arg(work).args([
+        "-c",
+        "user.name=A",
+        "-c",
+        "user.email=a@example.com",
+        "commit",
+        "-q",
+        "-m",
+        message,
+    ]))
+    .env("GIT_AUTHOR_DATE", &date)
+    .env("GIT_COMMITTER_DATE", &date)
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    ok(work, &["rev-parse", "HEAD"])
+}
+
+/// A server repository: five commits of history, then base, head and a third round, with an
+/// executable, a symlink, nested directories, a binary file and a file over 1 MiB.
+fn fixture() -> Fixture {
+    let tmp = TempDir::new("srv");
+    let work = tmp.0.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    ok(&work, &["init", "-q", "-b", "main"]);
+    for n in 0..5 {
+        write(&work.join("README.md"), format!("history {n}\n").as_bytes());
+        commit_all(&work, &format!("history {n}"), 1_700_000_000 + n);
+    }
+    let big: Vec<u8> = (0..120_000_u32)
+        .flat_map(|n| format!("line {n}\n").into_bytes())
+        .collect();
+    write(&work.join("README.md"), b"# app\n");
+    write(&work.join("src/main.rs"), b"fn main() {}\n");
+    write(&work.join("src/lib/deep/mod.rs"), b"pub mod x;\n");
+    write(&work.join("scripts/run.sh"), b"#!/bin/sh\necho run\n");
+    std::fs::set_permissions(
+        work.join("scripts/run.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    symlink("README.md", work.join("link")).unwrap();
+    write(&work.join("gone.txt"), b"leaves in head\n");
+    write(&work.join("gone/only.txt"), b"its directory leaves too\n");
+    write(&work.join("data/big.txt"), &big);
+    write(&work.join("data/bin"), b"\x00\x01\x02binary");
+    let base = commit_all(&work, "base", 1_700_001_000);
+    write(&work.join("README.md"), b"# app\n\nNow with docs.\n");
+    write(&work.join("src/new.rs"), b"// new\n");
+    std::fs::remove_file(work.join("gone.txt")).unwrap();
+    std::fs::remove_dir_all(work.join("gone")).unwrap();
+    let mut big2 = big;
+    big2.extend_from_slice(b"one more line\n");
+    write(&work.join("data/big.txt"), &big2);
+    let head = commit_all(&work, "head\n\nwith a body", 1_700_002_000);
+    write(&work.join("src/main.rs"), b"fn main() { run(); }\n");
+    std::fs::remove_file(work.join("src/new.rs")).unwrap();
+    let r3 = commit_all(&work, "round three", 1_700_003_000);
+    let srv = tmp.0.join("srv/acme/app.git");
+    std::fs::create_dir_all(srv.parent().unwrap()).unwrap();
+    ok(
+        &tmp.0,
+        &["clone", "-q", "--bare", "--no-local", work.to_str().unwrap(), srv.to_str().unwrap()],
+    );
+    ok(&srv, &["config", "uploadpack.allowReachableSHA1InWant", "true"]);
+    ok(&srv, &["update-ref", "refs/heads/main", &base]);
+    ok(&srv, &["update-ref", "refs/pull/1/head", &head]);
+    ok(&srv, &["update-ref", "refs/pull/1/r3", &r3]);
+    let server = serve(tmp.0.join("srv"));
+    Fixture {
+        tmp,
+        server,
+        base,
+        head,
+        r3,
+    }
+}
+
+impl Fixture {
+    fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.server.port)
+    }
+
+    fn url(&self) -> String {
+        format!("{}/acme/app.git", self.origin())
+    }
+
+    fn take_requests(&self) -> Vec<String> {
+        std::mem::take(&mut *self.server.log.lock().unwrap())
+    }
+
+    fn dir(&self, name: &str) -> PathBuf {
+        let dir = self.tmp.0.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+}
+
+fn run(
+    pool: &impl Pool,
+    fx: &Fixture,
+    dir: Option<&str>,
+    command: FetchCommand,
+    args: &[&str],
+) -> FetchOutcome {
+    let base = Base::parse(&fx.origin()).unwrap();
+    run_fetch(
+        pool,
+        &Loopback::new(),
+        &base,
+        &FetchInput {
+            repository: dir.map(str::to_owned),
+            command,
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        },
+    )
+}
+
+fn succeeded(outcome: &FetchOutcome) -> String {
+    if let Some(error) = &outcome.error {
+        panic!(
+            "{error}\nstdout: {}",
+            String::from_utf8_lossy(&outcome.stdout)
+        );
+    }
+    String::from_utf8(outcome.stdout.clone()).unwrap()
+}
+
+fn failed(outcome: &FetchOutcome) -> (u8, String) {
+    let error = outcome.error.as_ref().expect("the call fails");
+    (error.status(), error.to_string())
+}
+
+fn objects(repo: &Path) -> Vec<String> {
+    let listed = ok(repo, &["cat-file", "--batch-all-objects", "--batch-check"]);
+    let mut lines: Vec<String> = listed.lines().map(str::to_owned).collect();
+    lines.sort();
+    lines
+}
+
+fn refs(repo: &Path) -> String {
+    ok(repo, &["for-each-ref", "--format=%(objectname) %(refname)"])
+}
+
+fn shallow(repo: &Path) -> String {
+    std::fs::read_to_string(repo.join("shallow")).unwrap_or_default()
+}
+
+fn packs(repo: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(repo.join("objects/pack"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "pack"))
+        .collect();
+    found.sort();
+    found
+}
+
+/// Native git fetching the same wants, keeping them where the provider keeps them; returns the
+/// server's object count from its progress.
+fn native_fetch(repo: &Path, url: &str, args: &[&str]) -> usize {
+    let mut argv = vec!["fetch", "--progress", "--no-tags", "--no-write-fetch-head"];
+    argv.extend(args.iter().take_while(|arg| arg.starts_with("--")));
+    argv.push(url);
+    argv.extend(args.iter().skip_while(|arg| arg.starts_with("--")));
+    let (_, stderr, status) = native(repo, &argv);
+    let text = String::from_utf8_lossy(&stderr);
+    assert_eq!(status, 0, "{text}");
+    text.split(['\r', '\n'])
+        .find_map(|line| line.trim().strip_prefix("remote: Total "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Each `.idx` is byte-identical to native `git index-pack` of the same `.pack`.
+fn assert_index_pack(repo: &Path, scratch: &Path) {
+    for pack in packs(repo) {
+        let copy = scratch.join(pack.file_name().unwrap());
+        std::fs::copy(&pack, &copy).unwrap();
+        ok(scratch, &["index-pack", copy.to_str().unwrap()]);
+        let theirs = std::fs::read(copy.with_extension("idx")).unwrap();
+        let ours = std::fs::read(pack.with_extension("idx")).unwrap();
+        assert!(theirs == ours, "{} differs from git index-pack", pack.display());
+    }
+}
+
+fn new_pack(repo: &Path, before: &[PathBuf]) -> PathBuf {
+    let added: Vec<PathBuf> = packs(repo).into_iter().filter(|pack| !before.contains(pack)).collect();
+    assert_eq!(added.len(), 1, "{added:?}");
+    added[0].clone()
+}
+
+fn fetched_count(out: &str) -> usize {
+    out.split("Fetched ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse().ok()).unwrap()
+}
+
+fn pack_objects(pack: &Path) -> usize {
+    let idx = std::fs::read(pack.with_extension("idx")).unwrap();
+    u32::from_be_bytes(idx[8 + 255 * 4..8 + 256 * 4].try_into().unwrap()) as usize
+}
+
+/// The tree `git archive REV` writes, as the workspace holds it: a symlink is a file holding its
+/// target, and an executable a plain file.
+fn archive(repo: &Path, rev: &str, into: &Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::create_dir_all(into).unwrap();
+    let tar = git_env(Command::new("git").arg("-C").arg(repo).args(["archive", rev]))
+        .output()
+        .unwrap()
+        .stdout;
+    let mut untar = Command::new("tar")
+        .arg("-xf")
+        .arg("-")
+        .arg("-C")
+        .arg(into)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    untar.stdin.take().unwrap().write_all(&tar).unwrap();
+    assert!(untar.wait().unwrap().success());
+    files(into, &[])
+}
+
+fn files(root: &Path, skip: &[&str]) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            let rel = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            if skip.contains(&rel.as_str()) {
+                continue;
+            }
+            let kind = entry.file_type().unwrap();
+            if kind.is_symlink() {
+                let target = std::fs::read_link(&path).unwrap();
+                out.insert(rel, target.to_string_lossy().into_owned().into_bytes());
+            } else if kind.is_dir() {
+                stack.push(path);
+            } else {
+                out.insert(rel, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn clone_fetch_by_sha_and_ref_and_check_out_match_native_git() {
+    let fx = fixture();
+    let pool_dir = fx.dir("pool");
+    let pool = Dir::new(&pool_dir);
+    let ours = pool_dir.join("repos/app.git");
+    let theirs = fx.dir("native").join("app.git");
+    let scratch = fx.dir("scratch");
+
+    std::fs::create_dir_all(pool_dir.join("repos")).unwrap();
+    let out = succeeded(&run(&pool, &fx, Some("repos"), FetchCommand::Clone, &["--bare", "acme/app", "app.git"]));
+    assert!(out.contains("at depth 1"), "{out}");
+    assert_eq!(fx.take_requests(), ["GET refs", "POST git-upload-pack", "POST git-upload-pack"]);
+    ok(
+        theirs.parent().unwrap(),
+        &["clone", "-q", "--bare", "--depth", "1", "--no-tags", &fx.url(), "app.git"],
+    );
+    fx.take_requests();
+    assert_eq!(objects(&ours), objects(&theirs));
+    assert_eq!(shallow(&ours), shallow(&theirs));
+    assert_eq!(refs(&ours), refs(&theirs));
+    assert_eq!(ok(&ours, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+
+    // By SHA, depth 1, with the kept refs as haves.
+    let before = packs(&ours);
+    let head_ref = format!("refs/fetched/{}", fx.head);
+    let out = succeeded(&run(&pool, &fx, Some("repos/app.git"), FetchCommand::Fetch, &["origin", &fx.head]));
+    assert!(out.contains(&format!("{} {head_ref}", fx.head)), "{out}");
+    assert_eq!(fx.take_requests(), ["GET refs", "POST git-upload-pack"]);
+    let total = native_fetch(&theirs, &fx.url(), &["--depth=1", &format!("+{}:{head_ref}", fx.head)]);
+    fx.take_requests();
+    assert_eq!(fetched_count(&out), total);
+    assert!(pack_objects(&new_pack(&ours, &before)) >= total);
+    assert_eq!(objects(&ours), objects(&theirs));
+    assert_eq!(shallow(&ours), shallow(&theirs));
+    assert_eq!(refs(&ours), refs(&theirs));
+
+    // By ref, incremental: only what the kept refs do not already cover.
+    let before = packs(&ours);
+    let out = succeeded(&run(&pool, &fx, Some("repos/app.git"), FetchCommand::Fetch, &["pull/1/r3"]));
+    assert!(out.contains("refs/remotes/origin/pull/1/r3"), "{out}");
+    assert_eq!(fx.take_requests(), ["GET refs", "POST git-upload-pack", "POST git-upload-pack"]);
+    let total = native_fetch(
+        &theirs,
+        &fx.url(),
+        &["--depth=1", "+refs/pull/1/r3:refs/remotes/origin/pull/1/r3"],
+    );
+    fx.take_requests();
+    let incremental = fetched_count(&out);
+    assert_eq!(incremental, total);
+    new_pack(&ours, &before);
+    assert!(incremental < 10, "{incremental} objects: the haves were not used");
+    assert_eq!(objects(&ours), objects(&theirs));
+    assert_eq!(shallow(&ours), shallow(&theirs));
+    assert_eq!(refs(&ours), refs(&theirs));
+    assert_index_pack(&ours, &scratch);
+
+    // Base and head checked out, each byte-identical to git archive.
+    for (name, rev) in [("base", &fx.base), ("head", &fx.head)] {
+        let out = succeeded(&run(
+            &pool,
+            &fx,
+            Some("repos/app.git"),
+            FetchCommand::Worktree,
+            &["add", &format!("../{name}"), rev],
+        ));
+        assert!(out.contains("HEAD is now at"), "{out}");
+        let expected = archive(&theirs, rev, &scratch.join(format!("archive-{name}")));
+        assert_eq!(files(&pool_dir.join("repos").join(name), &[".git"]), expected, "{name}");
+        assert_eq!(ok(&pool_dir.join("repos").join(name), &["rev-parse", "HEAD"]), *rev);
+    }
+    // Native git takes the worktree for a clean checkout once it refreshes the zeroed stat data.
+    let head_tree = pool_dir.join("repos/head");
+    assert_eq!(ok(&head_tree, &["-c", "core.fileMode=false", "status", "--porcelain"]), "");
+
+    // A re-checkout writes only the paths whose blob changed and removes the paths that left.
+    let changed = ok(&theirs, &["diff", "--name-status", "--no-renames", &fx.head, &fx.r3]);
+    let writes = changed.lines().filter(|line| !line.starts_with('D')).count();
+    let removes = changed.lines().filter(|line| line.starts_with('D')).count();
+    let out = succeeded(&run(&pool, &fx, Some("repos/head"), FetchCommand::Checkout, &[&fx.r3]));
+    assert!(
+        out.contains(&format!("Updated {writes} files")) && out.contains(&format!("removed {removes} in")),
+        "{out}\n{changed}"
+    );
+    let expected = archive(&theirs, &fx.r3, &scratch.join("archive-r3"));
+    assert_eq!(files(&head_tree, &[".git"]), expected);
+    assert_eq!(ok(&head_tree, &["rev-parse", "HEAD"]), fx.r3);
+}
+
+#[test]
+fn a_non_bare_clone_checks_out_head_and_reads_through_git_read() {
+    let fx = fixture();
+    let pool_dir = fx.dir("pool");
+    let pool = Dir::new(&pool_dir);
+    let out = succeeded(&run(&pool, &fx, None, FetchCommand::Clone, &[&fx.url(), "app"]));
+    assert!(out.contains("Checked out"), "{out}");
+    let theirs = fx.dir("native").join("app");
+    ok(theirs.parent().unwrap(), &["clone", "-q", "--depth", "1", "--no-tags", &fx.url(), "app"]);
+    let ours = pool_dir.join("app");
+    assert_eq!(objects(&ours), objects(&theirs));
+    assert_eq!(shallow(&ours.join(".git")), shallow(&theirs.join(".git")));
+    assert_eq!(refs(&ours), refs(&theirs));
+    assert_eq!(files(&ours, &[".git"]), files(&theirs, &[".git"]));
+    let read = git(&pool, Some("app"), &["log", "--format=%H %s"]);
+    assert!(read.error.is_none());
+    assert_eq!(read.stdout, native(&theirs, &["log", "--format=%H %s"]).0);
+}
+
+#[test]
+fn shallow_reads_answer_as_native_git_does() {
+    let fx = fixture();
+    let pool_dir = fx.dir("pool");
+    let pool = Dir::new(&pool_dir);
+    succeeded(&run(&pool, &fx, None, FetchCommand::Clone, &["--bare", "acme/app", "app.git"]));
+    succeeded(&run(&pool, &fx, Some("app.git"), FetchCommand::Fetch, &[&fx.base, &fx.head]));
+    let theirs = fx.dir("native").join("app.git");
+    ok(theirs.parent().unwrap(), &["clone", "-q", "--bare", "--depth", "1", "--no-tags", &fx.url(), "app.git"]);
+    native_fetch(&theirs, &fx.url(), &["--depth=1", &format!("+{0}:refs/fetched/{0}", fx.base), &format!("+{0}:refs/fetched/{0}", fx.head)]);
+    for argv in [
+        vec!["log".to_owned(), "--format=%H %s".to_owned(), format!("{}..{}", fx.base, fx.head)],
+        vec!["diff".to_owned(), format!("{}...{}", fx.base, fx.head)],
+        vec!["diff".to_owned(), "--name-status".to_owned(), fx.base.clone(), fx.head.clone()],
+        vec!["log".to_owned(), "--oneline".to_owned(), fx.head.clone()],
+    ] {
+        let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let got = git(&pool, Some("app.git"), &words);
+        let (stdout, stderr, status) = native(&theirs, &words);
+        assert_eq!(got.stdout, stdout, "{argv:?}");
+        assert_eq!(
+            got.error.as_ref().map_or(0, |error| i32::from(error.status())),
+            status,
+            "{argv:?}"
+        );
+        if let Some(error) = &got.error {
+            assert_eq!(format!("{error}\n"), String::from_utf8_lossy(&stderr), "{argv:?}");
+        }
+    }
+}
+
+#[test]
+fn quota_refuses_a_fetch_and_a_checkout_and_evicts_nothing() {
+    let fx = fixture();
+    let pool_dir = fx.dir("pool");
+    succeeded(&run(&Dir::new(&pool_dir), &fx, None, FetchCommand::Clone, &["--bare", "acme/app", "app.git"]));
+    let repo = pool_dir.join("app.git");
+    let before_refs = refs(&repo);
+    let before_packs = packs(&repo);
+    let before_files = files(&pool_dir, &[]);
+    let used: u64 = before_files.values().map(|bytes| bytes.len() as u64).sum();
+
+    let tight = Dir::with_quota(&pool_dir, Quota { max_bytes: used + 200, ..Quota::DEFAULT });
+    let refused = run(&tight, &fx, Some("app.git"), FetchCommand::Fetch, &[&fx.head]);
+    assert!(refused.error.is_some(), "{}", String::from_utf8_lossy(&refused.stdout));
+    let (status, message) = failed(&refused);
+    assert_eq!(status, 128, "{message}");
+    assert!(message.contains("pool-bytes (perPool.maxBytes)") && message.contains(".pack'"), "{message}");
+    assert!(message.contains("nothing was evicted"), "{message}");
+    assert_eq!(refs(&repo), before_refs);
+    assert_eq!(packs(&repo), before_packs);
+    assert_eq!(files(&pool_dir, &[]), before_files);
+    let read = git(&tight, Some("app.git"), &["show", &format!("{}:README.md", fx.base)]);
+    assert_eq!(read.stdout, b"# app\n");
+
+    let roomy = Dir::new(&pool_dir);
+    succeeded(&run(&roomy, &fx, Some("app.git"), FetchCommand::Fetch, &[&fx.head]));
+    let after_fetch = files(&pool_dir, &[]);
+    let used: u64 = after_fetch.values().map(|bytes| bytes.len() as u64).sum();
+    let tight = Dir::with_quota(&pool_dir, Quota { max_bytes: used + 100_000, ..Quota::DEFAULT });
+    let refused = run(&tight, &fx, Some("app.git"), FetchCommand::Worktree, &["add", "../head", &fx.head]);
+    let (status, message) = failed(&refused);
+    assert_eq!(status, 128, "{message}");
+    assert!(message.contains("pool-bytes (perPool.maxBytes)") && message.contains("short"), "{message}");
+    assert_eq!(files(&pool_dir, &[]), after_fetch, "a refused checkout leaves nothing behind");
+
+    let entries = Dir::new(&pool_dir).usage().files;
+    let few = Dir::with_quota(&pool_dir, Quota { max_files: entries + 5, ..Quota::DEFAULT });
+    let (_, message) = failed(&run(&few, &fx, Some("app.git"), FetchCommand::Worktree, &["add", "../head", &fx.head]));
+    assert!(message.contains("pool-files (perPool.maxFiles)"), "{message}");
+    assert_eq!(files(&pool_dir, &[]), after_fetch);
+
+    let racing = Racing { dir: Dir::new(&pool_dir), left: std::cell::Cell::new(6) };
+    let (_, message) = failed(&run(&racing, &fx, Some("app.git"), FetchCommand::Worktree, &["add", "../head", &fx.head]));
+    assert!(message.contains("'head' is incomplete"), "{message}");
+    assert!(!pool_dir.join("app.git/worktrees/head/index").exists());
+}
+
+/// A pool where another writer takes the room after a number of writes.
+struct Racing {
+    dir: Dir,
+    left: std::cell::Cell<u32>,
+}
+
+impl Pool for Racing {
+    type File = <Dir as Pool>::File;
+    type Staged = <Dir as Pool>::Staged;
+    fn open(&self, path: &str) -> Result<Self::File, StorageError> {
+        self.dir.open(path)
+    }
+    fn size(&self, file: &Self::File) -> Result<u64, StorageError> {
+        self.dir.size(file)
+    }
+    fn read_at(&self, file: &Self::File, offset: u64, max: u32) -> Result<Vec<u8>, StorageError> {
+        self.dir.read_at(file, offset, max)
+    }
+    fn stat(&self, path: &str) -> Result<Option<EntryStat>, StorageError> {
+        self.dir.stat(path)
+    }
+    fn list(&self, dir: &str, cursor: Option<&str>) -> Result<Listing, StorageError> {
+        self.dir.list(dir, cursor)
+    }
+    fn stage(&self, path: &str) -> Result<Self::Staged, StorageError> {
+        self.dir.stage(path)
+    }
+    fn write_at(&self, staged: &Self::Staged, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        if self.left.get() == 0 {
+            return Err(StorageError {
+                path: "elsewhere".to_owned(),
+                failure: Failure::QuotaExceeded(QuotaRefusal {
+                    limit: QuotaLimit::PoolBytes,
+                    used: 1,
+                    cap: 1,
+                    requested: bytes.len() as u64,
+                }),
+            });
+        }
+        self.left.set(self.left.get() - 1);
+        self.dir.write_at(staged, offset, bytes)
+    }
+    fn publish(&self, staged: Self::Staged) -> Result<(), StorageError> {
+        self.dir.publish(staged)
+    }
+    fn discard(&self, staged: Self::Staged) {
+        self.dir.discard(staged);
+    }
+    fn create_directory(&self, path: &str) -> Result<(), StorageError> {
+        self.dir.create_directory(path)
+    }
+    fn remove(&self, path: &str) -> Result<(), StorageError> {
+        self.dir.remove(path)
+    }
+    fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
+        self.dir.rename(from, to)
+    }
+    fn usage(&self) -> PoolUsage {
+        self.dir.usage()
+    }
+}
+
+#[test]
+fn paths_and_origins_outside_their_bounds_are_refused() {
+    let fx = fixture();
+    let pool_dir = fx.dir("pool");
+    let pool = Dir::new(&pool_dir);
+    for spec in ["https://evil.example/acme/app", "http://127.0.0.2:1/acme/app"] {
+        let (status, message) = failed(&run(&pool, &fx, None, FetchCommand::Clone, &[spec]));
+        assert_eq!(status, 128);
+        assert!(message.contains("is not on the configured origin"), "{message}");
+    }
+    assert!(fx.take_requests().is_empty(), "nothing left for another host");
+    succeeded(&run(&pool, &fx, None, FetchCommand::Clone, &["--bare", "acme/app", "app.git"]));
+    for args in [&["add", "../../x", "HEAD"][..], &["add", "/abs", "HEAD"]] {
+        let (_, message) = failed(&run(&pool, &fx, Some("app.git"), FetchCommand::Worktree, args));
+        assert!(message.contains("outside the workspace"), "{message}");
+    }
+    let (_, message) = failed(&run(&pool, &fx, Some("../app.git"), FetchCommand::Fetch, &[&fx.head]));
+    assert!(message.contains("no '..'"), "{message}");
+    let (_, message) = failed(&run(&pool, &fx, Some("app.git"), FetchCommand::Fetch, &["+main:refs/x"]));
+    assert!(message.contains("not supported"), "{message}");
+    let (_, message) = failed(&run(&pool, &fx, Some("app.git"), FetchCommand::Fetch, &["../../etc"]));
+    assert!(message.contains("invalid refspec"), "{message}");
+    // A config edited to point elsewhere does not move the origin.
+    let config = pool_dir.join("app.git/config");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace(&fx.origin(), "https://evil.example")).unwrap();
+    let (_, message) = failed(&run(&pool, &fx, Some("app.git"), FetchCommand::Fetch, &[&fx.head]));
+    assert!(message.contains("is not on the configured origin"), "{message}");
+}
+
+#[test]
+fn a_tree_naming_a_path_outside_the_checkout_is_refused_before_any_write() {
+    let fx = fixture();
+    let srv = fx.tmp.0.join("srv/acme/app.git");
+    let blob = {
+        let mut child = git_env(Command::new("git").arg("-C").arg(&srv).args(["hash-object", "-w", "--stdin"]))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"owned\n").unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap().trim().to_owned()
+    };
+    let mut raw = b"100644 ..\0".to_vec();
+    raw.extend_from_slice(&hex(&blob));
+    let tree = {
+        let mut child = git_env(Command::new("git").arg("-C").arg(&srv).args(["hash-object", "-t", "tree", "-w", "--literally", "--stdin"]))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&raw).unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap().trim().to_owned()
+    };
+    let evil = {
+        let out = git_env(Command::new("git").arg("-C").arg(&srv).args(["commit-tree", &tree, "-m", "evil"]))
+            .env("GIT_AUTHOR_NAME", "A")
+            .env("GIT_AUTHOR_EMAIL", "a@example.com")
+            .env("GIT_COMMITTER_NAME", "A")
+            .env("GIT_COMMITTER_EMAIL", "a@example.com")
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    ok(&srv, &["update-ref", "refs/heads/evil", &evil]);
+    let pool_dir = fx.dir("pool");
+    let pool = Dir::new(&pool_dir);
+    succeeded(&run(&pool, &fx, None, FetchCommand::Clone, &["--bare", "acme/app", "app.git"]));
+    succeeded(&run(&pool, &fx, Some("app.git"), FetchCommand::Fetch, &["evil"]));
+    let before = files(&pool_dir, &[]);
+    let (_, message) = failed(&run(&pool, &fx, Some("app.git"), FetchCommand::Worktree, &["add", "../w", &evil]));
+    assert!(message.contains("invalid path '..'"), "{message}");
+    assert_eq!(files(&pool_dir, &[]), before);
+}
+
+fn hex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+        .collect()
+}
+
+/// `dekopon:http/client`'s `send` through `curl`, for the proof of concept's one live run
+/// against github.com; the loopback tests use the provider's own `Loopback`.
+struct Curl;
+
+impl dekopon_git_provider::Transport for Curl {
+    fn send(
+        &self,
+        request: dekopon_provider_sdk::provider::Request,
+    ) -> Result<dekopon_provider_sdk::provider::Response, dekopon_provider_sdk::provider::HttpError> {
+        let mut command = Command::new("curl");
+        command.args(["-sS", "--http1.1", "-D", "-", "-o", "-", "-X", &request.method]);
+        for header in &request.headers {
+            command.arg("-H").arg(format!("{}: {}", header.name, String::from_utf8_lossy(&header.value)));
+        }
+        if !request.body.is_empty() {
+            command.args(["--data-binary", "@-"]);
+        }
+        command.arg(&request.uri).stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(&request.body).unwrap();
+        let out = child.wait_with_output().unwrap().stdout;
+        let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&out[..split]).into_owned();
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        Ok(dekopon_provider_sdk::provider::Response {
+            status,
+            headers: Vec::new(),
+            body: out[split + 4..].to_vec(),
+        })
+    }
+}
+
+/// The proof of concept on a real repository. `GIT_FETCH_POC_ORIGIN` is the origin (a loopback
+/// `git http-backend` over a dekopon mirror, or `https://github.com` for the one live run),
+/// `GIT_FETCH_POC_REPO` the `OWNER/REPO`, and `GIT_FETCH_POC_REVS` the base, the head and the
+/// next head. Prints what the card measures; asserts what it claims.
+#[test]
+#[ignore = "needs GIT_FETCH_POC_ORIGIN, GIT_FETCH_POC_REPO and GIT_FETCH_POC_REVS"]
+fn proof_of_concept() {
+    let origin = std::env::var("GIT_FETCH_POC_ORIGIN").unwrap();
+    let repo = std::env::var("GIT_FETCH_POC_REPO").unwrap();
+    let revs = std::env::var("GIT_FETCH_POC_REVS").unwrap();
+    let revs: Vec<&str> = revs.split(',').collect();
+    let (base, head, next) = (revs[0], revs[1], revs[2]);
+    let url = format!("{origin}/{repo}.git");
+    let tmp = TempDir::new("poc");
+    let pool_dir = tmp.0.join("pool");
+    std::fs::create_dir_all(&pool_dir).unwrap();
+    let pool = Dir::new(&pool_dir);
+    let base_url = Base::parse(&origin).unwrap();
+    let loopback = Loopback::new();
+    let curl = Curl;
+    let call = |dir: Option<&str>, command, args: &[&str]| {
+        let input = FetchInput {
+            repository: dir.map(str::to_owned),
+            command,
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        };
+        let started = std::time::Instant::now();
+        let outcome = if origin.starts_with("https://") {
+            run_fetch(&pool, &curl, &base_url, &input)
+        } else {
+            run_fetch(&pool, &loopback, &base_url, &input)
+        };
+        let elapsed = started.elapsed();
+        let out = succeeded(&outcome);
+        println!(
+            "git {command:?} {args:?}: {:.0} ms; {} requests, {} bytes received; workspace: {} calls, {} bytes read, {} bytes written in {} writes\n  {}",
+            elapsed.as_secs_f64() * 1000.0,
+            outcome.traffic.requests,
+            outcome.traffic.received,
+            outcome.stats.calls,
+            outcome.stats.read_bytes,
+            outcome.stats.write_bytes,
+            outcome.stats.writes,
+            out.trim_end().replace('\n', "\n  ")
+        );
+        out
+    };
+    let native_dir = tmp.0.join("native");
+    std::fs::create_dir_all(&native_dir).unwrap();
+    let theirs = native_dir.join("repo.git");
+    let scratch = tmp.0.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    std::fs::create_dir_all(pool_dir.join("repos")).unwrap();
+    let ours = pool_dir.join("repos/repo.git");
+    // Cold: the clone's own fetch of HEAD, then #1062's base and head by SHA into the pool.
+    let started = std::time::Instant::now();
+    let out = call(Some("repos"), FetchCommand::Clone, &["--bare", &repo, "repo.git"]);
+    let native_started = std::time::Instant::now();
+    let (_, stderr, status) = native(&native_dir, &["clone", "--bare", "--progress", "--depth", "1", "--no-tags", &url, "repo.git"]);
+    assert_eq!(status, 0);
+    let total = String::from_utf8_lossy(&stderr)
+        .split(['\r', '\n'])
+        .find_map(|line| line.trim().strip_prefix("remote: Total ").and_then(|rest| rest.split_whitespace().next()).and_then(|n| n.parse::<usize>().ok()))
+        .unwrap_or(0);
+    println!("native clone: {total} objects in {:.0} ms", native_started.elapsed().as_secs_f64() * 1000.0);
+    assert_eq!(fetched_count(&out), total);
+    let out = call(Some("repos/repo.git"), FetchCommand::Fetch, &["origin", base, head]);
+    let cold_fetch = started.elapsed();
+    let native_started = std::time::Instant::now();
+    let total = native_fetch(&theirs, &url, &["--depth=1", &format!("+{base}:refs/fetched/{base}"), &format!("+{head}:refs/fetched/{head}")]);
+    println!("native fetch of base and head: {total} objects in {:.0} ms", native_started.elapsed().as_secs_f64() * 1000.0);
+    assert_eq!(fetched_count(&out), total);
+    for (name, rev) in [("base", base), ("head", head)] {
+        call(Some("repos/repo.git"), FetchCommand::Worktree, &["add", &format!("../{name}"), rev]);
+        let expected = archive(&theirs, rev, &scratch.join(name));
+        let got = files(&pool_dir.join("repos").join(name), &[".git"]);
+        assert_eq!(got.len(), expected.len(), "{name}: file set");
+        assert!(got == expected, "{name}: bytes differ from git archive");
+        println!("{name}: {} files byte-identical to git archive {rev}", got.len());
+    }
+    println!("cold (fetch base and head, check both out): {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
+    let _ = cold_fetch;
+    // Warm: the next head, with the kept refs as haves, and the re-checkout of head.
+    let started = std::time::Instant::now();
+    let out = call(Some("repos/repo.git"), FetchCommand::Fetch, &["origin", next]);
+    let total = native_fetch(&theirs, &url, &["--depth=1", &format!("+{next}:refs/fetched/{next}")]);
+    println!("native incremental fetch: {total} objects");
+    assert_eq!(fetched_count(&out), total);
+    call(Some("repos/head"), FetchCommand::Checkout, &[next]);
+    println!("warm (fetch next head, re-check out head): {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
+    let expected = archive(&theirs, next, &scratch.join("next"));
+    assert!(files(&pool_dir.join("repos/head"), &[".git"]) == expected, "re-checkout differs");
+    let ours_objects = objects(&ours);
+    let theirs_objects = objects(&theirs);
+    let ours_ids: std::collections::BTreeSet<&str> = ours_objects.iter().map(|line| &line[..40]).collect();
+    let theirs_ids: std::collections::BTreeSet<&str> = theirs_objects.iter().map(|line| &line[..40]).collect();
+    assert_eq!(ours_ids, theirs_ids, "object sets differ");
+    assert_eq!(refs(&ours), refs(&theirs));
+    println!("objects: {} in both repositories; refs equal", ours_ids.len());
+    assert_index_pack(&ours, &scratch);
+    println!("every .idx byte-identical to git index-pack");
+    assert_eq!(shallow(&ours), shallow(&theirs));
+    println!("shallow equal: {} boundaries", shallow(&ours).lines().count());
+    println!("pool: {} bytes in {} files", files(&pool_dir, &[]).values().map(|b| b.len()).sum::<usize>(), files(&pool_dir, &[]).len());
+}

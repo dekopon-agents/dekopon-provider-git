@@ -5,6 +5,8 @@ use dekopon_provider_sdk::provider::{Code, Failure};
 const FATAL: Code = Code::new("fatal").exiting(128);
 const UNSUPPORTED: Code = Code::new("unsupported").exiting(129);
 const READ_LIMIT: Code = Code::new("read-limit").exiting(128);
+const QUOTA: Code = Code::new("quota-exceeded").exiting(128);
+const ERROR: Code = Code::new("error");
 
 #[derive(Debug)]
 pub struct GitError {
@@ -36,6 +38,37 @@ impl GitError {
             message: format!("fatal: {}", message.into()),
             keep_output: false,
         }
+    }
+
+    pub(crate) fn quota(message: impl Into<String>) -> Self {
+        Self {
+            code: QUOTA,
+            message: format!("fatal: {}", message.into()),
+            keep_output: true,
+        }
+    }
+
+    pub(crate) fn usage(message: impl Into<String>) -> Self {
+        Self {
+            code: Code::USAGE,
+            message: message.into(),
+            keep_output: false,
+        }
+    }
+
+    /// Native git's `error:` failures that exit 1; the message carries its own prefix.
+    pub(crate) fn exit1(message: impl Into<String>) -> Self {
+        Self {
+            code: ERROR,
+            message: message.into(),
+            keep_output: true,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn context(mut self, note: impl std::fmt::Display) -> Self {
+        self.message = format!("{}\n{note}", self.message);
+        self
     }
 
     pub(crate) fn ambiguous(arg: &str) -> Self {

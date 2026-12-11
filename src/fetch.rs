@@ -1,0 +1,986 @@
+use std::collections::{BTreeSet, HashSet};
+
+use dekopon_provider_sdk::provider::endpoint::Base;
+use gix_hash::ObjectId;
+use gix_object::Kind;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::error::GitError;
+use crate::index::{self, Entries, Tracked};
+use crate::layout::{self, Location};
+use crate::odb::{Odb, refname_ok};
+use crate::pack;
+use crate::pool::{FETCH_LIMITS, Io, Pool, Stats, join, limit_name};
+use crate::remote::{Depth, Remote, Traffic, Transport, Want};
+use crate::repo;
+
+/// The commands `git.fetch` runs.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum FetchCommand {
+    Clone,
+    Fetch,
+    Checkout,
+    Worktree,
+}
+
+impl FetchCommand {
+    pub(crate) fn parse(word: &str) -> Option<Self> {
+        Some(match word {
+            "clone" => Self::Clone,
+            "fetch" => Self::Fetch,
+            "checkout" => Self::Checkout,
+            "worktree" => Self::Worktree,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+#[schemars(
+    description = "Clone or fetch a repository from the owner's git origin into the conversation's workspace, or check out a revision into a working tree there. Shallow (depth 1) unless told otherwise."
+)]
+pub struct FetchInput {
+    /// The directory git runs in, relative to the workspace root, as `git -C` takes it; the root when absent. No leading `/` and no `..`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 4096))]
+    pub repository: Option<String>,
+    pub command: FetchCommand,
+    /// The command's arguments as git takes them, for example `["--depth", "1", "dekopon-agents/dekopon", "repos/dekopon.git"]`.
+    #[serde(default)]
+    #[schemars(length(max = 256))]
+    pub args: Vec<String>,
+}
+
+pub struct FetchOutcome {
+    pub stdout: Vec<u8>,
+    pub error: Option<GitError>,
+    pub stats: Stats,
+    pub traffic: Traffic,
+}
+
+struct Ctx<'a, P: Pool, T: Transport> {
+    io: Io<'a, P>,
+    transport: &'a T,
+    base: &'a Base,
+    cwd: String,
+    out: String,
+    traffic: Traffic,
+}
+
+pub fn run<P: Pool, T: Transport>(
+    pool: &P,
+    transport: &T,
+    base: &Base,
+    input: &FetchInput,
+) -> FetchOutcome {
+    let cwd = match input.repository.as_deref() {
+        None => Ok(String::new()),
+        Some(dir) => crate::input::repository_dir(dir).map_err(|_| {
+            GitError::fatal(format!(
+                "cannot change to '{dir}': paths are relative to the workspace root, with no leading '/' and no '..'"
+            ))
+        }),
+    };
+    let io = Io::with_limits(pool, String::new(), FETCH_LIMITS);
+    let mut ctx = Ctx {
+        io,
+        transport,
+        base,
+        cwd: cwd.as_ref().cloned().unwrap_or_default(),
+        out: String::new(),
+        traffic: Traffic::default(),
+    };
+    let result = cwd.and_then(|_| {
+        ctx.check_cwd()?;
+        match input.command {
+            FetchCommand::Clone => ctx.clone(&input.args),
+            FetchCommand::Fetch => ctx.fetch(&input.args),
+            FetchCommand::Checkout => ctx.checkout(&input.args),
+            FetchCommand::Worktree => ctx.worktree(&input.args),
+        }
+    });
+    FetchOutcome {
+        stdout: ctx.out.into_bytes(),
+        error: result.err(),
+        stats: ctx.io.stats(),
+        traffic: ctx.traffic,
+    }
+}
+
+fn usage(message: impl Into<String>) -> GitError {
+    GitError::usage(message)
+}
+
+fn number(option: &str, value: Option<&str>) -> Result<u32, GitError> {
+    let value = value.ok_or_else(|| usage(format!("error: option `{option}' requires a value")))?;
+    value
+        .parse::<u32>()
+        .ok()
+        .filter(|depth| *depth >= 1)
+        .ok_or_else(|| GitError::fatal(format!("depth {value} is not a positive number")))
+}
+
+/// Pulls `--depth N`, `--depth=N`, `--deepen N` and `--deepen=N` out of `args`.
+fn depth_option(args: &[String], allow_deepen: bool) -> Result<(Depth, Vec<String>), GitError> {
+    let mut depth = Depth::default();
+    let mut seen = false;
+    let mut rest = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let (option, inline) = match arg.split_once('=') {
+            Some((option, value)) if option.starts_with("--") => (option, Some(value)),
+            _ => (arg.as_str(), None),
+        };
+        let deepen = match option {
+            "--depth" => false,
+            "--deepen" if allow_deepen => true,
+            _ => {
+                rest.push(arg.clone());
+                continue;
+            }
+        };
+        if seen {
+            return Err(GitError::fatal("options '--depth' and '--deepen' cannot be used together"));
+        }
+        seen = true;
+        let value = match inline {
+            Some(value) => Some(value),
+            None => iter.next().map(String::as_str),
+        };
+        let n = number(option, value)?;
+        depth = if deepen { Depth::Deepen(n) } else { Depth::Depth(n) };
+    }
+    Ok((depth, rest))
+}
+
+fn depth_text(depth: Depth) -> String {
+    match depth {
+        Depth::Depth(n) => format!("at depth {n}"),
+        Depth::Deepen(n) => format!("deepened by {n}"),
+        Depth::Full => "with full history".to_owned(),
+    }
+}
+
+fn valid_name(part: &str, max: usize, dots: bool) -> bool {
+    !part.is_empty()
+        && part.len() <= max
+        && part != "."
+        && part != ".."
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || (dots && matches!(byte, b'.' | b'_')))
+}
+
+/// `OWNER/REPO`, from `OWNER/REPO[.git]` or a URL on the owner's origin.
+pub(crate) fn repository_path(base: &Base, spec: &str) -> Result<String, GitError> {
+    let rest = if spec.contains("://") {
+        spec.strip_prefix(base.as_str())
+            .and_then(|rest| rest.strip_prefix('/'))
+            .ok_or_else(|| {
+                GitError::fatal(format!(
+                    "'{spec}' is not on the configured origin {base}; this provider fetches only from there"
+                ))
+            })?
+    } else {
+        spec
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    match rest.split_once('/') {
+        Some((owner, name)) if valid_name(owner, 39, false) && valid_name(name, 100, true) => {
+            Ok(format!("{owner}/{name}"))
+        }
+        _ => Err(GitError::fatal(format!(
+            "repository '{spec}' is not OWNER/REPO or a URL on {base}"
+        ))),
+    }
+}
+
+fn url(base: &Base, path: &str) -> Result<String, GitError> {
+    base.join(&format!("/{path}.git"))
+        .map_err(|error| GitError::fatal(error.to_string()))
+}
+
+fn subject(raw: &[u8]) -> String {
+    let message = raw
+        .windows(2)
+        .position(|pair| pair == b"\n\n")
+        .map_or(&[][..], |at| &raw[at + 2..]);
+    let line = message.split(|&byte| byte == b'\n').next().unwrap_or_default();
+    String::from_utf8_lossy(line).into_owned()
+}
+
+/// A tree entry's path is checked as git's verify_path does before anything is written.
+fn checked_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name != b"."
+        && name != b".."
+        && !name.eq_ignore_ascii_case(b".git")
+        && !name.contains(&b'/')
+        && !name.contains(&0)
+}
+
+/// What a new worktree adds beside its tree, written once the checkout is known to fit.
+struct Extra<'a> {
+    bytes: u64,
+    entries: u64,
+    setup: &'a dyn Fn() -> Result<(), GitError>,
+}
+
+#[derive(Default)]
+struct Written {
+    files: u64,
+    bytes: u64,
+    removed: u64,
+}
+
+impl<P: Pool, T: Transport> Ctx<'_, P, T> {
+    fn check_cwd(&self) -> Result<(), GitError> {
+        if self.cwd.is_empty() {
+            return Ok(());
+        }
+        match self.io.stat(&self.cwd)? {
+            Some(stat) if crate::pool::is_dir(&stat) => Ok(()),
+            Some(_) => Err(GitError::fatal(format!("cannot change to '{}': Not a directory", self.cwd))),
+            None => Err(GitError::fatal(format!(
+                "cannot change to '{}': No such file or directory",
+                self.cwd
+            ))),
+        }
+    }
+
+    fn place(&self, path: &str) -> Result<String, GitError> {
+        layout::resolve(&self.cwd, path).ok_or_else(|| {
+            GitError::fatal(format!("'{path}' is outside the workspace"))
+        })
+    }
+
+    fn locate(&self) -> Result<Location, GitError> {
+        layout::discover(&self.io, &self.cwd)?.ok_or_else(|| {
+            GitError::fatal("not a git repository (or any of the parent directories): .git")
+        })
+    }
+
+    fn empty_or_missing(&self, dir: &str) -> Result<bool, GitError> {
+        match self.io.stat(dir)? {
+            None => Ok(true),
+            Some(stat) if crate::pool::is_dir(&stat) => {
+                Ok(self.io.list(dir)?.unwrap_or_default().is_empty())
+            }
+            Some(_) => Ok(false),
+        }
+    }
+
+    fn note(&mut self, remote: &Remote<'_, T>) {
+        let traffic = remote.traffic();
+        self.traffic.requests += traffic.requests;
+        self.traffic.received += traffic.received;
+    }
+
+    /// Writes the pack and then its index, so a reader never sees an unindexed pack. A refusal
+    /// of either discards what this call wrote and touches nothing else.
+    fn write_pack(&self, gitdir: &Io<'_, P>, pack: &[u8], indexed: &pack::Indexed) -> Result<(), GitError> {
+        let stem = format!("objects/pack/pack-{}", indexed.checksum);
+        gitdir.write_file(&format!("{stem}.pack"), pack)?;
+        if let Err(error) = gitdir.write_file(&format!("{stem}.idx"), &indexed.idx) {
+            gitdir.remove(&format!("{stem}.pack"))?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn remove_tree(&self, dir: &str) -> Result<(), GitError> {
+        for entry in self.io.list(dir)?.unwrap_or_default() {
+            let path = join(dir, &entry.name);
+            if crate::pool::is_dir(&entry.stat) {
+                self.remove_tree(&path)?;
+            } else {
+                self.io.remove(&path)?;
+            }
+        }
+        self.io.remove(dir)
+    }
+
+    fn clone(&mut self, args: &[String]) -> Result<(), GitError> {
+        let (depth, rest) = depth_option(args, false)?;
+        let mut bare = false;
+        let mut positional = Vec::new();
+        let mut dashdash = false;
+        for arg in rest {
+            match arg.as_str() {
+                "--bare" if !dashdash => bare = true,
+                "--" if !dashdash => dashdash = true,
+                "-q" | "--quiet" | "--no-tags" | "--single-branch" if !dashdash => {}
+                option if option.starts_with('-') && !dashdash => {
+                    return Err(GitError::unsupported(format!(
+                        "error: git clone: '{option}' is not supported by this provider; it takes --depth N and --bare"
+                    )));
+                }
+                _ => positional.push(arg),
+            }
+        }
+        let (spec, dir) = match positional.as_slice() {
+            [spec] => (spec, None),
+            [spec, dir] => (spec, Some(dir)),
+            [] => return Err(usage("fatal: You must specify a repository to clone.")),
+            _ => return Err(usage("fatal: Too many arguments.")),
+        };
+        let path = repository_path(self.base, spec)?;
+        let name = path.rsplit_once('/').map_or(path.as_str(), |(_, name)| name);
+        let dir = match dir {
+            Some(dir) => dir.clone(),
+            None if bare => format!("{name}.git"),
+            None => name.to_owned(),
+        };
+        let target = self.place(&dir)?;
+        if target.is_empty() || !self.empty_or_missing(&target)? {
+            return Err(GitError::fatal(format!(
+                "destination path '{dir}' already exists and is not an empty directory."
+            )));
+        }
+        let remote = Remote::new(self.transport, url(self.base, &path)?);
+        let fetched = (|| {
+            remote.discover()?;
+            let head = remote
+                .ls_refs(&["HEAD".to_owned()])?
+                .into_iter()
+                .find(|found| found.name == "HEAD")
+                .ok_or_else(|| GitError::fatal("You appear to have cloned an empty repository; this provider clones a repository with a HEAD"))?;
+            let branch = head
+                .symref_target
+                .as_deref()
+                .and_then(|target| target.strip_prefix("refs/heads/"))
+                .filter(|branch| refname_ok(&format!("refs/heads/{branch}")))
+                .map(str::to_owned);
+            let fetched = remote.fetch(&Want {
+                wants: vec![head.id],
+                depth,
+                ..Want::default()
+            })?;
+            Ok::<_, GitError>((head.id, branch, fetched))
+        })();
+        self.note(&remote);
+        let (head, branch, fetched) = fetched?;
+        let wire = fetched.pack.len();
+        let (pack_bytes, indexed) = pack::index(fetched.pack, &mut |_| Ok(None))?;
+        let existed = self.io.stat(&target)?.is_some();
+        self.out.push_str(&format!("Cloning into {}'{dir}'...\n", if bare { "bare repository " } else { "" }));
+        let gitdir_path = if bare { target.clone() } else { join(&target, ".git") };
+        let written = (|| {
+            self.io.create_dirs(&gitdir_path)?;
+            let gitdir = self.io.at(&gitdir_path);
+            repo::init(&gitdir, bare, &url(self.base, &path)?)?;
+            match &branch {
+                Some(branch) => repo::write_symref(&gitdir, "HEAD", &format!("refs/heads/{branch}"))?,
+                None => gitdir.write_file("HEAD", format!("{head}\n").as_bytes())?,
+            }
+            self.write_pack(&gitdir, &pack_bytes, &indexed)?;
+            repo::update_shallow(&gitdir, &[], &fetched.shallow, &fetched.unshallow)?;
+            if let Some(branch) = &branch {
+                repo::write_ref(&gitdir, &format!("refs/heads/{branch}"), &head)?;
+                if !bare {
+                    repo::write_ref(&gitdir, &format!("refs/remotes/origin/{branch}"), &head)?;
+                    repo::write_symref(
+                        &gitdir,
+                        "refs/remotes/origin/HEAD",
+                        &format!("refs/remotes/origin/{branch}"),
+                    )?;
+                }
+            }
+            if bare {
+                return Ok(Written::default());
+            }
+            let gitdir = self.io.at(&gitdir_path);
+            let mut odb = Odb::open(gitdir, &gitdir_path)?;
+            self.materialize(&mut odb, &target, &join(&gitdir_path, "index"), head, None, true, None)
+        })();
+        let written = match written {
+            Ok(written) => written,
+            Err(error) => {
+                if !existed {
+                    let _ = self.remove_tree(&target);
+                } else {
+                    for entry in self.io.list(&target)?.unwrap_or_default() {
+                        let path = join(&target, &entry.name);
+                        let _ = if crate::pool::is_dir(&entry.stat) {
+                            self.remove_tree(&path)
+                        } else {
+                            self.io.remove(&path)
+                        };
+                    }
+                }
+                return Err(error);
+            }
+        };
+        self.out.push_str(&format!(
+            "Fetched {} objects ({} bytes of pack) {} in {} requests.\n",
+            indexed.received,
+            wire,
+            depth_text(depth),
+            self.traffic.requests
+        ));
+        if !bare {
+            self.out.push_str(&format!(
+                "Checked out {} files ({} bytes) of {head} into '{dir}'.\n",
+                written.files, written.bytes
+            ));
+        }
+        Ok(())
+    }
+
+    fn fetch(&mut self, args: &[String]) -> Result<(), GitError> {
+        let (depth, rest) = depth_option(args, true)?;
+        let mut revs = Vec::new();
+        for arg in rest {
+            match arg.as_str() {
+                "-q" | "--quiet" | "--no-tags" => {}
+                option if option.starts_with('-') => {
+                    return Err(GitError::unsupported(format!(
+                        "error: git fetch: '{option}' is not supported by this provider; it takes --depth N or --deepen N"
+                    )));
+                }
+                _ => revs.push(arg),
+            }
+        }
+        if revs.first().is_some_and(|first| first == "origin") {
+            revs.remove(0);
+        }
+        if revs.is_empty() {
+            return Err(usage(
+                "error: git fetch: name the revisions to fetch, as git fetch origin SHA or git fetch origin pull/N/head",
+            ));
+        }
+        let location = self.locate()?;
+        let common = self.io.at(&location.common);
+        let origin = repo::origin_url(&common)?.ok_or_else(|| {
+            GitError::fatal("'origin' does not appear to be a git repository")
+        })?;
+        let path = repository_path(self.base, &origin)?;
+        let mut shas = Vec::new();
+        let mut names = Vec::new();
+        for rev in &revs {
+            if rev.contains(':') || rev.starts_with('+') {
+                return Err(GitError::unsupported(format!(
+                    "error: git fetch: refspec '{rev}' is not supported; name the SHA or ref, and the provider keeps it as a ref"
+                )));
+            }
+            if rev.len() == 40 && rev.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                shas.push(ObjectId::from_hex(rev.to_ascii_lowercase().as_bytes()).expect("hex"));
+            } else {
+                let full = if rev.starts_with("refs/") { rev.clone() } else { format!("refs/{rev}") };
+                if !refname_ok(&full) {
+                    return Err(GitError::fatal(format!("invalid refspec '{rev}'")));
+                }
+                names.push(rev.clone());
+            }
+        }
+        let mut odb = Odb::open(self.io.at(&location.common), &location.common)?;
+        let haves: BTreeSet<ObjectId> = odb.refs()?.into_values().collect();
+        let shallow = odb.shallow_ids()?;
+        let remote = Remote::new(self.transport, url(self.base, &path)?);
+        let result = (|| {
+            remote.discover()?;
+            let mut wants: Vec<(ObjectId, String)> = shas
+                .iter()
+                .map(|id| (*id, format!("refs/fetched/{id}")))
+                .collect();
+            if !names.is_empty() {
+                let mut prefixes = Vec::new();
+                for name in &names {
+                    prefixes.extend(candidates(name));
+                }
+                let found = remote.ls_refs(&prefixes)?;
+                for name in &names {
+                    let hit = candidates(name)
+                        .into_iter()
+                        .find_map(|candidate| found.iter().find(|found| found.name == candidate))
+                        .ok_or_else(|| GitError::fatal(format!("couldn't find remote ref {name}")))?;
+                    wants.push((hit.id, local_name(&hit.name)));
+                }
+            }
+            let fetched = remote.fetch(&Want {
+                wants: wants.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>().into_iter().collect(),
+                haves: haves.iter().copied().collect(),
+                shallow: shallow.clone(),
+                depth,
+            })?;
+            Ok::<_, GitError>((wants, fetched))
+        })();
+        self.note(&remote);
+        let (wants, fetched) = result?;
+        let wire = fetched.pack.len();
+        let (pack_bytes, indexed) = pack::index(fetched.pack, &mut |id| {
+            Ok(odb.find(id)?.map(|object| (object.kind, object.data.to_vec())))
+        })?;
+        drop(odb);
+        let common = self.io.at(&location.common);
+        if !indexed.objects.is_empty() {
+            self.write_pack(&common, &pack_bytes, &indexed)?;
+        }
+        repo::update_shallow(&common, &shallow, &fetched.shallow, &fetched.unshallow)?;
+        for (id, name) in &wants {
+            repo::write_ref(&common, name, id)?;
+        }
+        self.out.push_str(&format!(
+            "Fetched {} objects ({} bytes of pack) {} in {} requests, sending {} refs as haves; {} delta bases completed the pack from the repository.\n",
+            indexed.received,
+            wire,
+            depth_text(depth),
+            self.traffic.requests,
+            haves.len(),
+            indexed.objects.len() - indexed.received as usize
+        ));
+        for (id, name) in &wants {
+            self.out.push_str(&format!("{id} {name}\n"));
+        }
+        Ok(())
+    }
+
+    fn commit_of(odb: &mut Odb<'_, P>, rev: &str) -> Result<Option<ObjectId>, GitError> {
+        let Ok(id) = odb.revision(rev)? else {
+            return Ok(None);
+        };
+        odb.peel(id, Kind::Commit)
+    }
+
+    fn checkout(&mut self, args: &[String]) -> Result<(), GitError> {
+        let location = self.locate()?;
+        let Some(worktree) = location.worktree.clone() else {
+            return Err(GitError::fatal("this operation must be run in a work tree"));
+        };
+        let (rev, paths) = match args.split_first() {
+            Some((rev, rest)) if !rev.starts_with('-') || rev == "--" => {
+                let paths: Vec<String> = rest.iter().filter(|arg| *arg != "--").cloned().collect();
+                (rev.clone(), paths)
+            }
+            Some((option, _)) => {
+                return Err(GitError::unsupported(format!(
+                    "error: git checkout: '{option}' is not supported by this provider; it takes REV [-- PATH...]"
+                )));
+            }
+            None => return Err(usage("error: git checkout: name the revision to check out")),
+        };
+        let head = self.io.at(&location.gitdir).read_file("HEAD")?.unwrap_or_default();
+        let mut odb = Odb::with_head(self.io.at(&location.common), head);
+        let commit = Self::commit_of(&mut odb, &rev)?.ok_or_else(|| {
+            GitError::exit1(format!("error: pathspec '{rev}' did not match any file(s) known to git"))
+        })?;
+        let partial = (!paths.is_empty()).then_some(paths.as_slice());
+        let index_path = join(&location.gitdir, "index");
+        let written = self.materialize(&mut odb, &worktree, &index_path, commit, partial, false, None)?;
+        if partial.is_none() {
+            let local = format!("refs/heads/{rev}");
+            let gitdir = self.io.at(&location.gitdir);
+            if refname_ok(&local) && odb.refs()?.contains_key(&local) {
+                repo::write_symref(&gitdir, "HEAD", &local)?;
+            } else {
+                gitdir.write_file("HEAD", format!("{commit}\n").as_bytes())?;
+            }
+            let raw = odb.commit(&commit)?.map(|commit| commit.raw).unwrap_or_default();
+            self.out.push_str(&format!("HEAD is now at {} {}\n", &commit.to_hex().to_string()[..7], subject(&raw)));
+        }
+        self.out.push_str(&format!(
+            "Updated {} files ({} bytes) and removed {} in '{worktree}'.\n",
+            written.files, written.bytes, written.removed
+        ));
+        Ok(())
+    }
+
+    fn worktree(&mut self, args: &[String]) -> Result<(), GitError> {
+        let Some((sub, rest)) = args.split_first() else {
+            return Err(usage("usage: git worktree add [--no-checkout] PATH REV"));
+        };
+        if sub != "add" {
+            return Err(GitError::unsupported(format!(
+                "error: git worktree {sub} is not supported by this provider; it runs worktree add"
+            )));
+        }
+        let mut no_checkout = false;
+        let mut positional = Vec::new();
+        for arg in rest {
+            match arg.as_str() {
+                "--no-checkout" => no_checkout = true,
+                "--detach" | "-q" | "--quiet" => {}
+                option if option.starts_with('-') => {
+                    return Err(GitError::unsupported(format!(
+                        "error: git worktree add: '{option}' is not supported by this provider; it takes --no-checkout PATH REV"
+                    )));
+                }
+                _ => positional.push(arg.clone()),
+            }
+        }
+        let (path, rev) = match positional.as_slice() {
+            [path, rev] => (path.clone(), rev.clone()),
+            [path] => (path.clone(), "HEAD".to_owned()),
+            _ => return Err(usage("usage: git worktree add [--no-checkout] PATH REV")),
+        };
+        let location = self.locate()?;
+        let target = self.place(&path)?;
+        if target.is_empty() || !self.empty_or_missing(&target)? {
+            return Err(GitError::fatal(format!("'{path}' already exists")));
+        }
+        let head = self.io.at(&location.gitdir).read_file("HEAD")?.unwrap_or_default();
+        let mut odb = Odb::with_head(self.io.at(&location.common), head);
+        let commit = Self::commit_of(&mut odb, &rev)?
+            .ok_or_else(|| GitError::fatal(format!("invalid reference: {rev}")))?;
+        let base = target.rsplit('/').next().unwrap_or("worktree").to_owned();
+        let mut name = base.clone();
+        let mut n = 0;
+        while self.io.stat(&join(&location.common, &format!("worktrees/{name}")))?.is_some() {
+            n += 1;
+            name = format!("{base}{n}");
+        }
+        let wt_gitdir = join(&location.common, &format!("worktrees/{name}"));
+        let admin = [
+            ("HEAD".to_owned(), format!("{commit}\n")),
+            ("commondir".to_owned(), format!("{}\n", layout::relative(&wt_gitdir, &location.common))),
+            ("gitdir".to_owned(), format!("{}\n", layout::relative(&wt_gitdir, &join(&target, ".git")))),
+        ];
+        let dotgit = format!("gitdir: {}\n", layout::relative(&target, &wt_gitdir));
+        let setup = || -> Result<(), GitError> {
+            self.io.create_dirs(&target)?;
+            self.io.create_dirs(&wt_gitdir)?;
+            let gitdir = self.io.at(&wt_gitdir);
+            for (file, text) in &admin {
+                gitdir.write_file(file, text.as_bytes())?;
+            }
+            self.io.at(&target).write_file(".git", dotgit.as_bytes())
+        };
+        let short = commit.to_hex().to_string()[..7].to_owned();
+        if no_checkout {
+            setup()?;
+            self.out.push_str(&format!("Preparing worktree (detached HEAD {short})\n"));
+            return Ok(());
+        }
+        let extra = Extra {
+            bytes: admin.iter().map(|(_, text)| text.len() as u64).sum::<u64>() + dotgit.len() as u64,
+            entries: 7,
+            setup: &setup,
+        };
+        let written = self.materialize(&mut odb, &target, &join(&wt_gitdir, "index"), commit, None, true, Some(extra))?;
+        self.out.push_str(&format!("Preparing worktree (detached HEAD {short})\n"));
+        let raw = odb.commit(&commit)?.map(|commit| commit.raw).unwrap_or_default();
+        self.out.push_str(&format!("HEAD is now at {short} {}\n", subject(&raw)));
+        self.out.push_str(&format!(
+            "Checked out {} files ({} bytes) into '{path}'.\n",
+            written.files, written.bytes
+        ));
+        Ok(())
+    }
+
+    fn flatten(odb: &mut Odb<'_, P>, tree: ObjectId) -> Result<Entries, GitError> {
+        let mut entries = Entries::new();
+        let mut stack = vec![(Vec::new(), tree)];
+        while let Some((prefix, tree)) = stack.pop() {
+            for (name, mode, id) in odb.tree(&tree)? {
+                if !checked_name(&name) {
+                    return Err(GitError::fatal(format!(
+                        "invalid path '{}{}'",
+                        String::from_utf8_lossy(&prefix),
+                        String::from_utf8_lossy(&name)
+                    )));
+                }
+                let mut path = prefix.clone();
+                path.extend_from_slice(&name);
+                if mode == 0o040_000 {
+                    path.push(b'/');
+                    stack.push((path, id));
+                } else {
+                    entries.insert(path, Tracked { mode, id, size: 0 });
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Checks out `commit`'s tree, or the paths under `partial`, into `worktree`, and records it
+    /// in `index_path`. The bytes and entries needed are compared with the pool's headroom before
+    /// the first write; only paths whose blob changed are written, and paths that left the tree
+    /// are removed.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn materialize(
+        &self,
+        odb: &mut Odb<'_, P>,
+        worktree: &str,
+        index_path: &str,
+        commit: ObjectId,
+        partial: Option<&[String]>,
+        fresh: bool,
+        extra: Option<Extra<'_>>,
+    ) -> Result<Written, GitError> {
+        let tree = odb
+            .peel(commit, Kind::Tree)?
+            .ok_or_else(|| GitError::fatal(format!("reference is not a tree: {commit}")))?;
+        let mut target = Self::flatten(odb, tree)?;
+        let old = match self.io.read_file(index_path)? {
+            Some(bytes) if !fresh => index::read(&bytes)?,
+            _ => Entries::new(),
+        };
+        if let Some(specs) = partial {
+            for spec in specs {
+                let spec = spec.trim_end_matches('/');
+                let hit = target.keys().any(|path| {
+                    path == spec.as_bytes() || path.starts_with(format!("{spec}/").as_bytes())
+                });
+                if spec.is_empty() || !hit {
+                    return Err(GitError::exit1(format!(
+                        "error: pathspec '{spec}' did not match any file(s) known to git"
+                    )));
+                }
+            }
+            target.retain(|path, _| {
+                specs.iter().any(|spec| {
+                    let spec = spec.trim_end_matches('/');
+                    path == spec.as_bytes() || path.starts_with(format!("{spec}/").as_bytes())
+                })
+            });
+        }
+        let writes: Vec<Vec<u8>> = target
+            .iter()
+            .filter(|(path, tracked)| {
+                old.get(*path)
+                    .is_none_or(|was| was.id != tracked.id || was.mode != tracked.mode)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        let removes: Vec<Vec<u8>> = if partial.is_some() {
+            Vec::new()
+        } else {
+            old.keys().filter(|path| !target.contains_key(*path)).cloned().collect()
+        };
+        let display = |path: &[u8]| join(worktree, &String::from_utf8_lossy(path));
+        if !fresh {
+            let mut changed = Vec::new();
+            let mut untracked = Vec::new();
+            for path in writes.iter().chain(&removes) {
+                let host = display(path);
+                match old.get(path) {
+                    Some(was) if was.mode == 0o160_000 => {}
+                    Some(was) => match self.io.read_file(&host)? {
+                        Some(bytes) if crate::hash(&bytes) == was.id.to_hex().to_string() => {}
+                        None => {}
+                        Some(_) => changed.push(String::from_utf8_lossy(path).into_owned()),
+                    },
+                    None => {
+                        if self.io.stat(&host)?.is_some() {
+                            untracked.push(String::from_utf8_lossy(path).into_owned());
+                        }
+                    }
+                }
+            }
+            if !changed.is_empty() {
+                return Err(GitError::exit1(format!(
+                    "error: Your local changes to the following files would be overwritten by checkout:\n{}Please commit your changes or stash them before you switch branches.\nAborting",
+                    changed.iter().map(|path| format!("\t{path}\n")).collect::<String>()
+                )));
+            }
+            if !untracked.is_empty() {
+                return Err(GitError::exit1(format!(
+                    "error: The following untracked working tree files would be overwritten by checkout:\n{}Please move or remove them before you switch branches.\nAborting",
+                    untracked.iter().map(|path| format!("\t{path}\n")).collect::<String>()
+                )));
+            }
+        }
+        let mut need_bytes: u64 = 0;
+        let mut largest_old: u64 = 0;
+        let mut freed: u64 = 0;
+        for path in &writes {
+            let tracked = target.get_mut(path).expect("planned from target");
+            if tracked.mode != 0o160_000 {
+                let size = odb
+                    .header(&tracked.id)?
+                    .ok_or_else(|| GitError::fatal(format!("unable to read {}", tracked.id)))?;
+                tracked.size = u32::try_from(size).unwrap_or(u32::MAX);
+                need_bytes += size;
+            }
+            if let Some(was) = old.get(path) {
+                freed += u64::from(was.size);
+                largest_old = largest_old.max(u64::from(was.size));
+            }
+        }
+        for path in &removes {
+            freed += u64::from(old[path].size);
+        }
+        for (path, tracked) in &mut target {
+            if let Some(was) = old.get(path)
+                && was.id == tracked.id
+            {
+                tracked.size = was.size;
+            }
+        }
+        let mut dirs: BTreeSet<String> = BTreeSet::new();
+        for path in &writes {
+            let text = String::from_utf8_lossy(path).into_owned();
+            let mut parts: Vec<&str> = text.split('/').collect();
+            parts.pop();
+            let mut at = String::new();
+            for part in parts {
+                at = join(&at, part);
+                dirs.insert(at.clone());
+            }
+            if target[path].mode == 0o160_000 {
+                dirs.insert(text.clone());
+            }
+        }
+        let mut new_dirs = 0_u64;
+        if fresh {
+            new_dirs = dirs.len() as u64;
+        } else {
+            for dir in &dirs {
+                if self.io.stat(&join(worktree, dir))?.is_none() {
+                    new_dirs += 1;
+                }
+            }
+        }
+        let new_files = writes
+            .iter()
+            .filter(|path| !old.contains_key(*path) && target[*path].mode != 0o160_000)
+            .count() as u64;
+        let all: Entries = if partial.is_some() {
+            let mut merged = old.clone();
+            merged.extend(target.iter().map(|(path, tracked)| (path.clone(), *tracked)));
+            merged
+        } else {
+            target.clone()
+        };
+        let index_bytes = index::write(&all);
+        let usage = self.io.usage()?;
+        let (extra_bytes, extra_entries) = extra.as_ref().map_or((0, 0), |extra| (extra.bytes, extra.entries));
+        let bytes_needed =
+            (need_bytes + index_bytes.len() as u64 + largest_old + extra_bytes).saturating_sub(freed);
+        let entries_needed =
+            (new_dirs + new_files + 1 + extra_entries).saturating_sub(removes.len() as u64);
+        let entries_free = usage.max_files.saturating_sub(usage.files);
+        if bytes_needed > usage.headroom_bytes {
+            return Err(GitError::quota(format!(
+                "checking out {commit} into '{worktree}' needs {bytes_needed} bytes; the workspace has {} bytes of headroom under its {} limit, {} short; nothing was written",
+                usage.headroom_bytes,
+                limit_name(usage.limiting),
+                bytes_needed - usage.headroom_bytes
+            )));
+        }
+        if entries_needed > entries_free {
+            return Err(GitError::quota(format!(
+                "checking out {commit} into '{worktree}' needs {entries_needed} entries; the workspace has {entries_free} free under its {} limit, {} short; nothing was written",
+                limit_name(dekopon_provider_sdk::provider::workspace::QuotaLimit::PoolFiles),
+                entries_needed - entries_free
+            )));
+        }
+        let incomplete = |error: GitError| {
+            error.context(format!(
+                "'{worktree}' is incomplete: it holds part of {commit}'s tree and no index, so git does not take it for a checkout"
+            ))
+        };
+        if let Some(extra) = &extra {
+            (extra.setup)()?;
+        }
+        let mut written = Written::default();
+        self.io.remove(index_path).map_err(incomplete)?;
+        for path in &removes {
+            self.io.remove(&display(path)).map_err(incomplete)?;
+            written.removed += 1;
+        }
+        let mut emptied: BTreeSet<String> = BTreeSet::new();
+        for path in &removes {
+            let text = String::from_utf8_lossy(path).into_owned();
+            let mut parts: Vec<&str> = text.split('/').collect();
+            parts.pop();
+            while !parts.is_empty() {
+                emptied.insert(parts.join("/"));
+                parts.pop();
+            }
+        }
+        for dir in emptied.iter().rev() {
+            if !dirs.contains(dir) && self.io.list(&join(worktree, dir))?.is_some_and(|entries| entries.is_empty()) {
+                self.io.remove(&join(worktree, dir)).map_err(incomplete)?;
+            }
+        }
+        let mut made: HashSet<String> = HashSet::new();
+        self.io.create_dirs(worktree).map_err(incomplete)?;
+        for dir in &dirs {
+            if made.insert(dir.clone()) {
+                if fresh {
+                    self.io.create_directory(&join(worktree, dir)).map_err(incomplete)?;
+                } else {
+                    self.io.create_dirs(&join(worktree, dir)).map_err(incomplete)?;
+                }
+            }
+        }
+        for path in &writes {
+            let tracked = target[path];
+            if tracked.mode == 0o160_000 {
+                continue;
+            }
+            let blob = odb.blob(&tracked.id).map_err(incomplete)?;
+            self.io.write_file(&display(path), &blob).map_err(incomplete)?;
+            written.files += 1;
+            written.bytes += blob.len() as u64;
+        }
+        self.io.write_file(index_path, &index_bytes).map_err(incomplete)?;
+        Ok(written)
+    }
+}
+
+fn candidates(name: &str) -> Vec<String> {
+    if name.starts_with("refs/") {
+        return vec![name.to_owned()];
+    }
+    vec![
+        format!("refs/{name}"),
+        format!("refs/tags/{name}"),
+        format!("refs/heads/{name}"),
+    ]
+}
+
+/// Where a fetched ref is kept, so the next fetch sends it as a have.
+fn local_name(remote: &str) -> String {
+    if let Some(branch) = remote.strip_prefix("refs/heads/") {
+        format!("refs/remotes/origin/{branch}")
+    } else if remote.starts_with("refs/tags/") {
+        remote.to_owned()
+    } else {
+        format!(
+            "refs/remotes/origin/{}",
+            remote.strip_prefix("refs/").unwrap_or(remote)
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{local_name, repository_path};
+    use dekopon_provider_sdk::provider::endpoint::Base;
+
+    #[test]
+    fn repositories_are_owner_and_name_on_the_configured_origin() {
+        let base = Base::from_static("https://github.com");
+        for spec in [
+            "dekopon-agents/dekopon",
+            "dekopon-agents/dekopon.git",
+            "https://github.com/dekopon-agents/dekopon",
+            "https://github.com/dekopon-agents/dekopon.git",
+            "https://github.com/dekopon-agents/dekopon/",
+        ] {
+            assert_eq!(repository_path(&base, spec).unwrap(), "dekopon-agents/dekopon", "{spec}");
+        }
+        for spec in [
+            "https://evil.example/dekopon-agents/dekopon",
+            "https://github.com.evil.example/a/b",
+            "http://github.com/a/b",
+            "a/b/c",
+            "../b",
+            "a/..",
+            "a",
+            "a b/c",
+            "https://github.com/a/b?x",
+        ] {
+            assert!(repository_path(&base, spec).is_err(), "{spec}");
+        }
+        assert_eq!(local_name("refs/heads/main"), "refs/remotes/origin/main");
+        assert_eq!(local_name("refs/pull/1062/head"), "refs/remotes/origin/pull/1062/head");
+        assert_eq!(local_name("refs/tags/v1"), "refs/tags/v1");
+    }
+}
