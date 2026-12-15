@@ -1,9 +1,10 @@
 # Dekopon git provider
 
-Read-only `git` for Dekopon agents. The provider has two Low-risk, read-only typed capabilities:
+`git` for Dekopon agents. The provider has two Low-risk, read-only typed capabilities and one Medium-risk write capability:
 
 - **`git.read`** runs `git rev-parse`, `git log`, `git show REV:PATH` and `git diff` on a bare repository in the conversation's workspace. It reads the pool only through `dekopon:storage/workspace` (`open`, `stat`, `list`, `read-at`) and never writes. The broker must grant it the workspace, read-only.
 - **`git.hash`** runs `git hash-object --stdin`: it prints the blob id of piped stdin. It imports nothing beyond stdio and needs no storage grant.
+- **`git.fetch`** runs `git clone`, `git fetch`, `git checkout` and `git worktree add`. It is the only capability that imports HTTP, and the only one that writes the workspace. See [Fetching](#fetching).
 
 The agent types git as usual: `git -C repos/app.git diff main topic -- src/`. `-C PATH` (repeatable, each relative to the last) and `--git-dir PATH` name the repository's directory in the workspace. Without either, the repository is the workspace root. A repository path is relative, with no leading `/` and no `..`. Each `-C` and `--git-dir` value is checked before they are joined; one that breaks the rule is a usage error (exit 2).
 
@@ -55,7 +56,7 @@ Native git accepts each of these. This provider refuses it with exit 129 and a m
 - every other diff option, among them `-p`, `-u`, `--patch`, `--color`, a `--no-pager` after the command word (also refused by `log` and `show`, as native git refuses it there), `-U` or `--unified` without a number, `-M`/`--find-renames`, `-z`, `--exit-code` and `--word-diff`;
 - `diff` of two blobs (`diff REV:PATH REV:PATH`); use `diff BASE HEAD -- PATH`;
 - `REV^@`, `REV^!` and `REV^-N` in `log`, `show` and `diff`, and `REV^!` and `REV^-N` in `rev-parse`. Name the revisions instead, as `BASE..HEAD`;
-- `A...B` in `rev-parse`, `diff` and `log`;
+- `A...B` in `rev-parse` and `log`. `diff A...B` diffs the merge base against `B`, as native git does; with no merge base, as over a shallow fetch, it fails with native's `no merge base` (exit 128), and with several it is refused;
 - three or more revisions to `diff`;
 - a pathspec on `log` or `show`;
 - `show` of a commit or tag (`show REV`). Use `show REV:PATH`, or `diff BASE HEAD -- PATH` for a commit's changes;
@@ -67,7 +68,7 @@ Other differences:
 - Rename detection never runs. Native `git diff` detects renames by default, so the output is native git's under `--no-renames`.
 - `.gitattributes`, `.mailmap` and configuration are never read. Binary detection is git's default: a NUL in the first 8000 bytes.
 - Reflog (`@{…}`), `:/text`, `^{/text}`, index (`:path`) and `describe` names do not resolve.
-- The repository must be bare, without alternates. Loose objects, several packs, packed refs and `shallow` are read.
+- The repository is bare, a non-bare clone's `.git`, or a working tree whose `.git` file points at its repository (`worktree add`), without alternates. Loose objects, several packs, packed refs and `shallow` are read.
 
 ## Limits
 
@@ -92,6 +93,77 @@ How the budget is spent:
   - 500 commit diffs ran with a median of 0.9 MB read in 101 calls;
   - the largest diff read 6.4 MB.
 
+## Fetching
+
+`git.fetch` brings a repository in from one origin, the owner's, over git's smart-HTTP protocol version 2, and checks revisions out into working trees in the workspace.
+
+```json
+{"repository":"repos/dekopon.git","command":"fetch","args":["origin","pull/1062/head"]}
+```
+
+`command` is `clone`, `fetch`, `checkout` or `worktree`; `repository` and `args` are as for `git.read`.
+
+- **`clone [--depth N] [--bare] REPO DIR`**. REPO is `OWNER/REPO` or the origin's URL of it (`https://github.com/OWNER/REPO[.git]`). DIR is a new directory under the `-C` directory. A non-bare clone checks out the remote's `HEAD` into DIR, with the repository in `DIR/.git`.
+- **`fetch [--depth N | --deepen N] [origin] REV...`**. REV is a full SHA or a ref such as `pull/1062/head`, `main` or `refs/tags/v1`. The repository's `remote.origin.url` must be on the origin.
+- **`checkout REV [-- PATH...]`** in a working tree. With paths, only those files are checked out and `HEAD` is left alone, as native git does.
+- **`worktree add [--no-checkout] PATH REV`** adds a working tree at PATH, relative to the `-C` directory and inside the workspace, with a detached `HEAD`. For part of a large tree, use `--no-checkout`, then `checkout REV -- PATH...` in it.
+
+The repository and the trees these leave are native git's; their progress text is the provider's own and states the depth fetched, the objects and pack bytes received and the requests made.
+
+### Contracts
+
+- **`providerSettings.git.baseUrl`** is the one origin `git.fetch` reaches, by default `https://github.com`. It follows provider-gh's `baseUrl` rules: `http` or `https`, no userinfo, query or fragment, one trailing slash trimmed. No argument names a host: a REPO URL on another origin, or a repository whose `remote.origin.url` was changed to one, is refused before any request.
+- **Requests.** A fetch by SHA makes two requests (the discovery `GET /OWNER/REPO.git/info/refs?service=git-upload-pack`, then `POST /OWNER/REPO.git/git-upload-pack` with `command=fetch`). A fetch by ref, and a clone, make three (the discovery, `ls-refs`, then `fetch`). No other path is requested, and `git-receive-pack` never is. A credential binding for `git.fetch` therefore needs `allowedPaths` of exactly those two paths per repository, `allowedMethods: [GET, POST]`, `allowQuery: true` and `maxInjections: 3`.
+- **The credential** is the broker's, injected as `httpBasic` with username `x-access-token`. The guest never sees it. Nothing writes it to the workspace: `config` holds the plain origin URL, without userinfo.
+- **Shallow by default.** `clone` and `fetch` fetch at depth 1 unless given `--depth N` or `--deepen N`. Reads over a shallow repository answer as native git does over the same repository: `log BASE..HEAD` prints what is present, and `diff A...B` fails with `no merge base`. The review diff is `diff BASE HEAD`.
+- **Refs are kept.** A fetch by SHA keeps it as `refs/fetched/SHA`; `refs/heads/X` lands as `refs/remotes/origin/X`, `refs/tags/X` as itself, any other `refs/Y` as `refs/remotes/origin/Y`. Every ref is sent as a have on the next fetch, so the server sends only what is new. Refspecs with `:` or `+` are refused (129), and tags are not followed.
+- **What the server sends is checked.** Ref names must be valid git ref names, `shallow` lines must be object ids, and the pack is verified end to end before anything is written; it is stored under its own checksum. A tree entry named `.`, `..`, `.git` or holding `/` or NUL is refused before the checkout writes anything.
+- **Working trees** have no mode bits and no symlinks: an executable is a plain file, and a symlink is a file holding its target, as git writes it under `core.symlinks=false`. The config says so (`core.filemode=false`, `core.symlinks=false`), so native git reads them as clean. The index carries sizes but no timestamps, so native `git status` refreshes it once.
+- **Local changes.** A checkout that would overwrite a modified tracked file, or an untracked one, is refused with native git's message, exit 1, and writes nothing. Submodules are not checked out: a submodule's path is an empty directory, and a checkout that would remove it or put a file there is refused the same way when anything else is there.
+
+### Quota: refuse, never evict
+
+Every write goes through the workspace's staged files, which reserve quota as they grow. A write that crosses a limit fails with exit 128 and names it: the workspace's `quota-limit` (`file-bytes`, `pool-bytes`, `pool-files`, `total-bytes` or `free-disk`), used, cap, requested and the path. Nothing is evicted.
+
+- A fetch receives the whole pack before it writes anything. If its pack, index, `shallow` file or refs do not fit, the staged file is discarded, refs and `shallow` stay as they were, and no other file is touched.
+- A checkout adds up the bytes and entries its tree needs and compares them with the workspace's `usage` before its first write. If they don't fit, it refuses up front, naming the limit and the shortfall.
+- `clone` and `worktree add` build in a new directory beside DIR, `DIR.incomplete`, and one rename publishes it at DIR once the index is written. Whatever another writer puts at DIR meanwhile is never overwritten or removed: the rename is refused and the call fails as native git does when DIR is not empty. `DIR.incomplete` and a new worktree's entry under `worktrees/` are the call's own: if the call fails, it removes them whole, and nothing else; if that fails too, the error says what was left.
+- When a broker's per-invocation budget runs out, the call fails with the broker's own `storage-quota` rejection, and DIR is as it was: absent, or the empty directory it was. If the bytes budget ran out, the provider still removes `DIR.incomplete`. If the calls budget ran out, it cannot, and what is left depends on where it ran out. Before the index was written, `DIR.incomplete` holds part of the tree and no index, so git does not take it for a checkout. At the final rename, `DIR.incomplete` holds the whole tree and its index is written, so git reads it as a clean checkout. Remove it, or leave it; the next attempt builds in `DIR.incomplete-1`.
+- A re-checkout in an existing tree writes its index last, after every file. If it stops part-way (another writer took the room), the tree holds part of the new revision and no index, and the provider's error says so.
+- A re-checkout into the same directory writes only the paths whose blob changed and removes the paths that left the tree.
+- **Other writers.** One call at a time owns what it writes. The provider protects only DIR, as above. Like native git, it takes no lock: a file someone else writes into a tree being checked out, into `DIR.incomplete` or into a new worktree's entry under `worktrees/` while the call runs can be replaced or removed.
+
+### Limits
+
+Two sets of limits apply. The broker's are set once for every capability of every provider: an operator cannot raise them for `git.fetch` alone. The provider's are its own and fixed.
+
+| The broker's, for every capability | Default | Bounds |
+|---|---|---|
+| `storage.maxReadBytesPerInvocation` | 16 MiB | bytes one call reads from the workspace |
+| `storage.maxWriteBytesPerInvocation` | 16 MiB | bytes one call writes |
+| `storage.maxHostCallsPerInvocation` | 4,096 | workspace calls in one call |
+| `hostLimits.maxHttpResponseBytes` | 4 MiB | one response, so one pack |
+| `hostLimits.maxMemoryBytes` | 64 MiB | guest memory, which holds the pack while it is indexed |
+| `storage.fs.perPool` `maxBytes`, `maxFiles`, `maxFileBytes` | 250 MiB, 100,000, 100 MiB | the pool |
+
+| The provider's own, for `git.fetch` | Value |
+|---|---|
+| Bytes read, and bytes written, in one call | 262,144,000 |
+| Workspace calls in one call | 400,000 |
+| One object | 100 MiB |
+
+- **At the broker's defaults** a clone or fetch of a pack under 4 MiB works, but a large project's tree does not check out. A review-sized tree (885 files, 21 MB) takes about 3,400 workspace calls and 21.5 MB of writes, past the 16 MiB write budget. The broker refuses the call with its own `storage-quota` rejection, which names only the class of failure, not the limit or the provider's message. DIR is not created, as above.
+- **To check out such trees**, raise the three per-invocation budgets, for example to the provider's 262,144,000 bytes and 400,000 calls, and `hostLimits.maxHttpResponseBytes` with the capability's `http.maxResponseBytes` above the largest pack. This raises them for every capability. `git.read` keeps its own 16 MiB and 4,096 calls (see [Limits](#limits)), so a read is bounded the same either way.
+- **The pool's limits** are the ones the provider names when it refuses: limit, used, cap and requested, as in [Quota](#quota-refuse-never-evict).
+- A broker below the provider's own limits refuses first. A provider limit refuses with exit 128 and names itself; a broker budget refuses as above.
+
+### Differences from native git
+
+- `fetch` takes the remote name `origin` or nothing; every other word is a REV. There are no other remotes and no refspecs.
+- `clone` takes `--depth` and `--bare` only; `fetch` takes `--depth` and `--deepen`; `checkout` takes no options; `worktree` runs only `add`, with `--no-checkout`. Anything else exits 129.
+- `checkout` of a branch name switches to it only when a local branch exists; otherwise `HEAD` is detached at the revision. No branches are created.
+- Packs are written as received, plus the delta bases a thin pack names, as `git index-pack --fix-thin` does; no objects are unpacked loose.
+
 ## Building and testing
 
 ```sh
@@ -100,7 +172,9 @@ DEKOPON_PROVIDER_COMPONENT=$PWD/git-provider.wasm cargo test --locked
 DEKOPON_BROKERD=dekopon-brokerd python3 tests/verify_broker.py
 ```
 
-The tests compare the provider with native `git`, which must be on `PATH`. They use the committed fixture of dekopon PR #976 (`tests/fixtures/build-pr976.sh` rebuilds it) and small repositories built at test time.
+`tests/verify_broker.py` needs `dekopon-brokerd` of the release `Cargo.toml` pins (0.122.0) and `git http-backend`. CI does not run it. It checks every capability through the broker against native git, with `git.fetch` cloning and fetching from `git http-backend` on loopback with a test credential bound as `httpBasic`. Its review section checks out a generated review-sized repository at the broker's default budgets, then with them raised, and prints the timings.
+
+The tests compare the provider with native `git`, which must be on `PATH`. They use the committed fixture of dekopon PR #976 (`tests/fixtures/build-pr976.sh` rebuilds it) and small repositories built at test time. `tests/fetch.rs` serves its repositories with `git http-backend` on loopback.
 
 `tests/verify_broker.py` runs the component through `dekopon-brokerd` with the fixture staged in a workspace pool. Two environment variables extend it:
 

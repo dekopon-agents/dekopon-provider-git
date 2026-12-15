@@ -1,9 +1,9 @@
-//! Each capability is read-only and needs its own grant: `git.read` imports the workspace, so
-//! the broker refuses it without a storage grant; `git.hash` imports nothing and runs without a
-//! storage host.
+//! Each capability needs its own grant. `git.read` imports the workspace and nothing else, so it
+//! can read the pool but never reach the network; `git.hash` imports nothing. Only `git.fetch`
+//! imports HTTP, and only it writes.
 
-use dekopon_broker_host::BrokerHostError;
-use dekopon_git_provider::{GitProvider, Hash, Read};
+use dekopon_broker_host::{BrokerHostError, StorageRejection};
+use dekopon_git_provider::{Fetch, GitProvider, Hash, Read};
 use dekopon_provider_sdk::provider::{self, Capabilities, Capability, ImportSet, Needs, Provider};
 use dekopon_provider_sdk::{EffectKind, RiskLevel};
 use dekopon_provider_sdk_testkit::{Harness, HarnessError, conformance};
@@ -28,14 +28,24 @@ fn read_imports_the_workspace_and_hash_imports_nothing() {
         <<Hash as Capability>::Needs as Needs>::IMPORTS,
         ImportSet::EMPTY
     );
+    let fetch = <<Fetch as Capability>::Needs as Needs>::IMPORTS;
+    assert!(fetch.contains(ImportSet::HTTP) && fetch.contains(ImportSet::WORKSPACE));
+    assert!(fetch.contains(ImportSet::SETTINGS));
+    for read_only in [
+        <<Read as Capability>::Needs as Needs>::IMPORTS,
+        <<Hash as Capability>::Needs as Needs>::IMPORTS,
+    ] {
+        assert!(!read_only.contains(ImportSet::HTTP));
+        assert!(!read_only.contains(ImportSet::SETTINGS));
+    }
     assert_eq!(
         <<GitProvider as Provider>::Capabilities as Capabilities<GitProvider>>::IMPORTS,
-        ImportSet::WORKSPACE
+        fetch
     );
 }
 
 #[test]
-fn the_manifest_names_two_read_only_capabilities_with_closed_inputs() {
+fn the_manifest_names_two_read_only_capabilities_and_a_write_one_with_closed_inputs() {
     let manifest = provider::manifest::<GitProvider>().expect("typed manifest");
     let snapshot = format!(
         "{}\n",
@@ -49,12 +59,21 @@ fn the_manifest_names_two_read_only_capabilities_with_closed_inputs() {
         .iter()
         .map(|cap| cap.id.as_str())
         .collect();
-    assert_eq!(ids, ["git.read", "git.hash"]);
-    for cap in &manifest.capabilities {
+    assert_eq!(ids, ["git.read", "git.hash", "git.fetch"]);
+    for cap in &manifest.capabilities[..2] {
         assert_eq!(cap.effect, EffectKind::ReadOnly, "{}", cap.id.as_str());
         assert_eq!(cap.risk, RiskLevel::Low, "{}", cap.id.as_str());
+    }
+    for cap in &manifest.capabilities {
         assert_eq!(cap.input_schema["additionalProperties"], false);
     }
+    let fetch = &manifest.capabilities[2];
+    assert_eq!(fetch.effect, EffectKind::LocalWrite);
+    assert_eq!(fetch.risk, RiskLevel::Medium);
+    assert_eq!(
+        fetch.input_schema["properties"]["command"]["enum"],
+        json!(["clone", "fetch", "checkout", "worktree"])
+    );
     let read = &manifest.capabilities[0].input_schema;
     assert_eq!(read["required"], json!(["command"]));
     assert_eq!(
@@ -97,18 +116,60 @@ fn read_without_a_storage_grant_is_refused_by_the_host() {
         "git.read",
         json!({"repository": "repo.git", "command": "rev-parse", "args": ["HEAD"]}),
     );
-    let Err(HarnessError::Invocation(failure)) = denied else {
-        panic!("git.read without a grant must be a host refusal")
+    assert_storage_disabled(denied, "git.read");
+}
+
+/// The harness grants no workspace, so a capability that touches it is refused by the host.
+fn assert_storage_disabled(
+    outcome: Result<dekopon_provider_sdk_testkit::ComponentOutput, HarnessError>,
+    capability: &str,
+) {
+    let Err(HarnessError::Invocation(failure)) = outcome else {
+        panic!("{capability} without a storage grant must be a host refusal: {outcome:?}")
     };
     assert!(
         matches!(
             *failure.error,
             BrokerHostError::StorageCallRejected {
-                reason: "disabled",
+                reason: StorageRejection::Disabled,
                 ..
             }
         ),
-        "{}",
+        "{capability}: {}",
         failure.error
     );
+}
+
+#[test]
+fn fetch_without_its_own_grant_is_refused_by_the_host() {
+    for (command, args) in [
+        ("clone", json!(["owner/repo", "repo"])),
+        ("fetch", json!(["origin", "main"])),
+        ("checkout", json!(["HEAD"])),
+        ("worktree", json!(["add", "../head", "HEAD"])),
+    ] {
+        let denied = Harness::<GitProvider>::get(component()).call(
+            "git.fetch",
+            json!({"repository": "repo", "command": command, "args": args}),
+        );
+        assert_storage_disabled(denied, &format!("git.fetch {command}"));
+    }
+}
+
+#[test]
+fn read_and_hash_cannot_fetch() {
+    for command in ["clone", "fetch", "checkout", "worktree"] {
+        let read = Harness::<GitProvider>::get(component())
+            .call(
+                "git.read",
+                json!({"repository": "repo", "command": command, "args": ["owner/repo", "repo"]}),
+            )
+            .expect("a schema refusal is a guest exit");
+        assert_eq!(read.status, 2, "git.read {command}");
+        assert!(read.stdout.is_empty(), "git.read {command}");
+        let hash = Harness::<GitProvider>::get(component())
+            .call("git.hash", json!({"command": command}))
+            .expect("a schema refusal is a guest exit");
+        assert_eq!(hash.status, 2, "git.hash {command}");
+    }
 }

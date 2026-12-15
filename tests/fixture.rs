@@ -516,7 +516,8 @@ fn diff_refusals_name_the_form() {
     let native_stderr = native(repo, &["diff", BASE, HEAD, "--", ""]).stderr;
     assert_eq!(format!("{}\n", message(&got)), native_stderr);
     same(repo, &["diff", BASE, HEAD, "--", "crates", ""]);
-    refused(repo, &["diff", &format!("{BASE}...{HEAD}")], 129, "...");
+    // `diff A...B` diffs the merge base against B, as native git does.
+    same(repo, &["diff", &format!("{BASE}...{HEAD}")]);
     refused(
         repo,
         &["diff", "HEAD~2", "HEAD~1", "HEAD"],
@@ -655,9 +656,10 @@ fn literal_paths_are_not_revision_operators() {
         same(repo, args);
     }
     refused(repo, &["rev-parse", "HEAD^!"], 129, "HEAD^!");
-    for command in ["rev-parse", "diff", "log"] {
+    for command in ["rev-parse", "log"] {
         refused(repo, &[command, "HEAD...HEAD"], 129, "...");
     }
+    same(repo, &["diff", "HEAD...HEAD"]);
 }
 
 #[test]
