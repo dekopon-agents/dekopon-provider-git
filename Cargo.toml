@@ -6,7 +6,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.98.1"
 license = "MIT OR Apache-2.0"
-description = "Read-only git over a bare repository in the conversation's workspace, for Dekopon"
+description = "git over a repository in the conversation's workspace, for Dekopon: reads, and clone and fetch from the owner's origin"
 repository = "https://github.com/dekopon-agents/dekopon-provider-git"
 publish = false
 
@@ -14,9 +14,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# The SDK's storage workspace imports are on dekopon main only after fs-core-storage releases;
-# until then the SDK, testkit and broker host are pinned to that commit.
-dekopon-provider-sdk = { git = "https://github.com/dekopon-agents/dekopon", rev = "dee551161d758792f5facccb7ea5eb00eab7c216" }
+dekopon-provider-sdk = "=0.122.0"
 clap = { version = "=4.6.6", features = ["derive"] }
 schemars = "=1.2.2"
 serde = { version = "=1.0.229", features = ["derive"] }
@@ -28,10 +26,12 @@ gix-object = { version = "=0.66.1", default-features = false }
 gix-pack = { version = "=0.77.0", default-features = false, features = ["sha1"] }
 gix-imara-diff = { version = "=0.3.3", default-features = false }
 gix-zlib = { version = "=0.4.0", default-features = false }
+# The fetch's index-pack: a CRC-32 per pack entry, as the .idx records it.
+crc32fast = { version = "=1.5.6", default-features = false }
 
 [dev-dependencies]
-dekopon-provider-sdk-testkit = { git = "https://github.com/dekopon-agents/dekopon", rev = "dee551161d758792f5facccb7ea5eb00eab7c216" }
-dekopon-broker-host = { git = "https://github.com/dekopon-agents/dekopon", rev = "dee551161d758792f5facccb7ea5eb00eab7c216" }
+dekopon-provider-sdk-testkit = "=0.122.0"
+dekopon-broker-host = "=0.122.0"
 
 [lints.rust]
 # `deny`, not `forbid`: wit-bindgen's export glue is `unsafe` by construction and expands in this

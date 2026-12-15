@@ -1,7 +1,7 @@
 {
   "apiVersion": "dekopon.dev/provider/v1alpha1",
   "id": "git",
-  "description": "Read-only git: rev-parse, log, show REV:PATH and diff over a bare repository in the conversation's workspace, and hash-object --stdin",
+  "description": "git in the conversation's workspace: rev-parse, log, show REV:PATH and diff read a repository; clone, fetch, checkout and worktree add bring one in from the owner's origin, shallow by default; hash-object --stdin",
   "capabilities": [
     {
       "id": "git.read",
@@ -55,6 +55,50 @@
       "inputSchema": {
         "additionalProperties": false,
         "description": "Hash piped stdin as a git blob id, as git hash-object --stdin does. No repository is read and nothing is written.",
+        "type": "object"
+      }
+    },
+    {
+      "id": "git.fetch",
+      "description": "Clone or fetch a repository from the owner's origin into the workspace, shallow by default, and check revisions out into working trees there; writes the workspace within its quota, never pushes",
+      "effect": "local-write",
+      "risk": "Medium",
+      "inputSchema": {
+        "additionalProperties": false,
+        "description": "Clone or fetch a repository from the owner's git origin into the conversation's workspace, or check out a revision into a working tree there. Shallow (depth 1) unless told otherwise.",
+        "properties": {
+          "args": {
+            "default": [],
+            "description": "The command's arguments as git takes them, for example `[\"--depth\", \"1\", \"dekopon-agents/dekopon\", \"repos/dekopon.git\"]`.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "command": {
+            "description": "The commands `git.fetch` runs.",
+            "enum": [
+              "clone",
+              "fetch",
+              "checkout",
+              "worktree"
+            ],
+            "type": "string"
+          },
+          "repository": {
+            "description": "The directory git runs in, relative to the workspace root, as `git -C` takes it; the root when absent. No leading `/` and no `..`.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "command"
+        ],
         "type": "object"
       }
     }

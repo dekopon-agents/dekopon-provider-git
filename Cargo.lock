@@ -660,8 +660,9 @@ dependencies = [
 
 [[package]]
 name = "dekopon-broker-host"
-version = "0.112.0"
-source = "git+https://github.com/dekopon-agents/dekopon?rev=dee551161d758792f5facccb7ea5eb00eab7c216#dee551161d758792f5facccb7ea5eb00eab7c216"
+version = "0.122.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7600f879a6a447ea56256926fe7af04ffd851d414520c6bada6f4ff93c679dd8"
 dependencies = [
  "dekopon-broker-protocol",
  "dekopon-capability",
@@ -685,8 +686,9 @@ dependencies = [
 
 [[package]]
 name = "dekopon-broker-protocol"
-version = "0.112.0"
-source = "git+https://github.com/dekopon-agents/dekopon?rev=dee551161d758792f5facccb7ea5eb00eab7c216#dee551161d758792f5facccb7ea5eb00eab7c216"
+version = "0.122.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "416539bf86b29dcac70cd60dcb2f6215f198e11c55f48f454a71d5ed21f73034"
 dependencies = [
  "base64 0.23.1",
  "dekopon-capability",
@@ -704,8 +706,9 @@ dependencies = [
 
 [[package]]
 name = "dekopon-capability"
-version = "0.112.0"
-source = "git+https://github.com/dekopon-agents/dekopon?rev=dee551161d758792f5facccb7ea5eb00eab7c216#dee551161d758792f5facccb7ea5eb00eab7c216"
+version = "0.122.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "977420362578a5f5ec788d75ba1bb7081d7c70a4c5463e0866baaaf6442040bb"
 dependencies = [
  "dekopon-core",
  "serde",
@@ -715,8 +718,9 @@ dependencies = [
 
 [[package]]
 name = "dekopon-core"
-version = "0.112.0"
-source = "git+https://github.com/dekopon-agents/dekopon?rev=dee551161d758792f5facccb7ea5eb00eab7c216#dee551161d758792f5facccb7ea5eb00eab7c216"
+version = "0.122.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16edb6d38427887651d7f0d726eb26fd85f27a377746a834c1937767182c9089"
 dependencies = [
  "base64 0.23.1",
  "libc",
@@ -727,6 +731,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -734,6 +739,7 @@ name = "dekopon-git-provider"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "crc32fast",
  "dekopon-broker-host",
  "dekopon-provider-sdk",
  "dekopon-provider-sdk-testkit",
@@ -749,8 +755,9 @@ dependencies = [
 
 [[package]]
 name = "dekopon-http-host"
-version = "0.112.0"
-source = "git+https://github.com/dekopon-agents/dekopon?rev=dee551161d758792f5facccb7ea5eb00eab7c216#dee551161d758792f5facccb7ea5eb00eab7c216"
+version = "0.122.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "955b02a953eab7aa7e71ec15f2afadf039022c2c1c41603bd46e16b336fb82af"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
@@ -761,6 +768,7 @@ dependencies = [
  "flate2",
  "http",
  "http-body",
+ "hyper",
  "parking_lot 0.13.0",
  "percent-encoding",
  "reqwest",
@@ -775,8 +783,9 @@ dependencies = [
 
 [[package]]
 name = "dekopon-provider-sdk"
-version = "0.112.0"
-source = "git+https://github.com/dekopon-agents/dekopon?rev=dee551161d758792f5facccb7ea5eb00eab7c216#dee551161d758792f5facccb7ea5eb00eab7c216"
+version = "0.122.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "04e618ac5272f36d4fd2e58ac40794ce65e97e24edff9e8358c9208a0d9cfb48"
 dependencies = [
  "clap",
  "dekopon-capability",
@@ -790,8 +799,9 @@ dependencies = [
 
 [[package]]
 name = "dekopon-provider-sdk-testkit"
-version = "0.112.0"
-source = "git+https://github.com/dekopon-agents/dekopon?rev=dee551161d758792f5facccb7ea5eb00eab7c216#dee551161d758792f5facccb7ea5eb00eab7c216"
+version = "0.122.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c845e574975997f343606e485ccf2241f8c30165472b799f0b29fcec7c4dae41"
 dependencies = [
  "axum",
  "dekopon-broker-host",
@@ -815,8 +825,9 @@ dependencies = [
 
 [[package]]
 name = "dekopon-storage-host"
-version = "0.112.0"
-source = "git+https://github.com/dekopon-agents/dekopon?rev=dee551161d758792f5facccb7ea5eb00eab7c216#dee551161d758792f5facccb7ea5eb00eab7c216"
+version = "0.122.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cbf30c107af7110e707dcc65d0d2b3619c0fdc37bab0635bd3d43355a877a672"
 dependencies = [
  "dekopon-capability",
  "dekopon-core",
@@ -832,8 +843,9 @@ dependencies = [
 
 [[package]]
 name = "dekopon-telemetry"
-version = "0.112.0"
-source = "git+https://github.com/dekopon-agents/dekopon?rev=dee551161d758792f5facccb7ea5eb00eab7c216#dee551161d758792f5facccb7ea5eb00eab7c216"
+version = "0.122.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e442aee2150ec065d28957866aaf7cc70be407b9f4355c5c171d83c1125ab67a"
 dependencies = [
  "opentelemetry",
  "parking_lot 0.13.0",

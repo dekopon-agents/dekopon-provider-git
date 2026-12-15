@@ -1,18 +1,27 @@
 #!/usr/bin/env python3
-"""Offline witnesses for git.read and git.hash through dekopon-brokerd built at the SDK pin.
+"""Offline witnesses for git.read, git.hash and git.fetch through dekopon-brokerd of the release Cargo.toml pins.
 
 Stages a bare repository into the conversation's workspace pool and compares every answer with
 native git, byte for byte. With no arguments the repository is the committed PR #976 fixture;
 GIT_PROVIDER_STAGE_REPO names another (the proof of concept stages a full dekopon clone in
 16 MiB packs), and GIT_PROVIDER_SWEEP=1 adds the study's 500-commit diff sweep. Prints cold and
 warm latency, the broker's peak resident memory and the staging cost.
+
+git.fetch is checked against a repository served by `git http-backend` on loopback, with a test
+credential bound as httpBasic. Its review section generates a review-sized repository, checks it
+out at the broker's default per-invocation budgets (refused) and with them raised (byte-identical
+to `git archive`), and prints the timings. GIT_PROVIDER_FETCH_GITHUB=1 adds the one fetch of dekopon #1062's
+base and head from github.com, without a credential, compared with native git.
 """
 import array
+import base64
+import http.server
 import json
 import os
 import pathlib
 import shutil
 import socket
+import socketserver
 import statistics
 import struct
 import subprocess
@@ -27,7 +36,11 @@ BROKER = os.environ.get("DEKOPON_BROKERD", "dekopon-brokerd")
 COMPONENT = pathlib.Path(os.environ.get("DEKOPON_PROVIDER_COMPONENT", ROOT / "git-provider.wasm"))
 STAGE = os.environ.get("GIT_PROVIDER_STAGE_REPO")
 SWEEP = os.environ.get("GIT_PROVIDER_SWEEP") == "1"
-VERSION = "dekopon-brokerd 0.112.0"
+GITHUB = os.environ.get("GIT_PROVIDER_FETCH_GITHUB") == "1"
+CREDENTIAL = b"ghs_verifyBrokerTestCredential4f1c9d"
+PR1062 = ("178336b6499f201cb1ea128678b550763e5f9659", "f03b1e83919ff878b8a393c0b277d6d958fe0fb9",
+          "bae32c774cd11ef9af7d5ba1b80703e56e01207d")
+VERSION = "dekopon-brokerd 0.122.0"
 SUBJECT = "drn:slack:user:t0123abc:u9xyz"
 TRACE_PARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 PASSES = frozenset(b"abcdefghijklmnopqrstuvwxyz0123456789._-")
@@ -55,6 +68,18 @@ LIMITS = {
     "finalizationBudgetMs": 5000,
     "maxActiveInvocations": 64,
     "startupMaxEntries": 100000,
+}
+# The storage host's defaults, set for every capability of every provider.
+DEFAULT_BUDGETS = {
+    "maxReadBytesPerInvocation": 16 * MIB,
+    "maxWriteBytesPerInvocation": 16 * MIB,
+    "maxHostCallsPerInvocation": 4096,
+}
+FETCH_LIMITS = {
+    **LIMITS,
+    "maxHostCallsPerInvocation": 400_000,
+    "maxReadBytesPerInvocation": 262_144_000,
+    "maxWriteBytesPerInvocation": 262_144_000,
 }
 READ_GRANT = {"constraints": {"storage": {
     "interface": "workspace", "access": "read-only", "scope": "shared-conversation",
@@ -109,7 +134,7 @@ class Peak(threading.Thread):
 
 
 class Broker:
-    def __init__(self, home, grants):
+    def __init__(self, home, grants, limits=None, extra=None, http=None):
         self.home = home
         self.socket = home / "broker.sock"
         self.log = home / "broker.log"
@@ -127,8 +152,10 @@ class Broker:
                 "attestor": {"namespaces": ["drn:slack:*:t0123abc:*"]},
             }],
             "principals": {"tester": {"subjects": [SUBJECT]}},
-            "capabilities": {"git": {"constraints": {"timeoutMs": 30000}, "capabilities": grants}},
-            "storage": {"rootPath": "storage", **LIMITS},
+            "capabilities": {"git": {"constraints": {"timeoutMs": 30000, **({"http": http} if http else {})},
+                                     "capabilities": grants}},
+            "storage": {"rootPath": "storage", **(limits or LIMITS)},
+            **(extra or {}),
         }
         (home / "broker.yaml").write_text(json.dumps(config))
         private(home / "broker.yaml")
@@ -333,6 +360,598 @@ def heavy_repo(scratch):
     return repo
 
 
+def decode(part):
+    return bytes.fromhex("") if not part else __import__("urllib.parse").parse.unquote_to_bytes(part).decode()
+
+
+def unpool(tree, at, target):
+    """Copies the pool's `at` back out, names decoded, so native git can read what the broker wrote."""
+    root = tree.joinpath(*map(encode, at.split("/")))
+    for path in sorted(root.rglob("*")):
+        relative = pathlib.Path(*map(decode, path.relative_to(root).parts))
+        if path.is_dir():
+            (target / relative).mkdir(parents=True, exist_ok=True)
+        else:
+            (target / relative).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target / relative)
+    return target
+
+
+def git_out(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=True, env=GIT_ENV).stdout
+
+
+def objects(repo):
+    return set(git_out(repo, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split())
+
+
+def refs(repo):
+    return sorted(line for line in git_out(repo, "for-each-ref", "--format=%(objectname) %(refname)").splitlines()
+                  if b"refs/fetched/" in line or b"refs/remotes/origin/pull/" in line)
+
+
+def archive(repo, rev, target):
+    target.mkdir(parents=True)
+    data = git_out(repo, "archive", "--format=tar", rev)
+    subprocess.run(["tar", "-x", "-C", str(target)], input=data, check=True)
+    return files(target)
+
+
+def files(root, skip=(".git",)):
+    found = {}
+    for path in root.rglob("*"):
+        relative = path.relative_to(root)
+        if relative.parts[0] in skip or path.is_dir():
+            continue
+        found[str(relative)] = os.readlink(path).encode() if path.is_symlink() else path.read_bytes()
+    return found
+
+
+class Origin:
+    """`git http-backend` on loopback, recording each request's method, path and Authorization."""
+
+    def __init__(self, root):
+        requests = self.requests = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def handle_any(self):
+                path, _, query = self.path.partition("?")
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
+                requests.append((self.command, path, query, self.headers.get("Authorization")))
+                env = {"GIT_PROJECT_ROOT": str(root), "GIT_HTTP_EXPORT_ALL": "1", "PATH_INFO": path,
+                       "QUERY_STRING": query, "REQUEST_METHOD": self.command, "REMOTE_ADDR": "127.0.0.1",
+                       "CONTENT_TYPE": self.headers.get("Content-Type", ""), "CONTENT_LENGTH": str(len(body)),
+                       "GIT_PROTOCOL": self.headers.get("Git-Protocol", ""), **GIT_ENV}
+                out = subprocess.run(["git", "http-backend"], input=body, capture_output=True, env=env).stdout
+                head, _, payload = out.partition(b"\r\n\r\n")
+                status, headers = 200, []
+                for line in head.split(b"\r\n"):
+                    key, _, value = line.decode().partition(":")
+                    if key.lower() == "status":
+                        status = int(value.split()[0])
+                    elif key:
+                        headers.append((key, value.strip()))
+                self.send_response(status)
+                for key, value in headers:
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = do_POST = handle_any
+
+            def log_message(self, *args):
+                pass
+
+        class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.authority = f"127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.server.shutdown()
+
+
+def fetch_fixture(scratch):
+    """A served bare repository: base on main, head on pull/1/head, the next head on pull/1/r3."""
+    work = scratch / "work"
+    env = {**GIT_ENV, "GIT_AUTHOR_NAME": "A", "GIT_AUTHOR_EMAIL": "a@example.com",
+           "GIT_COMMITTER_NAME": "A", "GIT_COMMITTER_EMAIL": "a@example.com"}
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(work), *args], capture_output=True, check=True,
+                              env={**env, "GIT_AUTHOR_DATE": f"{1700000000 + len(commits)} +0000",
+                                   "GIT_COMMITTER_DATE": f"{1700000000 + len(commits)} +0000"}).stdout.decode().strip()
+
+    commits = []
+    subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True, env=env)
+
+    def commit(changes, message):
+        for name, data in changes.items():
+            path = work / name
+            if data is None:
+                git("rm", "-q", name)
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            git("add", name)
+        git("commit", "-q", "-m", message)
+        commits.append(git("rev-parse", "HEAD"))
+        return commits[-1]
+
+    for n in range(4):
+        commit({f"history/{n}.txt": f"history {n}\n".encode() * 50}, f"history {n}")
+    rng = __import__("random").Random(7)
+    base = commit({
+        "README.md": b"# app\n" + b"line\n" * 200,
+        "src/main.rs": b"fn main() {}\n" * 40,
+        "src/lib/deep/mod.rs": b"pub mod deep;\n" * 30,
+        "scripts/run.sh": b"#!/bin/sh\necho run\n",
+        "gone.txt": b"leaves\n",
+        "data/big.txt": "".join(f"{rng.random()}\n" for _ in range(60000)).encode(),
+        "data/bin": bytes(rng.randrange(256) for _ in range(4096)),
+    }, "base")
+    git("update-index", "--chmod=+x", "scripts/run.sh")
+    git("commit", "-q", "--amend", "--no-edit")
+    commits[-1] = base = git("rev-parse", "HEAD")
+    head = commit({"src/main.rs": b"fn main() { run(); }\n" * 40, "gone.txt": None,
+                   "src/new.rs": b"pub fn run() {}\n", "data/big.txt": (work / "data/big.txt").read_bytes() + b"tail\n"},
+                  "head")
+    git("checkout", "-q", "--detach", base)
+    git("checkout", "-q", head)
+    after = commit({"src/new.rs": b"pub fn run() { println!(); }\n", "README.md": b"# app\nr3\n"}, "r3")
+    git("checkout", "-q", "main")
+    git("reset", "-q", "--hard", base)
+    # Branches carry the pull request's commits into the served clone, which keeps them as refs/pull/1/*.
+    git("branch", "pr-head", head)
+    git("branch", "pr-r3", after)
+    root = scratch / "srv"
+    served = root / "acme" / "app.git"
+    served.parent.mkdir(parents=True)
+    subprocess.run(["git", "clone", "-q", "--bare", "--no-local", str(work), str(served)], check=True, env=env)
+    for ref, rev, branch in [("refs/pull/1/head", head, "pr-head"), ("refs/pull/1/r3", after, "pr-r3")]:
+        git_out(served, "update-ref", ref, rev)
+        git_out(served, "update-ref", "-d", f"refs/heads/{branch}")
+    git_out(served, "config", "uploadpack.allowReachableSHA1InWant", "true")
+    return root, served, base, head, after
+
+
+def native_fetch(scratch, url, wants, name):
+    """Native git's clone --bare --depth 1 then fetch --depth=1 of `wants`, as the provider does."""
+    repo = scratch / name
+    subprocess.run(["git", "clone", "-q", "--bare", "--depth", "1", "--no-tags", url, str(repo)],
+                   check=True, env=GIT_ENV, capture_output=True)
+    if wants:
+        subprocess.run(["git", "-C", str(repo), "fetch", "-q", "--depth=1", "origin",
+                        *[f"+{rev}:refs/fetched/{rev}" for rev in wants]], check=True, env=GIT_ENV, capture_output=True)
+    return repo
+
+
+FETCH_GRANT = {"constraints": {"storage": {
+    "interface": "workspace", "access": "read-write", "scope": "shared-conversation",
+}}}
+
+
+def fetched(broker, argv):
+    stdout, response, elapsed = broker.run(argv)
+    outcome = invoked(response)
+    assert outcome["capability"] == "git.fetch", response
+    return stdout, outcome["result"], elapsed
+
+
+def secret_map(home, authority, repositories, injections):
+    (home / "credential").write_bytes(CREDENTIAL)
+    private(home / "credential")
+    paths = [{"match": "exact", "path": f"/{repo}.git/{tail}"}
+             for repo in repositories for tail in ["info/refs", "git-upload-pack"]]
+    document = {
+        "apiVersion": "dekopon.dev/secret-map/v1alpha1",
+        "mapRevision": "git-verify",
+        "secrets": [{
+            "drn": "drn:secret:github/app-test",
+            "source": {"kind": "secureFile", "path": str(home / "credential")},
+            "destinations": [authority],
+            "bindings": [{
+                "id": "git-fetch", "capabilities": ["git.fetch"], "sink": "httpBasic",
+                "basicUsername": "x-access-token", "allowedHosts": [authority],
+                "allowedMethods": ["GET", "POST"], "allowedPaths": paths, "allowQuery": True,
+                "maxInjections": injections,
+            }],
+        }],
+    }
+    (home / "secrets.yaml").write_text(json.dumps(document))
+    private(home / "secrets.yaml")
+
+
+def fetch_broker(home, authority, repositories=("acme/app",), injections=3, limits=None, credential=True):
+    """A broker granting all three capabilities, git.fetch with HTTP to `authority` and, with
+    `credential`, the test credential bound as httpBasic for `repositories`."""
+    loopback = authority.startswith("127.0.0.1")
+    http = {"allowedHosts": [authority], "allowedMethods": ["GET", "POST"], "maxRequests": 8,
+            "maxRequestBytes": MIB, "maxResponseBytes": 64 * MIB, **({"allowPlaintextLoopback": True} if loopback else {})}
+    # A pack arrives as one response; the host's 4 MiB default ceiling on every capability's
+    # responses is raised for it, as an operator raises it for every provider.
+    extra = {"providerSettings": {"git": {"baseUrl": f"{'http' if loopback else 'https'}://{authority}"}},
+             "hostLimits": {"maxHttpResponseBytes": 64 * MIB}}
+    fetch = dict(FETCH_GRANT)
+    if credential:
+        secret_map(home, authority, repositories, injections)
+        extra["secretMapPath"] = "secrets.yaml"
+        # On git.fetch alone: the broker would otherwise want a binding for git.read and git.hash too.
+        fetch["defaultSecretUse"] = {"drn": "drn:secret:github/app-test", "sink": "httpBasic"}
+    return Broker(home, {"git.read": READ_GRANT, "git.hash": {}, "git.fetch": fetch},
+                  limits=limits or FETCH_LIMITS, extra=extra, http=http)
+
+
+def pool_bytes(tree):
+    return sum(path.stat().st_size for path in tree.rglob("*") if path.is_file())
+
+
+def pool_entries(tree):
+    return sum(1 for _ in tree.rglob("*"))
+
+
+def fetch_ok(broker, argv):
+    stdout, result, elapsed = fetched(broker, argv)
+    assert status_of(result) == 0, (argv, stdout, result)
+    return stdout.decode(), elapsed
+
+
+def refused(broker, argv):
+    stdout, result, _ = fetched(broker, argv)
+    assert status_of(result) != 0, (argv, stdout, result)
+    # The provider's refusals carry its message; the host's carry only the class of failure.
+    return status_of(result), result.get("detail", {}).get("message") or result.get("error", "")
+
+
+def same_repository(tree, at, theirs, scratch, label):
+    """The pool's repository against native git's: object set, shallow, fetched refs and every .idx."""
+    ours = unpool(tree, at, scratch / f"{label}.git")
+    assert objects(ours) == objects(theirs), label
+    assert (ours / "shallow").read_bytes() == (theirs / "shallow").read_bytes(), label
+    assert refs(ours) == refs(theirs), label
+    packs = sorted((ours / "objects" / "pack").glob("*.pack"))
+    for pack in packs:
+        idx = scratch / f"{label}-{pack.stem}.idx"
+        subprocess.run(["git", "index-pack", "-o", str(idx), str(pack)], check=True, capture_output=True, env=GIT_ENV)
+        assert idx.read_bytes() == pack.with_suffix(".idx").read_bytes(), (label, pack.name)
+    return ours, len(packs)
+
+
+def verify_fetch(scratch):
+    """git.fetch through the broker, against `git http-backend` on loopback."""
+    root, served, base, head, after = fetch_fixture(scratch / "fetch")
+    shutil.copytree(served, root / "acme" / "other.git")
+    origin = Origin(root)
+    url = f"http://{origin.authority}/acme/app.git"
+    basic = "Basic " + base64.b64encode(b"x-access-token:" + CREDENTIAL).decode()
+    temporary, home = home_dir()
+    try:
+        broker = fetch_broker(home, origin.authority)
+        try:
+            out, elapsed = fetch_ok(broker, ["clone", "--bare", "acme/app", "app.git"])
+            assert [(method, path) for method, path, _, _ in origin.requests] == [
+                ("GET", "/acme/app.git/info/refs"), ("POST", "/acme/app.git/git-upload-pack"),
+                ("POST", "/acme/app.git/git-upload-pack")], origin.requests
+            assert all(auth == basic for *_, auth in origin.requests), "credential not injected as httpBasic"
+            print(f"clone --bare: {elapsed * 1000:.0f} ms, 3 requests, each with the bound httpBasic credential")
+            origin.requests.clear()
+            out, elapsed = fetch_ok(broker, ["-C", "app.git", "fetch", "origin", base, head])
+            assert len(origin.requests) == 2, origin.requests
+            print(f"fetch by SHA of base and head: {elapsed * 1000:.0f} ms, 2 requests\n  {out.strip()}")
+            tree = pool_tree(home)
+            theirs = native_fetch(scratch, url, [base, head], "native.git")
+            same_repository(tree, "app.git", theirs, scratch, "first")
+            print("object set, shallow, fetched refs and .idx equal native git's")
+            check(broker, theirs, "app.git", ["log", "--oneline", f"{base}..{head}"])
+            check(broker, theirs, "app.git", ["diff", f"{base}...{head}"])
+            check(broker, theirs, "app.git", ["diff", "--name-status", base, head])
+            check(broker, theirs, "app.git", ["show", f"{head}:src/new.rs"])
+            print("log BASE..HEAD, diff A...B (no merge base, 128), diff and show equal native git's")
+            for name, rev in [("base", base), ("head", head)]:
+                out, elapsed = fetch_ok(broker, ["-C", "app.git", "worktree", "add", f"../{name}", rev])
+                got = files(unpool(tree, name, scratch / f"pool-{name}"))
+                assert got == archive(theirs, rev, scratch / f"archive-{name}"), name
+                print(f"worktree add ../{name}: {elapsed * 1000:.0f} ms, {len(got)} files byte-identical to git archive")
+            origin.requests.clear()
+            out, elapsed = fetch_ok(broker, ["-C", "app.git", "fetch", "origin", "pull/1/r3"])
+            assert len(origin.requests) == 3, origin.requests
+            subprocess.run(["git", "-C", str(theirs), "fetch", "-q", "--depth=1", "origin",
+                            "+refs/pull/1/r3:refs/remotes/origin/pull/1/r3"], check=True, env=GIT_ENV, capture_output=True)
+            same_repository(tree, "app.git", theirs, scratch, "incremental")
+            print(f"incremental fetch by ref, refs as haves: {elapsed * 1000:.0f} ms, 3 requests\n  {out.strip()}")
+            out, elapsed = fetch_ok(broker, ["-C", "head", "checkout", after])
+            assert files(unpool(tree, "head", scratch / "pool-head-r3")) == archive(theirs, after, scratch / "archive-r3")
+            assert "Updated 2 files" in out and "removed 0" in out, out
+            print(f"re-checkout of head at r3: {elapsed * 1000:.0f} ms\n  {out.strip()}")
+            everything = b"".join(path.read_bytes() for path in tree.rglob("*") if path.is_file())
+            assert CREDENTIAL not in everything and basic.split()[1].encode() not in everything
+            assert b"x-access-token" not in everything
+            print("no byte of the test credential is anywhere in the pool")
+        finally:
+            broker.stop()
+
+        for injections, expect in [(2, "host-call-limit")]:
+            broker = fetch_broker(home, origin.authority, injections=injections)
+            try:
+                origin.requests.clear()
+                status, message = refused(broker, ["-C", "app.git", "fetch", "origin", "pull/1/head"])
+                assert expect in message and len(origin.requests) == 2, (message, origin.requests)
+                print(f"maxInjections {injections}: a ref fetch's third request is refused ({status}): {message}")
+            finally:
+                broker.stop()
+
+        broker = fetch_broker(home, origin.authority)
+        try:
+            origin.requests.clear()
+            status, message = refused(broker, ["clone", "--bare", "acme/other", "other.git"])
+            assert message == "denied" and not origin.requests, (message, origin.requests)
+            print(f"a repository outside the binding's paths is refused before any request: {message}")
+        finally:
+            broker.stop()
+
+        broker = Broker(home, {"git.read": READ_GRANT, "git.hash": {}},
+                        extra={"providerSettings": {"git": {"baseUrl": f"http://{origin.authority}"}}})
+        try:
+            origin.requests.clear()
+            stdout, response, _ = broker.run(["-C", "app.git", "fetch", "origin", head])
+            outcome = response["response"]["outcome"]
+            assert outcome.get("type") != "invoked" and not origin.requests, response
+            print(f"git.fetch without its own grant is refused: {outcome.get('type')}")
+        finally:
+            broker.stop()
+
+        tree = pool_tree(home)
+        used = pool_bytes(tree)
+        tight = {**FETCH_LIMITS, "fs": {"perPool": {"maxBytes": used + 64, "maxFiles": 100_000,
+                                                     "maxFileBytes": used + 64}}}
+        before = {path: path.read_bytes() for path in tree.rglob("*") if path.is_file()}
+        broker = fetch_broker(home, origin.authority, limits=tight)
+        try:
+            status, message = refused(broker, ["-C", "app.git", "fetch", "origin", "--depth", "3", head])
+            assert status == 128 and "pool-bytes" in message and "nothing was evicted" in message, message
+            print(f"fetch at the pool cap is refused ({status}): {message}")
+            after_refusal = {path: path.read_bytes() for path in tree.rglob("*") if path.is_file()}
+            assert after_refusal == before, "the refused fetch changed the pool"
+            check(broker, theirs, "app.git", ["log", "--oneline", f"{base}..{head}"])
+            check(broker, theirs, "app.git", ["show", f"{base}:README.md"])
+            print("the pool is unchanged, and git log and git show keep serving")
+        finally:
+            broker.stop()
+        entries = pool_entries(tree)
+        few = {**FETCH_LIMITS, "fs": {"perPool": {"maxFiles": entries + 3}}}
+        broker = fetch_broker(home, origin.authority, limits=few)
+        try:
+            status, message = refused(broker, ["-C", "app.git", "worktree", "add", "../again", head])
+            assert status == 128 and "pool-files" in message and "nothing was written" in message, message
+            assert not (tree / "again").exists()
+            print(f"checkout over the pool's file cap is refused up front ({status}): {message}")
+        finally:
+            broker.stop()
+    finally:
+        origin.stop()
+        temporary.cleanup()
+
+
+def review_fixture(scratch):
+    """A served repository the size of a large project's pull request: about 885 files and 21 MB
+    of text at base and head, 12 files changed and 2 added and 1 removed by the head, and 5 more
+    changed by the next head. Generated, so the run needs no mirror of any real repository."""
+    work = scratch / "review-work"
+    rng = __import__("random").Random(1062)
+    words = ["".join(rng.choice("abcdefghijklmnopqrstuvwxyz_") for _ in range(rng.randrange(2, 11)))
+             for _ in range(3000)]
+
+    def text(size):
+        lines, total = [], 0
+        while total < size:
+            line = "    " * rng.randrange(4) + " ".join(rng.choice(words) for _ in range(rng.randrange(3, 12))) + "\n"
+            lines.append(line)
+            total += len(line)
+        return "".join(lines).encode()
+
+    paths = ["README.md", "Cargo.toml", "Cargo.lock", "LICENSE", "deny.toml"]
+    for crate in range(40):
+        paths += [f"crates/c{crate:02}/Cargo.toml"]
+        paths += [f"crates/c{crate:02}/src/m{module:02}.rs" for module in range(17)]
+        paths += [f"crates/c{crate:02}/src/inner/i{module}.rs" for module in range(2)]
+        paths += [f"crates/c{crate:02}/tests/t{module}.rs" for module in range(2)]
+    tree = {path: text(rng.randrange(2_000, 45_000)) for path in paths}
+    env = {**GIT_ENV, "GIT_AUTHOR_NAME": "A", "GIT_AUTHOR_EMAIL": "a@example.com",
+           "GIT_COMMITTER_NAME": "A", "GIT_COMMITTER_EMAIL": "a@example.com",
+           "GIT_AUTHOR_DATE": "1700000000 +0000", "GIT_COMMITTER_DATE": "1700000000 +0000"}
+    subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True, env=env)
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(work), *args], capture_output=True, check=True,
+                              env=env).stdout.decode().strip()
+
+    def commit(changes, message):
+        for path, data in changes.items():
+            if data is None:
+                git("rm", "-q", path)
+                continue
+            (work / path).parent.mkdir(parents=True, exist_ok=True)
+            (work / path).write_bytes(data)
+        git("add", "-A")
+        git("commit", "-q", "-m", message)
+        return git("rev-parse", "HEAD")
+
+    commit({path: text(1_000) for path in paths[:50]}, "history")
+    base = commit(tree, "base")
+    changed = rng.sample(paths[5:], 15)
+    head = commit({**{path: tree[path] + text(2_000) for path in changed[:12]},
+                   "crates/c00/src/added.rs": text(3_000), "crates/c01/src/added.rs": text(3_000),
+                   changed[12]: None}, "head")
+    after = commit({path: tree[path] + text(4_000) for path in changed[:5]}, "r3")
+    git("branch", "pr-head", head)
+    git("branch", "pr-r3", after)
+    git("reset", "-q", "--hard", base)
+    root = scratch / "review-srv"
+    served = root / "acme" / "review.git"
+    served.parent.mkdir(parents=True)
+    subprocess.run(["git", "clone", "-q", "--bare", "--no-local", str(work), str(served)], check=True, env=env)
+    for ref, rev, branch in [("refs/pull/2/head", head, "pr-head"), ("refs/pull/2/r3", after, "pr-r3")]:
+        git_out(served, "update-ref", ref, rev)
+        git_out(served, "update-ref", "-d", f"refs/heads/{branch}")
+    git_out(served, "config", "uploadpack.allowReachableSHA1InWant", "true")
+    git_out(served, "repack", "-adq")
+    return root, served, base, head, after
+
+
+def no_credential(home, basic):
+    everything = b"".join(path.read_bytes() for path in pool_tree(home).rglob("*") if path.is_file())
+    assert CREDENTIAL not in everything and basic.split()[1].encode() not in everything
+    assert b"x-access-token" not in everything
+
+
+def left_behind(tree, name, index, count, scratch):
+    """What a refused checkout left at `name`: part of the tree at most, never its index, so native
+    git does not take it for a checkout."""
+    root = tree / encode(name)
+    written = [path for path in root.rglob("*") if path.is_file() and path.name != ".git"] if root.exists() else []
+    assert len(written) < count and not tree.joinpath(*map(encode, index.split("/"))).exists(), (name, index)
+    line = f"  '{name}': {len(written)} of {count} files and no index in the pool"
+    if written:
+        copy = unpool(tree, ".", scratch / f"refused-{name}")
+        status = subprocess.run(["git", "-C", str(copy / name), "status", "--porcelain"], capture_output=True,
+                                env=GIT_ENV)
+        assert status.stdout, (name, status)
+        line += f"; native git status lists {len(status.stdout.splitlines())} paths as not checked out"
+    print(line)
+
+
+def verify_review(scratch):
+    """The agent's review flow on a review-sized repository: refused whole at the broker's default
+    per-invocation budgets, and run whole with them raised, compared with native git and timed."""
+    root, served, base, head, after = review_fixture(scratch / "review")
+    count = len(git_out(served, "ls-tree", "-r", "--name-only", base).splitlines())
+    size = sum(int(line.split()[3]) for line in git_out(served, "ls-tree", "-r", "-l", base).decode().splitlines())
+    print(f"review fixture: {count} files, {size} bytes at base")
+    origin = Origin(root)
+    basic = "Basic " + base64.b64encode(b"x-access-token:" + CREDENTIAL).decode()
+    budgets = ["maxReadBytesPerInvocation", "maxWriteBytesPerInvocation", "maxHostCallsPerInvocation"]
+    try:
+        temporary, home = home_dir()
+        try:
+            assert all(LIMITS[key] == value for key, value in DEFAULT_BUDGETS.items()), LIMITS
+            broker = fetch_broker(home, origin.authority, repositories=("acme/review",), limits=LIMITS)
+            try:
+                print("the broker's default per-invocation budgets: "
+                      + ", ".join(f"{key} {LIMITS[key]}" for key in budgets))
+                stdout, result, elapsed = fetched(broker, ["clone", "--depth", "1", "acme/review", "repo"])
+                assert result["outcome"] == "Failed" and result["error"] == "storage-quota", (stdout, result)
+                print(f"clone --depth 1 acme/review repo at the defaults: {elapsed * 1000:.0f} ms, refused by "
+                      f"the broker: {result['outcome']}, {result['error']}")
+                tree = pool_tree(home)
+                left_behind(tree, "repo", "repo/.git/index", count, scratch)
+                out, _ = fetch_ok(broker, ["clone", "--bare", "--depth", "1", "acme/review", "repo.git"])
+                print(f"clone --bare fits the defaults:\n  {out.strip()}")
+                fetch_ok(broker, ["-C", "repo.git", "fetch", "origin", base, head])
+                stdout, result, elapsed = fetched(broker, ["-C", "repo.git", "worktree", "add", "../base", base])
+                assert result["outcome"] == "Failed" and result["error"] == "storage-quota", (stdout, result)
+                print(f"worktree add ../base at the defaults: {elapsed * 1000:.0f} ms, refused by the broker: "
+                      f"{result['outcome']}, {result['error']}")
+                left_behind(tree, "base", "repo.git/worktrees/base/index", count, scratch)
+                no_credential(home, basic)
+            finally:
+                broker.stop()
+        finally:
+            temporary.cleanup()
+
+        temporary, home = home_dir()
+        try:
+            broker = fetch_broker(home, origin.authority, repositories=("acme/review",))
+            try:
+                print("raised: " + ", ".join(f"{key} {FETCH_LIMITS[key]}" for key in budgets))
+                theirs = native_fetch(scratch, f"http://{origin.authority}/acme/review.git", [base, head],
+                                      "review-native.git")
+                origin.requests.clear()
+                started = time.monotonic()
+                out, elapsed = fetch_ok(broker, ["clone", "--depth", "1", "acme/review", "repo"])
+                print(f"clone --depth 1 acme/review repo: {elapsed * 1000:.0f} ms, {len(origin.requests)} requests\n"
+                      f"  {out.strip()}")
+                origin.requests.clear()
+                out, elapsed = fetch_ok(broker, ["-C", "repo", "fetch", "origin", base, head])
+                print(f"fetch origin BASE HEAD: {elapsed * 1000:.0f} ms, {len(origin.requests)} requests\n"
+                      f"  {out.splitlines()[0]}")
+                tree = pool_tree(home)
+                for name, rev in [("base", base), ("head", head)]:
+                    out, elapsed = fetch_ok(broker, ["-C", "repo", "worktree", "add", f"../{name}", rev])
+                    got = files(unpool(tree, name, scratch / f"review-pool-{name}"))
+                    assert got == archive(theirs, rev, scratch / f"review-archive-{name}"), name
+                    print(f"worktree add ../{name}: {elapsed * 1000:.0f} ms, {len(got)} files byte-identical "
+                          f"to git archive")
+                print(f"cold total: {time.monotonic() - started:.1f} s")
+                check(broker, theirs, "repo", ["diff", "--numstat", base, head])
+                check(broker, theirs, "repo", ["log", "--oneline", f"{base}..{head}"])
+                origin.requests.clear()
+                out, elapsed = fetch_ok(broker, ["-C", "repo", "fetch", "origin", "pull/2/r3"])
+                print(f"incremental fetch of the next head: {elapsed * 1000:.0f} ms, {len(origin.requests)} "
+                      f"requests\n  {out.splitlines()[0]}")
+                out2, elapsed2 = fetch_ok(broker, ["-C", "head", "checkout", after])
+                subprocess.run(["git", "-C", str(theirs), "fetch", "-q", "--depth=1", "origin",
+                                "+refs/pull/2/r3:refs/remotes/origin/pull/2/r3"], check=True, env=GIT_ENV,
+                               capture_output=True)
+                assert files(unpool(tree, "head", scratch / "review-pool-r3")) == archive(
+                    theirs, after, scratch / "review-archive-r3")
+                print(f"re-checkout of head at the next head: {elapsed2 * 1000:.0f} ms\n  "
+                      f"{out2.strip().splitlines()[-1]}")
+                print(f"incremental total: {(elapsed + elapsed2):.2f} s")
+                no_credential(home, basic)
+                print("no byte of the test credential is anywhere in either pool")
+            finally:
+                broker.stop()
+                print(f"brokerd peak resident memory {broker.peak.peak_kib / 1024:.1f} MiB")
+        finally:
+            temporary.cleanup()
+    finally:
+        origin.stop()
+
+
+def verify_github(scratch):
+    """The one live comparison: #1062's base and head from github.com, without a credential."""
+    base, head, _ = PR1062
+    temporary, home = home_dir()
+    try:
+        broker = fetch_broker(home, "github.com", credential=False)
+        try:
+            out, elapsed = fetch_ok(broker, ["clone", "--bare", "dekopon-agents/dekopon", "dekopon.git"])
+            print(f"github clone --bare: {elapsed * 1000:.0f} ms\n  {out.strip()}")
+            out, elapsed = fetch_ok(broker, ["-C", "dekopon.git", "fetch", "origin", base, head])
+            print(f"github fetch of #1062 base and head: {elapsed * 1000:.0f} ms\n  {out.strip()}")
+            theirs = native_fetch(scratch, "https://github.com/dekopon-agents/dekopon.git", [base, head], "github.git")
+            same_repository(pool_tree(home), "dekopon.git", theirs, scratch, "github")
+            print("github: object set, shallow, fetched refs and .idx equal native git's")
+            for name, rev in [("base", base), ("head", head)]:
+                out, elapsed = fetch_ok(broker, ["-C", "dekopon.git", "worktree", "add", f"../{name}", rev])
+                got = files(unpool(pool_tree(home), name, scratch / f"github-{name}"))
+                assert got == archive(theirs, rev, scratch / f"github-archive-{name}"), name
+                print(f"github worktree add ../{name}: {elapsed * 1000:.0f} ms, {len(got)} files byte-identical")
+            check(broker, theirs, "dekopon.git", ["log", "--oneline", f"{base}..{head}"])
+            check(broker, theirs, "dekopon.git", ["diff", f"{base}...{head}"])
+            _, _, after = PR1062
+            out, elapsed = fetch_ok(broker, ["-C", "dekopon.git", "fetch", "origin", after])
+            print(f"github incremental fetch of {after[:8]}, refs as haves: {elapsed * 1000:.0f} ms\n  {out.strip()}")
+            native_out = subprocess.run(["git", "-C", str(theirs), "fetch", "--progress", "--depth=1", "origin",
+                                         f"+{after}:refs/fetched/{after}"], capture_output=True, env=GIT_ENV, check=True)
+            print(f"  native: {[line for line in native_out.stderr.decode().replace(chr(13), chr(10)).splitlines() if 'Total' in line]}")
+            same_repository(pool_tree(home), "dekopon.git", theirs, scratch, "github-incremental")
+            out, elapsed = fetch_ok(broker, ["-C", "head", "checkout", after])
+            assert files(unpool(pool_tree(home), "head", scratch / "github-head-r3")) == archive(
+                theirs, after, scratch / "github-archive-r3")
+            print(f"github re-checkout of head: {elapsed * 1000:.0f} ms\n  {out.strip()}")
+        finally:
+            broker.stop()
+            print(f"brokerd peak resident memory {broker.peak.peak_kib / 1024:.1f} MiB")
+    finally:
+        temporary.cleanup()
+
+
 def check(broker, repo, at, argv, label=None, stdin=None):
     """Runs `git -C at argv` through the broker and asserts native git's stdout and status."""
     expected, expected_status = native(repo, argv)
@@ -467,6 +1086,11 @@ def main():
             print(f"git.hash without its own grant is refused: {outcome.get('type')}")
         finally:
             broker.stop()
+
+        verify_fetch(scratch)
+        verify_review(scratch)
+        if GITHUB:
+            verify_github(scratch)
     finally:
         temporary.cleanup()
         shutil.rmtree(scratch, ignore_errors=True)
