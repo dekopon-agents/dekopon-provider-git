@@ -903,10 +903,13 @@ fn quota_refuses_a_fetch_and_a_checkout_and_evicts_nothing() {
 /// A pool where another writer takes the room after a number of writes, and, when
 /// `stuck_removes`, where nothing can be removed after that, as when a budget runs out.
 /// `meddle` runs once, as the call creates its first directory: another writer at work.
+/// `refuse_rename` refuses every rename and every write and removal after it, as when the
+/// calls budget runs out at the rename that would publish a clone or worktree.
 struct Racing {
     dir: Dir,
     left: std::cell::Cell<u32>,
     stuck_removes: bool,
+    refuse_rename: bool,
     meddle: std::cell::RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
@@ -916,7 +919,15 @@ impl Racing {
             dir,
             left: std::cell::Cell::new(writes),
             stuck_removes,
+            refuse_rename: false,
             meddle: std::cell::RefCell::new(None),
+        }
+    }
+
+    fn out_of_calls_at_rename(dir: Dir) -> Self {
+        Self {
+            refuse_rename: true,
+            ..Self::new(dir, u32::MAX, true)
         }
     }
 
@@ -991,11 +1002,100 @@ impl Pool for Racing {
         self.dir.remove(path)
     }
     fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
+        if self.refuse_rename {
+            self.left.set(0);
+            return Err(StorageError {
+                path: to.to_owned(),
+                failure: Failure::Io,
+            });
+        }
         self.dir.rename(from, to)
     }
     fn usage(&self) -> PoolUsage {
         self.dir.usage()
     }
+}
+
+/// A calls budget that runs out leaves what the README says. Out before the index:
+/// `DIR.incomplete` holds part of the tree and no index, and git does not take it for a
+/// checkout. Out at the final rename: it holds the whole tree and its index, and git reads it
+/// as clean. Either way DIR is as it was, absent or an empty directory, and the next attempt
+/// builds beside the leftover.
+#[test]
+fn a_calls_budget_run_out_leaves_what_the_readme_says() {
+    let fx = fixture();
+    for (at_rename, empty_dir) in [(false, false), (true, false), (true, true)] {
+        let pool_dir = fx.dir(&format!("out-of-calls-{at_rename}-{empty_dir}"));
+        if empty_dir {
+            std::fs::create_dir(pool_dir.join("app")).unwrap();
+        }
+        let racing = if at_rename {
+            Racing::out_of_calls_at_rename(Dir::new(&pool_dir))
+        } else {
+            Racing::new(Dir::new(&pool_dir), 12, true)
+        };
+        let (status, message) = failed(&run(
+            &racing,
+            &fx,
+            None,
+            FetchCommand::Clone,
+            &["acme/app", "app"],
+        ));
+        assert_eq!(status, 128, "{message}");
+        assert!(message.contains("'app.incomplete'"), "{message}");
+        assert!(message.contains("was left as it is"), "{message}");
+        let app = pool_dir.join("app");
+        if empty_dir {
+            assert_eq!(std::fs::read_dir(&app).unwrap().count(), 0, "{message}");
+        } else {
+            assert!(!app.exists(), "{message}");
+        }
+        let staging = pool_dir.join("app.incomplete");
+        assert_eq!(staging.join(".git/index").exists(), at_rename, "{message}");
+        let status = ok(
+            &staging,
+            &["-c", "core.fileMode=false", "status", "--porcelain"],
+        );
+        assert_eq!(status.is_empty(), at_rename, "{message}\n{status}");
+
+        succeeded(&run(
+            &Dir::new(&pool_dir),
+            &fx,
+            None,
+            FetchCommand::Clone,
+            &["acme/app", "app"],
+        ));
+        assert!(app.join(".git/index").exists());
+        assert!(staging.exists());
+        assert!(!pool_dir.join("app.incomplete-1").exists());
+    }
+
+    let pool_dir = fx.dir("out-of-calls-worktree");
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["--bare", "acme/app", "app.git"],
+    ));
+    let (status, message) = failed(&run(
+        &Racing::out_of_calls_at_rename(Dir::new(&pool_dir)),
+        &fx,
+        Some("app.git"),
+        FetchCommand::Worktree,
+        &["add", "../base", &fx.base],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(!pool_dir.join("base").exists(), "{message}");
+    assert!(pool_dir.join("app.git/worktrees/base/index").exists());
+    assert_eq!(
+        ok(
+            &pool_dir.join("base.incomplete"),
+            &["-c", "core.fileMode=false", "status", "--porcelain"]
+        ),
+        "",
+        "{message}"
+    );
 }
 
 #[test]

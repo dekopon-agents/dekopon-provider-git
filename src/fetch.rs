@@ -327,9 +327,12 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         self.io.remove(dir)
     }
 
-    /// Claims a new directory beside `target`, `NAME.incomplete`, for this call alone to build
-    /// in. One rename publishes it, so nothing another writer puts at `target` meanwhile is
-    /// overwritten or removed, and a build stopped part-way is never at `target`.
+    /// Claims a new directory beside `target`, `NAME.incomplete`, for this call to build in. One
+    /// rename publishes it, so nothing another writer puts at `target` meanwhile is overwritten
+    /// or removed, and a build stopped part-way is never at `target`. `target` is all that is
+    /// protected: the staging directory, like a new worktree's entry under `worktrees/`, is the
+    /// call's own, removed whole on failure, and, as with native git, no lock keeps another
+    /// writer out of it while the call runs.
     fn claim_beside(&self, target: &str) -> Result<String, GitError> {
         let (parent, leaf) = target.rsplit_once('/').unwrap_or(("", target));
         self.io.create_dirs(parent)?;
