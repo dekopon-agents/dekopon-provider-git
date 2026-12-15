@@ -884,11 +884,7 @@ fn quota_refuses_a_fetch_and_a_checkout_and_evicts_nothing() {
     );
     assert_eq!(files(&pool_dir, &[]), after_fetch);
 
-    let racing = Racing {
-        dir: Dir::new(&pool_dir),
-        left: std::cell::Cell::new(6),
-        stuck_removes: false,
-    };
+    let racing = Racing::new(Dir::new(&pool_dir), 6, false);
     let (_, message) = failed(&run(
         &racing,
         &fx,
@@ -896,16 +892,39 @@ fn quota_refuses_a_fetch_and_a_checkout_and_evicts_nothing() {
         FetchCommand::Worktree,
         &["add", "../head", &fx.head],
     ));
-    assert!(message.contains("'head' is incomplete"), "{message}");
-    assert!(!pool_dir.join("app.git/worktrees/head/index").exists());
+    assert!(message.contains("pool-bytes"), "{message}");
+    assert!(!message.contains("left as it is"), "{message}");
+    assert_eq!(files(&pool_dir, &[]), after_fetch, "{message}");
+    for left in ["head", "head.incomplete", "app.git/worktrees/head"] {
+        assert!(!pool_dir.join(left).exists(), "{left}: {message}");
+    }
 }
 
 /// A pool where another writer takes the room after a number of writes, and, when
 /// `stuck_removes`, where nothing can be removed after that, as when a budget runs out.
+/// `meddle` runs once, as the call creates its first directory: another writer at work.
 struct Racing {
     dir: Dir,
     left: std::cell::Cell<u32>,
     stuck_removes: bool,
+    meddle: std::cell::RefCell<Option<Box<dyn FnOnce()>>>,
+}
+
+impl Racing {
+    fn new(dir: Dir, writes: u32, stuck_removes: bool) -> Self {
+        Self {
+            dir,
+            left: std::cell::Cell::new(writes),
+            stuck_removes,
+            meddle: std::cell::RefCell::new(None),
+        }
+    }
+
+    fn meddling(dir: Dir, writes: u32, meddle: impl FnOnce() + 'static) -> Self {
+        let racing = Self::new(dir, writes, false);
+        *racing.meddle.borrow_mut() = Some(Box::new(meddle));
+        racing
+    }
 }
 
 impl Pool for Racing {
@@ -956,6 +975,10 @@ impl Pool for Racing {
         self.dir.discard(staged);
     }
     fn create_directory(&self, path: &str) -> Result<(), StorageError> {
+        let meddle = self.meddle.borrow_mut().take();
+        if let Some(meddle) = meddle {
+            meddle();
+        }
         self.dir.create_directory(path)
     }
     fn remove(&self, path: &str) -> Result<(), StorageError> {
@@ -980,11 +1003,7 @@ fn a_clone_refused_part_way_removes_what_it_made_or_says_what_is_left() {
     let fx = fixture();
     for stuck_removes in [false, true] {
         let pool_dir = fx.dir(if stuck_removes { "stuck" } else { "clean" });
-        let racing = Racing {
-            dir: Dir::new(&pool_dir),
-            left: std::cell::Cell::new(12),
-            stuck_removes,
-        };
+        let racing = Racing::new(Dir::new(&pool_dir), 12, stuck_removes);
         let (status, message) = failed(&run(
             &racing,
             &fx,
@@ -994,17 +1013,226 @@ fn a_clone_refused_part_way_removes_what_it_made_or_says_what_is_left() {
         ));
         assert_eq!(status, 128, "{message}");
         assert!(message.contains("pool-bytes"), "{message}");
+        assert!(!pool_dir.join("app").exists(), "{message}");
         if stuck_removes {
             assert!(
-                message.contains("'app' was left as it is, part of a clone"),
+                message.contains("'app.incomplete' holds part of it and was left as it is"),
                 "{message}"
             );
-            assert!(pool_dir.join("app/.git").exists(), "{message}");
+            assert!(pool_dir.join("app.incomplete/.git").exists(), "{message}");
         } else {
             assert!(!message.contains("was left"), "{message}");
-            assert!(!pool_dir.join("app").exists(), "{message}");
+            assert!(!pool_dir.join("app.incomplete").exists(), "{message}");
         }
     }
+}
+
+/// Another writer puts a file at the destination after the call checked it was empty. The
+/// clone or worktree is built beside it and refused at the one rename that would publish it;
+/// a refusal part-way removes only what the call made. The other writer's file is never
+/// touched.
+#[test]
+fn another_writer_at_the_destination_keeps_its_files() {
+    let fx = fixture();
+    for (writes, theirs) in [(u32::MAX, "app/README.md"), (12, "app/notes.txt")] {
+        let pool_dir = fx.dir(&format!("meddled-{writes}"));
+        std::fs::create_dir_all(pool_dir.join("app")).unwrap();
+        let file = pool_dir.join(theirs);
+        let racing = Racing::meddling(Dir::new(&pool_dir), writes, move || {
+            std::fs::write(file, b"theirs\n").unwrap();
+        });
+        let (status, message) = failed(&run(
+            &racing,
+            &fx,
+            None,
+            FetchCommand::Clone,
+            &["acme/app", "app"],
+        ));
+        assert_eq!(status, 128, "{message}");
+        if writes == u32::MAX {
+            assert!(
+                message.contains(
+                    "destination path 'app' already exists and is not an empty directory"
+                ),
+                "{message}"
+            );
+        } else {
+            assert!(message.contains("pool-bytes"), "{message}");
+        }
+        assert_eq!(
+            files(&pool_dir, &[]),
+            BTreeMap::from([(theirs.to_owned(), b"theirs\n".to_vec())]),
+            "{message}"
+        );
+        assert!(!pool_dir.join("app.incomplete").exists(), "{message}");
+    }
+
+    let pool_dir = fx.dir("meddled-worktree");
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["--bare", "acme/app", "app.git"],
+    ));
+    let before = files(&pool_dir, &[]);
+    let theirs = pool_dir.join("base/notes.txt");
+    let racing = Racing::meddling(Dir::new(&pool_dir), u32::MAX, move || {
+        write(&theirs, b"theirs\n");
+    });
+    let (_, message) = failed(&run(
+        &racing,
+        &fx,
+        Some("app.git"),
+        FetchCommand::Worktree,
+        &["add", "../base", &fx.base],
+    ));
+    assert!(message.contains("'../base' already exists"), "{message}");
+    let mut expected = before;
+    expected.insert("base/notes.txt".to_owned(), b"theirs\n".to_vec());
+    assert_eq!(files(&pool_dir, &[]), expected, "{message}");
+    for left in ["base.incomplete", "app.git/worktrees/base"] {
+        assert!(!pool_dir.join(left).exists(), "{left}: {message}");
+    }
+}
+
+/// A submodule's directory is checked like a tracked file before a checkout removes it or
+/// puts a file there: local work in it refuses the checkout, and an empty one goes.
+#[test]
+fn a_checkout_keeps_local_work_where_a_submodule_was() {
+    let fx = fixture();
+    let srv = fx.tmp.0.join("srv/acme/app.git");
+    let listing = ok(&srv, &["ls-tree", &fx.base]);
+    let tree_with = |entry: &str| {
+        let mut child = git_env(Command::new("git").arg("-C").arg(&srv).arg("mktree"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{listing}\n{entry}\n").as_bytes())
+            .unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let commit = |tree: &str, message: &str| {
+        let out = git_env(Command::new("git").arg("-C").arg(&srv).args([
+            "commit-tree",
+            tree,
+            "-p",
+            &fx.base,
+            "-m",
+            message,
+        ]))
+        .env("GIT_AUTHOR_NAME", "A")
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", "A")
+        .env("GIT_COMMITTER_EMAIL", "a@example.com")
+        .output()
+        .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let with_sub = commit(
+        &tree_with(&format!("160000 commit {}\tsub", fx.base)),
+        "a submodule",
+    );
+    let readme = ok(&srv, &["rev-parse", &format!("{}:README.md", fx.base)]);
+    let sub_file = commit(
+        &tree_with(&format!("100644 blob {readme}\tsub")),
+        "a file where the submodule was",
+    );
+    ok(&srv, &["update-ref", "refs/heads/with-sub", &with_sub]);
+    ok(&srv, &["update-ref", "refs/heads/sub-file", &sub_file]);
+
+    let pool_dir = fx.dir("pool");
+    let pool = Dir::new(&pool_dir);
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["--bare", "acme/app", "app.git"],
+    ));
+    succeeded(&run(
+        &pool,
+        &fx,
+        Some("app.git"),
+        FetchCommand::Fetch,
+        &[&with_sub, &sub_file],
+    ));
+    succeeded(&run(
+        &pool,
+        &fx,
+        Some("app.git"),
+        FetchCommand::Worktree,
+        &["add", "../w", &with_sub],
+    ));
+    let sub = pool_dir.join("w/sub");
+    assert!(sub.is_dir());
+
+    // Local work at the submodule's path: a file in place of its directory, then a file in it.
+    for local in ["w/sub", "w/sub/work.txt"] {
+        let path = pool_dir.join(local);
+        if local == "w/sub" {
+            std::fs::remove_dir(&sub).unwrap();
+        } else {
+            std::fs::create_dir(&sub).unwrap();
+        }
+        std::fs::write(&path, b"local work\n").unwrap();
+        let before = files(&pool_dir, &[]);
+        for rev in [&fx.base, &sub_file] {
+            let (status, message) = failed(&run(
+                &Dir::new(&pool_dir),
+                &fx,
+                Some("w"),
+                FetchCommand::Checkout,
+                &[rev],
+            ));
+            assert_eq!(status, 1, "{local} {rev}: {message}");
+            assert!(
+                message.contains("Your local changes to the following files would be overwritten by checkout:\n\tsub\n"),
+                "{local} {rev}: {message}"
+            );
+            assert_eq!(files(&pool_dir, &[]), before, "{local} {rev}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+    std::fs::create_dir_all(&sub).unwrap();
+
+    // An empty one goes, and a file can take its place and give it back.
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("w"),
+        FetchCommand::Checkout,
+        &[&sub_file],
+    ));
+    assert_eq!(std::fs::read(&sub).unwrap(), b"# app\n");
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("w"),
+        FetchCommand::Checkout,
+        &[&with_sub],
+    ));
+    assert!(sub.is_dir());
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("w"),
+        FetchCommand::Checkout,
+        &[&fx.base],
+    ));
+    assert!(!sub.exists());
+    assert_eq!(
+        archive(&srv, &fx.base, &fx.tmp.0.join("archive-base")),
+        files(&pool_dir.join("w"), &[".git"])
+    );
 }
 
 #[test]
@@ -1060,14 +1288,17 @@ fn paths_and_origins_outside_their_bounds_are_refused() {
         &["+main:refs/x"],
     ));
     assert!(message.contains("not supported"), "{message}");
-    let (_, message) = failed(&run(
-        &pool,
-        &fx,
-        Some("app.git"),
-        FetchCommand::Fetch,
-        &["../../etc"],
-    ));
-    assert!(message.contains("invalid refspec"), "{message}");
+    fx.take_requests();
+    for rev in ["../../etc", "bad..ref"] {
+        let (_, message) = failed(&run(
+            &pool,
+            &fx,
+            Some("app.git"),
+            FetchCommand::Fetch,
+            &[rev],
+        ));
+        assert!(message.contains("invalid refspec"), "{message}");
+    }
     // A config edited to point elsewhere does not move the origin.
     let config = pool_dir.join("app.git/config");
     let text = std::fs::read_to_string(&config).unwrap();
@@ -1083,6 +1314,7 @@ fn paths_and_origins_outside_their_bounds_are_refused() {
         message.contains("is not on the configured origin"),
         "{message}"
     );
+    assert!(fx.take_requests().is_empty(), "refused before any request");
 }
 
 #[test]

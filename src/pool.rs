@@ -118,6 +118,13 @@ impl Pool for Storage<Workspace> {
     }
 }
 
+/// Whether a directory went where it was asked to, or something else was already there.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Placed {
+    Done,
+    Occupied,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Stats {
     pub read_bytes: u64,
@@ -388,6 +395,38 @@ impl<'a, P: Pool> Io<'a, P> {
         self.pool
             .create_directory(&path)
             .map_err(|error| write_failed(&error))
+    }
+
+    /// Creates one directory whose parent exists, only where nothing is.
+    pub(crate) fn claim_directory(&self, rel: &str) -> Result<Placed, GitError> {
+        let path = self.path(rel);
+        self.call(&path)?;
+        match self.pool.create_directory(&path) {
+            Ok(()) => Ok(Placed::Done),
+            Err(StorageError {
+                failure: Failure::AlreadyExists,
+                ..
+            }) => Ok(Placed::Occupied),
+            Err(error) => Err(write_failed(&error)),
+        }
+    }
+
+    /// Moves a directory in one step, onto nothing or an empty directory.
+    pub(crate) fn rename_into(&self, from: &str, to: &str) -> Result<Placed, GitError> {
+        let (from, to) = (self.path(from), self.path(to));
+        self.call(&to)?;
+        match self.pool.rename(&from, &to) {
+            Ok(()) => Ok(Placed::Done),
+            Err(StorageError {
+                failure:
+                    Failure::NotEmpty
+                    | Failure::AlreadyExists
+                    | Failure::NotADirectory
+                    | Failure::IsADirectory,
+                ..
+            }) => Ok(Placed::Occupied),
+            Err(error) => Err(write_failed(&error)),
+        }
     }
 
     pub(crate) fn remove(&self, rel: &str) -> Result<(), GitError> {

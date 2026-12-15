@@ -810,15 +810,19 @@ def no_credential(home, basic):
 
 
 def left_behind(tree, name, index, count, scratch):
-    """What a refused checkout left at `name`: part of the tree at most, never its index, so native
-    git does not take it for a checkout."""
-    root = tree / encode(name)
+    """What a checkout the broker stopped part-way left: nothing at `name`, and in `name.incomplete`,
+    where it was built, part of the tree at most and never its index, so native git does not take it
+    for a checkout."""
+    assert not (tree / encode(name)).exists(), name
+    partial = f"{name}.incomplete"
+    root = tree / encode(partial)
     written = [path for path in root.rglob("*") if path.is_file() and path.name != ".git"] if root.exists() else []
     assert len(written) < count and not tree.joinpath(*map(encode, index.split("/"))).exists(), (name, index)
-    line = f"  '{name}': {len(written)} of {count} files and no index in the pool"
+    line = (f"  '{name}': absent; '{partial}': {len(written)} of {count} files and no index in the pool"
+            if root.exists() else f"  '{name}' and '{partial}': absent from the pool")
     if written:
         copy = unpool(tree, ".", scratch / f"refused-{name}")
-        status = subprocess.run(["git", "-C", str(copy / name), "status", "--porcelain"], capture_output=True,
+        status = subprocess.run(["git", "-C", str(copy / partial), "status", "--porcelain"], capture_output=True,
                                 env=GIT_ENV)
         assert status.stdout, (name, status)
         line += f"; native git status lists {len(status.stdout.splitlines())} paths as not checked out"
@@ -848,7 +852,7 @@ def verify_review(scratch):
                 print(f"clone --depth 1 acme/review repo at the defaults: {elapsed * 1000:.0f} ms, refused by "
                       f"the broker: {result['outcome']}, {result['error']}")
                 tree = pool_tree(home)
-                left_behind(tree, "repo", "repo/.git/index", count, scratch)
+                left_behind(tree, "repo", "repo.incomplete/.git/index", count, scratch)
                 out, _ = fetch_ok(broker, ["clone", "--bare", "--depth", "1", "acme/review", "repo.git"])
                 print(f"clone --bare fits the defaults:\n  {out.strip()}")
                 fetch_ok(broker, ["-C", "repo.git", "fetch", "origin", base, head])

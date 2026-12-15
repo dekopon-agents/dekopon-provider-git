@@ -11,9 +11,15 @@ use crate::index::{self, Entries, Tracked};
 use crate::layout::{self, Location};
 use crate::odb::{Odb, refname_ok};
 use crate::pack;
-use crate::pool::{FETCH_LIMITS, Io, Pool, Stats, join, limit_name};
+use crate::pool::{FETCH_LIMITS, Io, Placed, Pool, Stats, join, limit_name};
 use crate::remote::{Depth, Remote, Traffic, Transport, Want};
 use crate::repo;
+
+/// Names tried for a directory this call claims before it gives up.
+const CLAIM_TRIES: u32 = 100;
+
+/// A tree entry's mode for a submodule's commit.
+const GITLINK: u32 = 0o160_000;
 
 /// The commands `git.fetch` runs.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
@@ -301,14 +307,15 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         let stem = format!("objects/pack/pack-{}", indexed.checksum);
         gitdir.write_file(&format!("{stem}.pack"), pack)?;
         if let Err(error) = gitdir.write_file(&format!("{stem}.idx"), &indexed.idx) {
-            gitdir.remove(&format!("{stem}.pack"))?;
-            return Err(error);
+            return Err(match gitdir.remove(&format!("{stem}.pack")) {
+                Ok(()) => error,
+                Err(left) => error.context(format!("its pack was left without an index: {left}")),
+            });
         }
         Ok(())
     }
 
-    /// Removes everything in `dir`, keeping `dir`.
-    fn empty(&self, dir: &str) -> Result<(), GitError> {
+    fn remove_tree(&self, dir: &str) -> Result<(), GitError> {
         for entry in self.io.list(dir)?.unwrap_or_default() {
             let path = join(dir, &entry.name);
             if crate::pool::is_dir(&entry.stat) {
@@ -317,12 +324,51 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 self.io.remove(&path)?;
             }
         }
-        Ok(())
+        self.io.remove(dir)
     }
 
-    fn remove_tree(&self, dir: &str) -> Result<(), GitError> {
-        self.empty(dir)?;
-        self.io.remove(dir)
+    /// Claims a new directory beside `target`, `NAME.incomplete`, for this call alone to build
+    /// in. One rename publishes it, so nothing another writer puts at `target` meanwhile is
+    /// overwritten or removed, and a build stopped part-way is never at `target`.
+    fn claim_beside(&self, target: &str) -> Result<String, GitError> {
+        let (parent, leaf) = target.rsplit_once('/').unwrap_or(("", target));
+        self.io.create_dirs(parent)?;
+        self.claim_named(parent, &format!("{leaf}.incomplete"), "-")
+    }
+
+    /// Claims `dir/NAME`, or `dir/NAME{sep}1` and on while those exist.
+    fn claim_named(&self, dir: &str, name: &str, sep: &str) -> Result<String, GitError> {
+        for n in 0..CLAIM_TRIES {
+            let path = join(
+                dir,
+                &if n == 0 {
+                    name.to_owned()
+                } else {
+                    format!("{name}{sep}{n}")
+                },
+            );
+            if self.io.claim_directory(&path)? == Placed::Done {
+                return Ok(path);
+            }
+        }
+        Err(GitError::fatal(format!(
+            "cannot claim a directory: '{}' and the next {} names after it already exist",
+            join(dir, name),
+            CLAIM_TRIES - 1
+        )))
+    }
+
+    /// Removes directories this call claimed, with everything in them, after `error`. If that
+    /// fails too, the error says what is left.
+    fn discard_claimed(&self, error: GitError, claimed: &[&str]) -> GitError {
+        for dir in claimed {
+            if let Err(left) = self.remove_tree(dir) {
+                return error.context(format!(
+                    "'{dir}' holds part of it and was left as it is: {left}"
+                ));
+            }
+        }
+        error
     }
 
     fn clone(&mut self, args: &[String]) -> Result<(), GitError> {
@@ -389,18 +435,20 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         let (head, branch, fetched) = fetched?;
         let wire = fetched.pack.len();
         let (pack_bytes, indexed) = pack::index(fetched.pack, &mut |_| Ok(None))?;
-        let existed = self.io.stat(&target)?.is_some();
         self.out.push_str(&format!(
             "Cloning into {}'{dir}'...\n",
             if bare { "bare repository " } else { "" }
         ));
+        let staging = self.claim_beside(&target)?;
         let gitdir_path = if bare {
-            target.clone()
+            staging.clone()
         } else {
-            join(&target, ".git")
+            join(&staging, ".git")
         };
         let written = (|| {
-            self.io.create_dirs(&gitdir_path)?;
+            if !bare {
+                self.io.create_directory(&gitdir_path)?;
+            }
             let gitdir = self.io.at(&gitdir_path);
             repo::init(&gitdir, bare, &url(self.base, &path)?)?;
             match &branch {
@@ -429,31 +477,22 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             let mut odb = Odb::open(gitdir, &gitdir_path)?;
             self.materialize(
                 &mut odb,
-                &target,
+                &staging,
                 &join(&gitdir_path, "index"),
                 head,
                 None,
                 true,
                 None,
             )
-        })();
-        let written = match written {
-            Ok(written) => written,
-            Err(error) => {
-                // Native git removes what a failed clone made; if that fails too, say what is left.
-                let cleanup = if existed {
-                    self.empty(&target)
-                } else {
-                    self.remove_tree(&target)
-                };
-                return Err(match cleanup {
-                    Ok(()) => error,
-                    Err(left) => error.context(format!(
-                        "'{dir}' was left as it is, part of a clone: {left}"
-                    )),
-                });
-            }
-        };
+        })()
+        .and_then(|written| match self.io.rename_into(&staging, &target)? {
+            Placed::Done => Ok(written),
+            Placed::Occupied => Err(GitError::fatal(format!(
+                "destination path '{dir}' already exists and is not an empty directory."
+            ))),
+        });
+        // Native git removes what a failed clone made, and only that.
+        let written = written.map_err(|error| self.discard_claimed(error, &[&staging]))?;
         self.out.push_str(&format!(
             "Fetched {} objects ({} bytes of pack) {} in {} requests.\n",
             indexed.received,
@@ -707,17 +746,12 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         let commit = Self::commit_of(&mut odb, &rev)?
             .ok_or_else(|| GitError::fatal(format!("invalid reference: {rev}")))?;
         let base = target.rsplit('/').next().unwrap_or("worktree").to_owned();
-        let mut name = base.clone();
-        let mut n = 0;
-        while self
-            .io
-            .stat(&join(&location.common, &format!("worktrees/{name}")))?
-            .is_some()
-        {
-            n += 1;
-            name = format!("{base}{n}");
-        }
-        let wt_gitdir = join(&location.common, &format!("worktrees/{name}"));
+        let admin_root = join(&location.common, "worktrees");
+        self.io.create_dirs(&admin_root)?;
+        let wt_gitdir = self.claim_named(&admin_root, &base, "")?;
+        let staging = self
+            .claim_beside(&target)
+            .map_err(|error| self.discard_claimed(error, &[&wt_gitdir]))?;
         let admin = [
             ("HEAD".to_owned(), format!("{commit}\n")),
             (
@@ -729,40 +763,48 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 format!("{}\n", layout::relative(&wt_gitdir, &join(&target, ".git"))),
             ),
         ];
+        // `staging` is `target`'s sibling, so a path relative to one is relative to the other.
         let dotgit = format!("gitdir: {}\n", layout::relative(&target, &wt_gitdir));
         let setup = || -> Result<(), GitError> {
-            self.io.create_dirs(&target)?;
-            self.io.create_dirs(&wt_gitdir)?;
             let gitdir = self.io.at(&wt_gitdir);
             for (file, text) in &admin {
                 gitdir.write_file(file, text.as_bytes())?;
             }
-            self.io.at(&target).write_file(".git", dotgit.as_bytes())
+            self.io.at(&staging).write_file(".git", dotgit.as_bytes())
         };
         let short = commit.to_hex().to_string()[..7].to_owned();
-        if no_checkout {
-            setup()?;
-            self.out
-                .push_str(&format!("Preparing worktree (detached HEAD {short})\n"));
-            return Ok(());
-        }
-        let extra = Extra {
-            bytes: admin.iter().map(|(_, text)| text.len() as u64).sum::<u64>()
-                + dotgit.len() as u64,
-            entries: 7,
-            setup: &setup,
-        };
-        let written = self.materialize(
-            &mut odb,
-            &target,
-            &join(&wt_gitdir, "index"),
-            commit,
-            None,
-            true,
-            Some(extra),
-        )?;
+        let written = (|| {
+            if no_checkout {
+                setup()?;
+                return Ok(None);
+            }
+            let extra = Extra {
+                bytes: admin.iter().map(|(_, text)| text.len() as u64).sum::<u64>()
+                    + dotgit.len() as u64,
+                entries: (admin.len() + 1) as u64,
+                setup: &setup,
+            };
+            self.materialize(
+                &mut odb,
+                &staging,
+                &join(&wt_gitdir, "index"),
+                commit,
+                None,
+                true,
+                Some(extra),
+            )
+            .map(Some)
+        })()
+        .and_then(|written| match self.io.rename_into(&staging, &target)? {
+            Placed::Done => Ok(written),
+            Placed::Occupied => Err(GitError::fatal(format!("'{path}' already exists"))),
+        })
+        .map_err(|error| self.discard_claimed(error, &[&staging, &wt_gitdir]))?;
         self.out
             .push_str(&format!("Preparing worktree (detached HEAD {short})\n"));
+        let Some(written) = written else {
+            return Ok(());
+        };
         let raw = odb
             .commit(&commit)?
             .map(|commit| commit.raw)
@@ -866,7 +908,19 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             for path in writes.iter().chain(&removes) {
                 let host = display(path);
                 match old.get(path) {
-                    Some(was) if was.mode == 0o160_000 => {}
+                    // A submodule's directory stays when only its commit moves.
+                    Some(was)
+                        if was.mode == GITLINK
+                            && target.get(path).is_some_and(|now| now.mode == GITLINK) => {}
+                    // It goes when the submodule leaves the tree or becomes a file: only an
+                    // empty directory may go, as the provider checks out no submodule.
+                    Some(was) if was.mode == GITLINK => match self.io.stat(&host)? {
+                        None => {}
+                        Some(stat)
+                            if crate::pool::is_dir(&stat)
+                                && self.io.list(&host)?.is_some_and(|in_it| in_it.is_empty()) => {}
+                        Some(_) => changed.push(String::from_utf8_lossy(path).into_owned()),
+                    },
                     Some(was) => match self.io.read_file(&host)? {
                         Some(bytes)
                             if gix_object::compute_hash(
@@ -875,6 +929,10 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                                 &bytes,
                             )
                             .is_ok_and(|id| id == was.id) => {}
+                        // A directory where the file was is a local change too.
+                        None if self.io.stat(&host)?.is_some() => {
+                            changed.push(String::from_utf8_lossy(path).into_owned());
+                        }
                         None => {}
                         Some(_) => changed.push(String::from_utf8_lossy(path).into_owned()),
                     },
@@ -914,7 +972,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                     display(path)
                 ))
             })?;
-            if tracked.mode != 0o160_000 {
+            if tracked.mode != GITLINK {
                 let size = odb
                     .header(&tracked.id)?
                     .ok_or_else(|| GitError::fatal(format!("unable to read {}", tracked.id)))?;
@@ -946,7 +1004,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 at = join(&at, part);
                 dirs.insert(at.clone());
             }
-            if target[path].mode == 0o160_000 {
+            if target[path].mode == GITLINK {
                 dirs.insert(text.clone());
             }
         }
@@ -962,7 +1020,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         }
         let new_files = writes
             .iter()
-            .filter(|path| !old.contains_key(*path) && target[*path].mode != 0o160_000)
+            .filter(|path| !old.contains_key(*path) && target[*path].mode != GITLINK)
             .count() as u64;
         let all: Entries = if partial.is_some() {
             let mut merged = old.clone();
@@ -1000,10 +1058,15 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 entries_needed - entries_free
             )));
         }
+        // A fresh checkout is built in a directory its caller claimed and removes on failure.
         let incomplete = |error: GitError| {
-            error.context(format!(
-                "'{worktree}' is incomplete: it holds part of {commit}'s tree and no index, so git does not take it for a checkout"
-            ))
+            if fresh {
+                error
+            } else {
+                error.context(format!(
+                    "'{worktree}' is incomplete: it holds part of {commit}'s tree and no index, so git does not take it for a checkout"
+                ))
+            }
         };
         if let Some(extra) = &extra {
             (extra.setup)()?;
@@ -1013,6 +1076,16 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         for path in &removes {
             self.io.remove(&display(path)).map_err(incomplete)?;
             written.removed += 1;
+        }
+        // A file that becomes a submodule, or a submodule that becomes a file, goes first; both
+        // were checked above to hold nothing local.
+        for path in &writes {
+            if old
+                .get(path)
+                .is_some_and(|was| (was.mode == GITLINK) != (target[path].mode == GITLINK))
+            {
+                self.io.remove(&display(path)).map_err(incomplete)?;
+            }
         }
         let mut emptied: BTreeSet<String> = BTreeSet::new();
         for path in &removes {
@@ -1051,7 +1124,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         }
         for path in &writes {
             let tracked = target[path];
-            if tracked.mode == 0o160_000 {
+            if tracked.mode == GITLINK {
                 continue;
             }
             let blob = odb.blob(&tracked.id).map_err(incomplete)?;

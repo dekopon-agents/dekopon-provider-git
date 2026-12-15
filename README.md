@@ -119,7 +119,7 @@ The repository and the trees these leave are native git's; their progress text i
 - **Refs are kept.** A fetch by SHA keeps it as `refs/fetched/SHA`; `refs/heads/X` lands as `refs/remotes/origin/X`, `refs/tags/X` as itself, any other `refs/Y` as `refs/remotes/origin/Y`. Every ref is sent as a have on the next fetch, so the server sends only what is new. Refspecs with `:` or `+` are refused (129), and tags are not followed.
 - **What the server sends is checked.** Ref names must be valid git ref names, `shallow` lines must be object ids, and the pack is verified end to end before anything is written; it is stored under its own checksum. A tree entry named `.`, `..`, `.git` or holding `/` or NUL is refused before the checkout writes anything.
 - **Working trees** have no mode bits and no symlinks: an executable is a plain file, and a symlink is a file holding its target, as git writes it under `core.symlinks=false`. The config says so (`core.filemode=false`, `core.symlinks=false`), so native git reads them as clean. The index carries sizes but no timestamps, so native `git status` refreshes it once.
-- **Local changes.** A checkout that would overwrite a modified tracked file, or an untracked one, is refused with native git's message, exit 1, and writes nothing.
+- **Local changes.** A checkout that would overwrite a modified tracked file, or an untracked one, is refused with native git's message, exit 1, and writes nothing. Submodules are not checked out: a submodule's path is an empty directory, and a checkout that would remove it or put a file there is refused the same way when anything else is there.
 
 ### Quota: refuse, never evict
 
@@ -127,8 +127,9 @@ Every write goes through the workspace's staged files, which reserve quota as th
 
 - A fetch receives the whole pack before it writes anything. If its pack, index, `shallow` file or refs do not fit, the staged file is discarded, refs and `shallow` stay as they were, and no other file is touched.
 - A checkout adds up the bytes and entries its tree needs and compares them with the workspace's `usage` before its first write. If they don't fit, it refuses up front, naming the limit and the shortfall.
-- A checkout writes its index last, after every file. If it stops part-way (another writer took the room, or the broker's per-invocation budget ran out), the directory holds part of the tree and no index, so git does not take it for a checkout. The provider's error names the incomplete directory; it is not finished or rolled back. Check out into a new directory once there is room.
-- A clone that fails removes the directory it made, as native git does. If that fails too, the error says the directory was left as it is.
+- `clone` and `worktree add` build in a new directory beside DIR, `DIR.incomplete`, and one rename publishes it at DIR once the index is written. Whatever another writer puts at DIR meanwhile is never overwritten or removed: the rename is refused and the call fails as native git does when DIR is not empty. If the call fails, it removes `DIR.incomplete`, and a new worktree's entry under `worktrees/`, and nothing else; if that fails too, the error says what was left.
+- When a broker's per-invocation budget runs out, the call fails with the broker's own `storage-quota` rejection, and DIR does not exist. If the bytes budget ran out, the provider still removes `DIR.incomplete`. If the calls budget ran out, it cannot: `DIR.incomplete` holds part of the tree and no index, so git does not take it for a checkout. Remove it, or leave it; the next attempt builds in `DIR.incomplete-1`.
+- A re-checkout in an existing tree writes its index last, after every file. If it stops part-way (another writer took the room), the tree holds part of the new revision and no index, and the provider's error says so. Like native git, it takes no lock on the tree: a file someone else writes there while it runs can be replaced.
 - A re-checkout into the same directory writes only the paths whose blob changed and removes the paths that left the tree.
 
 ### Limits
@@ -150,7 +151,7 @@ Two sets of limits apply. The broker's are set once for every capability of ever
 | Workspace calls in one call | 400,000 |
 | One object | 100 MiB |
 
-- **At the broker's defaults** a clone or fetch of a pack under 4 MiB works, but a large project's tree does not check out. A review-sized tree (885 files, 21 MB) takes about 3,400 workspace calls and 21.5 MB of writes, past the 16 MiB write budget. The broker refuses the call with its own `storage-quota` rejection, which names only the class of failure, not the limit or the provider's message. The tree is left without its index, as above.
+- **At the broker's defaults** a clone or fetch of a pack under 4 MiB works, but a large project's tree does not check out. A review-sized tree (885 files, 21 MB) takes about 3,400 workspace calls and 21.5 MB of writes, past the 16 MiB write budget. The broker refuses the call with its own `storage-quota` rejection, which names only the class of failure, not the limit or the provider's message. DIR is not created, as above.
 - **To check out such trees**, raise the three per-invocation budgets, for example to the provider's 262,144,000 bytes and 400,000 calls, and `hostLimits.maxHttpResponseBytes` with the capability's `http.maxResponseBytes` above the largest pack. This raises them for every capability. `git.read` keeps its own 16 MiB and 4,096 calls (see [Limits](#limits)), so a read is bounded the same either way.
 - **The pool's limits** are the ones the provider names when it refuses: limit, used, cap and requested, as in [Quota](#quota-refuse-never-evict).
 - A broker below the provider's own limits refuses first. A provider limit refuses with exit 128 and names itself; a broker budget refuses as above.

@@ -732,7 +732,12 @@ pub(crate) fn signature_time(signature: &[u8]) -> i64 {
 }
 
 pub(crate) fn refname_ok(name: &str) -> bool {
-    if name.is_empty() || name.ends_with('/') || name.ends_with('.') || name.contains("@{") {
+    if name.is_empty()
+        || name.ends_with('/')
+        || name.ends_with('.')
+        || name.contains("@{")
+        || name.contains("..")
+    {
         return false;
     }
     if name == "@" {

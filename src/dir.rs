@@ -143,6 +143,8 @@ fn io_error(path: &str, err: &std::io::Error) -> StorageError {
             std::io::ErrorKind::PermissionDenied => Failure::PermissionDenied,
             std::io::ErrorKind::IsADirectory => Failure::IsADirectory,
             std::io::ErrorKind::NotADirectory => Failure::NotADirectory,
+            std::io::ErrorKind::AlreadyExists => Failure::AlreadyExists,
+            std::io::ErrorKind::DirectoryNotEmpty => Failure::NotEmpty,
             _ => Failure::Io,
         },
     )
