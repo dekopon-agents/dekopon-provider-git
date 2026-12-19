@@ -1415,6 +1415,194 @@ fn a_failed_clone_keeps_a_placed_file_another_writer_replaced() {
     );
 }
 
+/// Changes one byte of the file at `path` and puts its modification time back, as another
+/// writer can within the same millisecond.
+fn edit_keeping_size_and_time(path: &Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+    let last = bytes.len() - 2;
+    bytes[last] ^= 1;
+    std::fs::write(path, &bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+}
+
+/// A pool with a bare clone `app.git` and one worktree added from it, for a second
+/// `worktree add` to fail in.
+fn pool_with_a_worktree(fx: &Fixture, name: &str) -> PathBuf {
+    let pool_dir = fx.dir(name);
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        fx,
+        None,
+        FetchCommand::Clone,
+        &["--bare", "acme/app", "app.git"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        fx,
+        Some("app.git"),
+        FetchCommand::Worktree,
+        &["add", "../first", &fx.base],
+    ));
+    pool_dir
+}
+
+/// After the rename another writer changes one byte of files the call placed, keeping each
+/// file's size and modification time. A failed clone or `worktree add` reads each placed file
+/// back before removing it, so it keeps these, with the directories on the way to them.
+#[test]
+fn a_failed_call_keeps_a_placed_file_another_writer_edited_at_the_same_size_and_time() {
+    let fx = fixture();
+    let pool_dir = fx.dir("placed-edited");
+    let config = pool_dir.join("app/.git/config");
+    let racing = Racing::meddling_after_rename(Dir::new(&pool_dir), 12, {
+        let config = config.clone();
+        move || edit_keeping_size_and_time(&config)
+    });
+    let (status, message) = failed(&run(
+        &racing,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(message.contains("pool-bytes"), "{message}");
+    assert!(
+        message.contains("'app' was left with entries this call did not place"),
+        "{message}"
+    );
+    let edited = std::fs::read(&config).unwrap();
+    assert_eq!(
+        pool_entries(&pool_dir),
+        BTreeMap::from([
+            ("app".to_owned(), None),
+            ("app/.git".to_owned(), None),
+            ("app/.git/config".to_owned(), Some(edited)),
+        ]),
+        "{message}"
+    );
+
+    let pool_dir = pool_with_a_worktree(&fx, "placed-edited-worktree");
+    let before = pool_entries(&pool_dir);
+    let (dotgit, head) = (
+        pool_dir.join("base/.git"),
+        pool_dir.join("app.git/worktrees/base/HEAD"),
+    );
+    let racing = Racing::meddling_after_rename(Dir::new(&pool_dir), 5, {
+        let (dotgit, head) = (dotgit.clone(), head.clone());
+        move || {
+            edit_keeping_size_and_time(&dotgit);
+            edit_keeping_size_and_time(&head);
+        }
+    });
+    let (status, message) = failed(&run(
+        &racing,
+        &fx,
+        Some("app.git"),
+        FetchCommand::Worktree,
+        &["add", "../base", &fx.base],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(message.contains("pool-bytes"), "{message}");
+    for left in ["'base'", "'app.git/worktrees/base'"] {
+        assert!(
+            message.contains(&format!(
+                "{left} was left with entries this call did not place"
+            )),
+            "{message}"
+        );
+    }
+    let mut expected = before;
+    expected.insert("base".to_owned(), None);
+    expected.insert(
+        "base/.git".to_owned(),
+        Some(std::fs::read(&dotgit).unwrap()),
+    );
+    expected.insert("app.git/worktrees/base".to_owned(), None);
+    expected.insert(
+        "app.git/worktrees/base/HEAD".to_owned(),
+        Some(std::fs::read(&head).unwrap()),
+    );
+    assert_eq!(pool_entries(&pool_dir), expected, "{message}");
+}
+
+/// After the rename another writer moves the directory the call placed aside and puts a file
+/// at its path, which fails the call's next write there. A failed clone (DIR missing or empty before) or `worktree add` keeps that file,
+/// at DIR and at the worktree's entry under `worktrees/`, and the error says so.
+#[test]
+fn a_failed_call_keeps_a_file_another_writer_put_in_place_of_its_directory() {
+    let fx = fixture();
+    let swap = |root: PathBuf| {
+        move || {
+            let mut aside = root.clone().into_os_string();
+            aside.push(".aside");
+            std::fs::rename(&root, aside).unwrap();
+            std::fs::write(&root, b"theirs\n").unwrap();
+        }
+    };
+    for empty_dir in [false, true] {
+        let pool_dir = fx.dir(&format!("placed-swapped-{empty_dir}"));
+        if empty_dir {
+            std::fs::create_dir(pool_dir.join("app")).unwrap();
+        }
+        let racing =
+            Racing::meddling_after_rename(Dir::new(&pool_dir), 12, swap(pool_dir.join("app")));
+        let (status, message) = failed(&run(
+            &racing,
+            &fx,
+            None,
+            FetchCommand::Clone,
+            &["acme/app", "app"],
+        ));
+        assert_eq!(status, 128, "{message}");
+        assert!(
+            message.contains("'app' was left as it is: another writer put a file in place"),
+            "{message}"
+        );
+        assert_eq!(
+            std::fs::read(pool_dir.join("app")).unwrap(),
+            b"theirs\n",
+            "{message}"
+        );
+    }
+
+    let pool_dir = pool_with_a_worktree(&fx, "placed-swapped-worktree");
+    let (target, admin) = (
+        pool_dir.join("base"),
+        pool_dir.join("app.git/worktrees/base"),
+    );
+    let racing = Racing::meddling_after_rename(Dir::new(&pool_dir), 5, {
+        let (target, admin) = (swap(target.clone()), swap(admin.clone()));
+        move || {
+            target();
+            admin();
+        }
+    });
+    let (status, message) = failed(&run(
+        &racing,
+        &fx,
+        Some("app.git"),
+        FetchCommand::Worktree,
+        &["add", "../base", &fx.base],
+    ));
+    assert_eq!(status, 128, "{message}");
+    for (left, path) in [("'base'", &target), ("'app.git/worktrees/base'", &admin)] {
+        assert!(
+            message.contains(&format!(
+                "{left} was left as it is: another writer put a file in place"
+            )),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"theirs\n", "{message}");
+    }
+}
+
 /// A server repository with 65 files at `base`, 60 of them under `pkg/`. `head` turns a file
 /// into a directory and a directory into a file, renames, removes, adds and modifies a file;
 /// `r3` rewrites every file under `pkg/` at the same size.

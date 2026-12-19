@@ -1,7 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 
 use dekopon_provider_sdk::provider::endpoint::Base;
-use dekopon_provider_sdk::provider::workspace::EntryStat;
 use gix_hash::ObjectId;
 use gix_object::Kind;
 use schemars::JsonSchema;
@@ -12,7 +11,9 @@ use crate::index::{self, Entries, Tracked};
 use crate::layout::{self, Location};
 use crate::odb::{Odb, refname_ok};
 use crate::pack;
-use crate::pool::{Emptied, FETCH_LIMITS, Io, Placed, Pool, Stats, is_dir, join, limit_name};
+use crate::pool::{
+    Content, Emptied, FETCH_LIMITS, Io, Placed, Pool, Stats, is_dir, join, limit_name,
+};
 use crate::remote::{Depth, Remote, Traffic, Transport, Want};
 use crate::repo;
 
@@ -283,13 +284,23 @@ enum Destination {
 struct Placement {
     root: String,
     found: Destination,
-    entries: Vec<(String, EntryStat)>,
+    entries: Vec<(String, Mine)>,
+}
+
+/// An entry a clone or new worktree placed.
+enum Mine {
+    Directory,
+    /// A file, with what the call published there.
+    File(Content),
 }
 
 /// What removing a [`Placement`] left at its root.
 enum Left {
     Nothing,
+    /// The root, kept for entries another writer put in it.
     Others,
+    /// Another writer's file in place of the root directory.
+    Replaced,
 }
 
 /// The error of a checkout stopped part-way in an existing tree.
@@ -430,8 +441,9 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         error
     }
 
-    /// Every entry under `root`, by its path relative to `root`.
-    fn walk(&self, root: &str) -> Result<Vec<(String, EntryStat)>, GitError> {
+    /// Every directory under `root`, and every file this call published there, by its path
+    /// relative to `root`. A file the call did not publish is another writer's.
+    fn walk(&self, root: &str) -> Result<Vec<(String, Mine)>, GitError> {
         let mut entries = Vec::new();
         let mut stack = vec![String::new()];
         while let Some(dir) = stack.pop() {
@@ -439,18 +451,21 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 let path = join(&dir, &entry.name);
                 if is_dir(&entry.stat) {
                     stack.push(path.clone());
+                    entries.push((path, Mine::Directory));
+                } else if let Some(content) = self.io.published(&join(root, &path)) {
+                    entries.push((path, Mine::File(content)));
                 }
-                entries.push((path, entry.stat));
             }
         }
         Ok(entries)
     }
 
     /// Removes, after `error`, each entry of each placement that is still as the call placed it,
-    /// deepest first, then its root if the call made it and nothing is left in it. An entry
-    /// another writer put there stays, with every directory on the way to it, and the error
-    /// says which root was left with it. If a removal fails, the error says what is left and
-    /// the placements after it stay as they are.
+    /// deepest first, then its root if the call made it and nothing is left in it. A file is the
+    /// call's only while it holds the bytes the call published there, read back to check. An
+    /// entry another writer put there stays, with every directory on the way to it, and so does
+    /// a file in place of the root; the error says which root was left. If a removal or a check
+    /// fails, the error says what is left and the placements after it stay as they are.
     fn discard_placed(&self, mut error: GitError, placements: &[Placement]) -> GitError {
         for placement in placements {
             match self.remove_placed(placement) {
@@ -458,6 +473,12 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 Ok(Left::Others) => {
                     error = error.context(format!(
                         "'{}' was left with entries this call did not place",
+                        placement.root
+                    ));
+                }
+                Ok(Left::Replaced) => {
+                    error = error.context(format!(
+                        "'{}' was left as it is: another writer put a file in place of the directory this call placed",
                         placement.root
                     ));
                 }
@@ -473,27 +494,37 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
     }
 
     fn remove_placed(&self, placement: &Placement) -> Result<Left, GitError> {
-        let mut entries: Vec<&(String, EntryStat)> = placement.entries.iter().collect();
+        let mut entries: Vec<&(String, Mine)> = placement.entries.iter().collect();
         // A path sorts after the directories on the way to it, so in reverse it comes first.
         entries.sort_by(|a, b| b.0.cmp(&a.0));
         for (rel, placed) in entries {
             let path = join(&placement.root, rel);
-            match self.io.stat(&path)? {
-                Some(now) if is_dir(placed) && is_dir(&now) => {
+            let Some(now) = self.io.stat(&path)? else {
+                continue;
+            };
+            match placed {
+                Mine::Directory if is_dir(&now) => {
                     self.io.remove_if_empty(&path)?;
                 }
-                Some(now)
-                    if !is_dir(placed)
-                        && !is_dir(&now)
-                        && (now.size, now.modified_ms) == (placed.size, placed.modified_ms) =>
+                // The size is checked first, so a file another writer resized is not read.
+                Mine::File(content)
+                    if !is_dir(&now)
+                        && now.size == content.size
+                        && self.io.content(&path)? == Some(*content) =>
                 {
                     self.io.remove(&path)?;
                 }
-                // Gone, or another writer's entry in its place.
-                Some(_) | None => {}
+                // Another writer's entry in its place.
+                Mine::Directory | Mine::File(_) => {}
             }
         }
         let root = &placement.root;
+        let Some(now) = self.io.stat(root)? else {
+            return Ok(Left::Nothing);
+        };
+        if !is_dir(&now) {
+            return Ok(Left::Replaced);
+        }
         let kept = match placement.found {
             Destination::Missing => self.io.remove_if_empty(root)? == Emptied::Kept,
             Destination::Empty => self
