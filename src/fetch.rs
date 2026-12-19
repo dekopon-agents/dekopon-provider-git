@@ -310,7 +310,7 @@ enum Left {
 /// The error of a checkout stopped part-way in an existing tree.
 fn incomplete(error: GitError, worktree: &str, commit: ObjectId) -> GitError {
     error.context(format!(
-        "'{worktree}' is incomplete: it holds part of {commit}'s tree and no index, so git does not take it for a checkout"
+        "'{worktree}' is incomplete: the paths that leave its tree for {commit}'s were removed, and its other files, its index and HEAD are as they were, so git shows the removed paths as deleted"
     ))
 }
 
@@ -908,7 +908,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             extra,
         )?;
         // Until the call exits 0 the committed files and index are not in the tree, so any
-        // failure from here leaves it without its index.
+        // failure from here leaves the old files and index, less the paths removed.
         let written = self
             .fill(&mut odb, prepared, &worktree, &index_path)
             .map_err(|error| incomplete(error, &worktree, commit))?;
@@ -1302,11 +1302,11 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             }
         }
         // Each written file is committed, so it holds its bytes and an entry until the call ends,
-        // beside the file it replaces. Only removals free room during the call: the old index,
-        // the paths that left the tree, and a file that becomes a submodule's directory, each
-        // only where it is still in the worktree.
+        // beside the file it replaces; so does the index, which stays until the new one replaces
+        // it. Only removals free room during the call: the paths that left the tree, and a file
+        // that becomes a submodule's directory, each only where it is still in the worktree.
         let mut need_bytes: u64 = 0;
-        let mut freed: u64 = old_index.as_ref().map_or(0, |bytes| bytes.len() as u64);
+        let mut freed: u64 = 0;
         for path in &writes {
             let tracked = target.get_mut(path).ok_or_else(|| {
                 GitError::fatal(format!(
@@ -1329,7 +1329,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 freed += u64::from(was.size);
             }
         }
-        let mut freed_entries: u64 = u64::from(old_index.is_some());
+        let mut freed_entries: u64 = 0;
         for path in removes
             .iter()
             .filter(|path| !missing.contains(path.as_slice()))
@@ -1397,7 +1397,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             (extra.setup)()?;
         }
         let mut removed = 0;
-        self.io.remove(index_path).map_err(incomplete)?;
         for path in &removes {
             self.io.remove(&display(path)).map_err(incomplete)?;
             removed += 1;
