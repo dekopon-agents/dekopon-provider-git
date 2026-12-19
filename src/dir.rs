@@ -15,12 +15,15 @@ const LIST_ENTRIES: usize = 1_024;
 
 /// A directory standing in for a workspace pool in native tests, with the pool's quota rules:
 /// a staged file reserves bytes as it grows and counts beside the file it replaces until it is
-/// published, and every file and directory is one entry.
+/// published, and every file and directory is one entry. A committed file is held, its bytes
+/// still reserved, until [`Dir::finish`] publishes or drops it, as the broker does when the
+/// call ends.
 pub struct Dir {
     root: PathBuf,
     quota: Quota,
     used: Cell<(u64, u64)>,
     staged: Cell<u64>,
+    committed: RefCell<Vec<Staged>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -79,7 +82,27 @@ impl Dir {
             quota,
             used: Cell::new(used),
             staged: Cell::new(0),
+            committed: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Ends the call as the broker does: when it `succeeded`, publishes every committed file in
+    /// the order it was committed, after every removal and rename the call made; otherwise
+    /// drops them all. Unlike the broker, a publish that fails part-way leaves the files before
+    /// it published; the rest are dropped.
+    pub fn finish(&self, succeeded: bool) -> Result<(), StorageError> {
+        let committed = self.committed.take();
+        let mut pending = committed.into_iter();
+        if succeeded {
+            for staged in pending.by_ref() {
+                if let Err(error) = self.publish(staged) {
+                    pending.for_each(|staged| self.discard(staged));
+                    return Err(error);
+                }
+            }
+        }
+        pending.for_each(|staged| self.discard(staged));
+        Ok(())
     }
 
     fn refuse(
@@ -237,6 +260,11 @@ impl Pool for Dir {
         let (bytes, files) = self.used.get();
         self.used
             .set((bytes + data.len() as u64 - old.unwrap_or(0), files));
+        Ok(())
+    }
+
+    fn commit(&self, staged: Staged) -> Result<(), StorageError> {
+        self.committed.borrow_mut().push(staged);
         Ok(())
     }
 

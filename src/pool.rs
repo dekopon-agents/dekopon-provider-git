@@ -67,6 +67,9 @@ pub trait Pool {
         bytes: &[u8],
     ) -> Result<(), StorageError>;
     fn publish(&self, staged: Self::Staged) -> Result<(), StorageError>;
+    /// Hands the staged file to the broker, which publishes it when the call exits 0 and drops
+    /// it otherwise.
+    fn commit(&self, staged: Self::Staged) -> Result<(), StorageError>;
     fn discard(&self, staged: Self::Staged);
     fn create_directory(&self, path: &str) -> Result<(), StorageError>;
     fn remove(&self, path: &str) -> Result<(), StorageError>;
@@ -100,6 +103,9 @@ impl Pool for Storage<Workspace> {
     }
     fn publish(&self, staged: StagedFile) -> Result<(), StorageError> {
         staged.publish()
+    }
+    fn commit(&self, staged: StagedFile) -> Result<(), StorageError> {
+        staged.commit()
     }
     fn discard(&self, staged: StagedFile) {
         staged.discard();
@@ -211,12 +217,19 @@ impl<'a, P: Pool> Io<'a, P> {
         ))
     }
 
+    /// A path under a file is not there, as `open` and `list` take it: a checkout asks about
+    /// `DIR/FILE` where its tree turns the file `DIR` into a directory.
     pub(crate) fn stat(&self, rel: &str) -> Result<Option<EntryStat>, GitError> {
         let path = self.path(rel);
         self.call(&path)?;
-        self.pool
-            .stat(&path)
-            .map_err(|error| Self::failed(&path, &error))
+        match self.pool.stat(&path) {
+            Ok(stat) => Ok(stat),
+            Err(StorageError {
+                failure: Failure::NotADirectory,
+                ..
+            }) => Ok(None),
+            Err(error) => Err(Self::failed(&path, &error)),
+        }
     }
 
     pub(crate) fn open(&self, rel: &str) -> Result<Option<Opened<P::File>>, GitError> {
@@ -333,6 +346,24 @@ impl<'a, P: Pool> Io<'a, P> {
     /// Writes a whole file through a staged write, published at once. Any failure discards the
     /// staged bytes and leaves the committed file as it was.
     pub(crate) fn write_file(&self, rel: &str, bytes: &[u8]) -> Result<(), GitError> {
+        let staged = self.stage_whole(rel, bytes)?;
+        self.pool
+            .publish(staged)
+            .map_err(|error| write_failed(&error))
+    }
+
+    /// Writes a whole file through a staged write committed to the call: the broker publishes it
+    /// when the call exits 0, after every removal and rename the call made, and drops it when the
+    /// call fails. Its parent directory must exist then.
+    pub(crate) fn commit_file(&self, rel: &str, bytes: &[u8]) -> Result<(), GitError> {
+        let staged = self.stage_whole(rel, bytes)?;
+        self.pool
+            .commit(staged)
+            .map_err(|error| write_failed(&error))
+    }
+
+    /// Stages `bytes` at `rel`. Any failure discards the staged bytes.
+    fn stage_whole(&self, rel: &str, bytes: &[u8]) -> Result<P::Staged, GitError> {
         let path = self.path(rel);
         self.call(&path)?;
         let staged = self
@@ -350,10 +381,7 @@ impl<'a, P: Pool> Io<'a, P> {
             self.call(&path)
         })();
         match written {
-            Ok(()) => self
-                .pool
-                .publish(staged)
-                .map_err(|error| write_failed(&error)),
+            Ok(()) => Ok(staged),
             Err(error) => {
                 self.pool.discard(staged);
                 Err(error)
