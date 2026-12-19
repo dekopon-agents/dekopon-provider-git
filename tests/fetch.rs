@@ -918,13 +918,15 @@ fn quota_refuses_a_fetch_and_a_checkout_and_evicts_nothing() {
 /// `stuck_removes`, where nothing can be removed after that, as when a budget runs out.
 /// `meddle` runs once, as the call creates its first directory: another writer at work.
 /// `refuse_rename` refuses every rename and every write and removal after it, as when the
-/// calls budget runs out at the rename that would publish a clone or worktree.
+/// calls budget runs out at the rename that would publish a clone or worktree. `renamed` runs
+/// once, after the first rename: another writer at work in what the call just placed.
 struct Racing {
     dir: Dir,
     left: std::cell::Cell<u32>,
     stuck_removes: bool,
     refuse_rename: bool,
     meddle: std::cell::RefCell<Option<Box<dyn FnOnce()>>>,
+    renamed: std::cell::RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
 impl Racing {
@@ -935,7 +937,14 @@ impl Racing {
             stuck_removes,
             refuse_rename: false,
             meddle: std::cell::RefCell::new(None),
+            renamed: std::cell::RefCell::new(None),
         }
+    }
+
+    fn meddling_after_rename(dir: Dir, writes: u32, meddle: impl FnOnce() + 'static) -> Self {
+        let racing = Self::new(dir, writes, false);
+        *racing.renamed.borrow_mut() = Some(Box::new(meddle));
+        racing
     }
 
     fn out_of_calls_at_rename(dir: Dir) -> Self {
@@ -1026,7 +1035,12 @@ impl Pool for Racing {
                 failure: Failure::Io,
             });
         }
-        self.dir.rename(from, to)
+        self.dir.rename(from, to)?;
+        let renamed = self.renamed.borrow_mut().take();
+        if let Some(renamed) = renamed {
+            renamed();
+        }
+        Ok(())
     }
     fn usage(&self) -> PoolUsage {
         self.dir.usage()
@@ -1238,6 +1252,167 @@ fn another_writer_at_the_destination_keeps_its_files() {
     for left in ["base.incomplete", "app.git/worktrees/base"] {
         assert!(!pool_dir.join(left).exists(), "{left}: {message}");
     }
+}
+
+/// Every entry under `root`, directories (as `None`) and all: the whole pool.
+fn pool_entries(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                stack.push(path);
+                out.insert(rel, None);
+            } else if kind.is_symlink() {
+                let target = std::fs::read_link(&path).unwrap();
+                out.insert(
+                    rel,
+                    Some(target.to_string_lossy().into_owned().into_bytes()),
+                );
+            } else {
+                out.insert(rel, Some(std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    out
+}
+
+/// After a clone or `worktree add` renames its build into DIR, another writer puts a file at
+/// DIR's top level and one in `src/`, a directory the call made; then the call fails on the
+/// pool's quota. Its cleanup removes exactly what it placed: both files keep their bytes, with
+/// DIR and `src/` on the way to them, nothing else of the call's is left, and the error says DIR
+/// was left with entries the call did not place.
+#[test]
+fn a_failed_call_after_its_rename_removes_only_what_it_placed() {
+    let fx = fixture();
+    let theirs = |pool_dir: &Path, dir: &str| {
+        let (top, inner) = (
+            pool_dir.join(dir).join("theirs.txt"),
+            pool_dir.join(dir).join("src/theirs.txt"),
+        );
+        move || {
+            std::fs::write(top, b"theirs at the top\n").unwrap();
+            std::fs::write(inner, b"theirs inside\n").unwrap();
+        }
+    };
+    let expect = |before: &BTreeMap<String, Option<Vec<u8>>>, dir: &str| {
+        let mut expected = before.clone();
+        expected.insert(dir.to_owned(), None);
+        expected.insert(
+            format!("{dir}/theirs.txt"),
+            Some(b"theirs at the top\n".to_vec()),
+        );
+        expected.insert(format!("{dir}/src"), None);
+        expected.insert(
+            format!("{dir}/src/theirs.txt"),
+            Some(b"theirs inside\n".to_vec()),
+        );
+        expected
+    };
+
+    for empty_dir in [false, true] {
+        let pool_dir = fx.dir(&format!("placed-{empty_dir}"));
+        if empty_dir {
+            std::fs::create_dir(pool_dir.join("app")).unwrap();
+        }
+        let before = pool_entries(&pool_dir);
+        let racing =
+            Racing::meddling_after_rename(Dir::new(&pool_dir), 12, theirs(&pool_dir, "app"));
+        let (status, message) = failed(&run(
+            &racing,
+            &fx,
+            None,
+            FetchCommand::Clone,
+            &["acme/app", "app"],
+        ));
+        assert_eq!(status, 128, "{message}");
+        assert!(message.contains("pool-bytes"), "{message}");
+        assert!(
+            message.contains("'app' was left with entries this call did not place"),
+            "{message}"
+        );
+        assert_eq!(pool_entries(&pool_dir), expect(&before, "app"), "{message}");
+    }
+
+    // A worktree added before makes `worktrees/`, which a failed `worktree add` keeps, as git does.
+    let pool_dir = fx.dir("placed-worktree");
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["--bare", "acme/app", "app.git"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("app.git"),
+        FetchCommand::Worktree,
+        &["add", "../first", &fx.base],
+    ));
+    let before = pool_entries(&pool_dir);
+    let racing = Racing::meddling_after_rename(Dir::new(&pool_dir), 5, theirs(&pool_dir, "base"));
+    let (status, message) = failed(&run(
+        &racing,
+        &fx,
+        Some("app.git"),
+        FetchCommand::Worktree,
+        &["add", "../base", &fx.base],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(message.contains("pool-bytes"), "{message}");
+    assert!(
+        message.contains("'base' was left with entries this call did not place"),
+        "{message}"
+    );
+    assert_eq!(
+        pool_entries(&pool_dir),
+        expect(&before, "base"),
+        "{message}"
+    );
+}
+
+/// A file the call placed that another writer replaces after the rename is theirs now: a failed
+/// clone keeps it, with the directories on the way to it, and removes everything else it placed.
+#[test]
+fn a_failed_clone_keeps_a_placed_file_another_writer_replaced() {
+    let fx = fixture();
+    let pool_dir = fx.dir("placed-replaced");
+    let config = pool_dir.join("app/.git/config");
+    let racing = Racing::meddling_after_rename(Dir::new(&pool_dir), 12, move || {
+        std::fs::write(config, b"[core]\n\ttheirs = true\n").unwrap();
+    });
+    let (status, message) = failed(&run(
+        &racing,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(
+        message.contains("'app' was left with entries this call did not place"),
+        "{message}"
+    );
+    assert_eq!(
+        pool_entries(&pool_dir),
+        BTreeMap::from([
+            ("app".to_owned(), None),
+            ("app/.git".to_owned(), None),
+            (
+                "app/.git/config".to_owned(),
+                Some(b"[core]\n\ttheirs = true\n".to_vec())
+            ),
+        ]),
+        "{message}"
+    );
 }
 
 /// A server repository with 65 files at `base`, 60 of them under `pkg/`. `head` turns a file

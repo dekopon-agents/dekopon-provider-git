@@ -131,6 +131,13 @@ pub(crate) enum Placed {
     Occupied,
 }
 
+/// Whether a directory was removed, or kept because something is in it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Emptied {
+    Removed,
+    Kept,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Stats {
     pub read_bytes: u64,
@@ -466,6 +473,24 @@ impl<'a, P: Pool> Io<'a, P> {
                 failure: Failure::NotFound,
                 ..
             }) => Ok(()),
+            Err(error) => Err(write_failed(&error)),
+        }
+    }
+
+    /// Removes a directory if nothing is in it; one that holds an entry is kept.
+    pub(crate) fn remove_if_empty(&self, rel: &str) -> Result<Emptied, GitError> {
+        let path = self.path(rel);
+        self.call(&path)?;
+        match self.pool.remove(&path) {
+            Ok(())
+            | Err(StorageError {
+                failure: Failure::NotFound,
+                ..
+            }) => Ok(Emptied::Removed),
+            Err(StorageError {
+                failure: Failure::NotEmpty,
+                ..
+            }) => Ok(Emptied::Kept),
             Err(error) => Err(write_failed(&error)),
         }
     }
