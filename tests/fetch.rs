@@ -1534,7 +1534,9 @@ fn a_failed_call_keeps_a_placed_file_another_writer_edited_at_the_same_size_and_
 
 /// Writes the file at `path` again with the same bytes, a second later, as another writer
 /// that rewrites it unchanged.
-fn rewrite_later(path: &Path) {
+/// Rewrites `path` with the bytes it holds and a later modification time, and keeps those bytes
+/// in `wrote` for the test to compare the file with afterwards.
+fn rewrite_later(path: &Path, wrote: &std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>) {
     let bytes = std::fs::read(path).unwrap();
     let modified = std::fs::metadata(path).unwrap().modified().unwrap();
     std::fs::write(path, &bytes).unwrap();
@@ -1544,6 +1546,7 @@ fn rewrite_later(path: &Path) {
         .unwrap()
         .set_modified(modified + std::time::Duration::from_secs(1))
         .unwrap();
+    wrote.borrow_mut().push(bytes);
 }
 
 /// After the rename another writer rewrites files the call placed with the same bytes and a
@@ -1558,11 +1561,12 @@ fn a_failed_call_keeps_a_placed_file_another_writer_rewrote_later_with_the_same_
         pool_dir.join("app/.git/config"),
         pool_dir.join("app/.git/HEAD"),
     );
+    let wrote = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let racing = Racing::meddling_after_rename(Dir::new(&pool_dir), 12, {
-        let (config, head) = (config.clone(), head.clone());
+        let (config, head, wrote) = (config.clone(), head.clone(), wrote.clone());
         move || {
-            rewrite_later(&config);
-            rewrite_later(&head);
+            rewrite_later(&config, &wrote);
+            rewrite_later(&head, &wrote);
         }
     });
     let (status, message) = failed(&run(
@@ -1583,13 +1587,10 @@ fn a_failed_call_keeps_a_placed_file_another_writer_rewrote_later_with_the_same_
         BTreeMap::from([
             ("app".to_owned(), None),
             ("app/.git".to_owned(), None),
-            (
-                "app/.git/HEAD".to_owned(),
-                Some(std::fs::read(&head).unwrap())
-            ),
+            ("app/.git/HEAD".to_owned(), Some(wrote.borrow()[1].clone())),
             (
                 "app/.git/config".to_owned(),
-                Some(std::fs::read(&config).unwrap())
+                Some(wrote.borrow()[0].clone())
             ),
         ]),
         "{message}"
@@ -1601,11 +1602,12 @@ fn a_failed_call_keeps_a_placed_file_another_writer_rewrote_later_with_the_same_
         pool_dir.join("base/.git"),
         pool_dir.join("app.git/worktrees/base/HEAD"),
     );
+    let wrote = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let racing = Racing::meddling_after_rename(Dir::new(&pool_dir), 5, {
-        let (dotgit, head) = (dotgit.clone(), head.clone());
+        let (dotgit, head, wrote) = (dotgit.clone(), head.clone(), wrote.clone());
         move || {
-            rewrite_later(&dotgit);
-            rewrite_later(&head);
+            rewrite_later(&dotgit, &wrote);
+            rewrite_later(&head, &wrote);
         }
     });
     let (status, message) = failed(&run(
@@ -1627,14 +1629,11 @@ fn a_failed_call_keeps_a_placed_file_another_writer_rewrote_later_with_the_same_
     }
     let mut expected = before;
     expected.insert("base".to_owned(), None);
-    expected.insert(
-        "base/.git".to_owned(),
-        Some(std::fs::read(&dotgit).unwrap()),
-    );
+    expected.insert("base/.git".to_owned(), Some(wrote.borrow()[0].clone()));
     expected.insert("app.git/worktrees/base".to_owned(), None);
     expected.insert(
         "app.git/worktrees/base/HEAD".to_owned(),
-        Some(std::fs::read(&head).unwrap()),
+        Some(wrote.borrow()[1].clone()),
     );
     assert_eq!(pool_entries(&pool_dir), expected, "{message}");
 }
@@ -2303,6 +2302,110 @@ fn a_file_left_where_a_directory_goes_refuses_the_checkout_before_any_write() {
         "{message}"
     );
     assert_eq!(files(&pool_dir, &[]), before, "{message}");
+}
+
+/// A full checkout that would replace or remove a staged change, an index entry that differs
+/// from `HEAD`, refuses before any write, though the file matches the index: an edit where a
+/// file becomes a directory, an edit and an addition under a directory that becomes a file, an
+/// edit to a file the revision changes and one to a file it keeps. A worktree added with
+/// `--no-checkout` has no index and nothing staged, so a path-limited and then a full checkout
+/// both succeed there.
+#[test]
+fn a_full_checkout_refuses_to_replace_or_remove_a_staged_change() {
+    let fx = wide();
+    for (case, path, bytes) in [
+        ("file-to-dir", "kind", &b"staged edit\n"[..]),
+        ("dir-to-file-edit", "tree/leaf.txt", b"staged edit\n"),
+        ("dir-to-file-add", "tree/my-notes.txt", b"staged notes\n"),
+        ("changed", "pkg/m0/f0.txt", b"staged edit\n"),
+        ("kept", "keep.txt", b"staged edit\n"),
+    ] {
+        let pool_dir = fx.dir(case);
+        succeeded(&run(
+            &Dir::new(&pool_dir),
+            &fx,
+            None,
+            FetchCommand::Clone,
+            &["acme/wide", "wide"],
+        ));
+        succeeded(&run(
+            &Dir::new(&pool_dir),
+            &fx,
+            Some("wide"),
+            FetchCommand::Fetch,
+            &["origin", &fx.head],
+        ));
+        let wide = pool_dir.join("wide");
+        write(&wide.join(path), bytes);
+        ok(&wide, &["add", path]);
+        let staged = ok(&wide, &["ls-files", "-s", "--", path]);
+        assert!(!staged.is_empty(), "{case}");
+        let before = files(&pool_dir, &[]);
+        let (status, message) = failed(&run(
+            &Dir::new(&pool_dir),
+            &fx,
+            Some("wide"),
+            FetchCommand::Checkout,
+            &[&fx.head],
+        ));
+        assert_eq!(status, 1, "{case}: {message}");
+        assert!(
+            message.contains(&format!(
+                "Your local changes to the following files would be overwritten by checkout:\n\t{path}\n"
+            )),
+            "{case}: {message}"
+        );
+        assert_eq!(std::fs::read(wide.join(path)).unwrap(), bytes, "{case}");
+        assert_eq!(ok(&wide, &["ls-files", "-s", "--", path]), staged, "{case}");
+        assert_eq!(files(&pool_dir, &[]), before, "{case}: {message}");
+    }
+
+    let pool_dir = fx.dir("no-checkout");
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/wide", "wide"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("wide"),
+        FetchCommand::Fetch,
+        &["origin", &fx.head],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("wide"),
+        FetchCommand::Worktree,
+        &["add", "--no-checkout", "../part", &fx.base],
+    ));
+    let part = pool_dir.join("part");
+    assert!(files(&part, &[".git"]).is_empty());
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("part"),
+        FetchCommand::Checkout,
+        &[&fx.base, "--", "keep.txt", "pkg/m0"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("part"),
+        FetchCommand::Checkout,
+        &[&fx.head],
+    ));
+    assert_eq!(
+        files(&part, &[".git"]),
+        archive(
+            &fx.tmp.0.join("srv/acme/wide.git"),
+            &fx.head,
+            &fx.tmp.0.join("archive")
+        ),
+    );
 }
 
 /// A submodule's directory is checked like a tracked file before a checkout removes it or

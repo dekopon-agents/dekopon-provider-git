@@ -1124,6 +1124,29 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         let old = old_index
             .as_deref()
             .map_or_else(|| Ok(Entries::new()), index::read)?;
+        // A full checkout of a worktree with an index keeps what is staged: an index entry that
+        // HEAD's tree lacks, or holds with another blob or mode. A path-limited checkout
+        // replaces the entries it names, as native git's does.
+        let staged: BTreeSet<Vec<u8>> = if partial.is_none() && old_index.is_some() {
+            let head = match Self::commit_of(odb, "HEAD")? {
+                Some(head) => {
+                    let tree = odb.peel(head, Kind::Tree)?.ok_or_else(|| {
+                        GitError::fatal(format!("reference is not a tree: {head}"))
+                    })?;
+                    Self::flatten(odb, tree)?
+                }
+                None => Entries::new(),
+            };
+            old.iter()
+                .filter(|(path, was)| {
+                    head.get(*path)
+                        .is_none_or(|then| then.id != was.id || then.mode != was.mode)
+                })
+                .map(|(path, _)| path.clone())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         if let Some(specs) = partial {
             for spec in specs {
                 let spec = spec.trim_end_matches('/');
@@ -1213,6 +1236,10 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             for path in writes.iter().chain(&removes) {
                 let host = display(path);
                 match old.get(path) {
+                    // A staged change would be replaced or removed with the index entry.
+                    Some(_) if staged.contains(path) => {
+                        changed.push(String::from_utf8_lossy(path).into_owned());
+                    }
                     // A submodule's directory stays when only its commit moves.
                     Some(was)
                         if was.mode == GITLINK
