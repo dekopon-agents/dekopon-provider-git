@@ -237,7 +237,16 @@ fn checked_name(name: &[u8]) -> bool {
         && !name.contains(&0)
 }
 
-/// What a new worktree adds beside its tree, written once the checkout is known to fit.
+/// Where a full `checkout REV` points HEAD once its files are committed.
+enum Head {
+    /// At the local branch REV names.
+    Branch(String),
+    /// At the commit itself.
+    Detached,
+}
+
+/// What a checkout adds beside its tree: a new worktree's admin files and `.git` file, written
+/// by `setup` once the checkout is known to fit, or the HEAD a full `checkout REV` writes last.
 struct Extra<'a> {
     bytes: u64,
     entries: u64,
@@ -743,6 +752,29 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             ))
         })?;
         let partial = (!paths.is_empty()).then_some(paths.as_slice());
+        // A full checkout moves HEAD after its files are committed, while their bytes are still
+        // held, so its staged copy is counted with them. What it reads is read before any write.
+        let local = format!("refs/heads/{rev}");
+        let head = match partial {
+            Some(_) => None,
+            None if refname_ok(&local) && odb.refs()?.contains_key(&local) => {
+                Some(Head::Branch(local))
+            }
+            None => Some(Head::Detached),
+        };
+        let raw = odb
+            .commit(&commit)?
+            .map(|commit| commit.raw)
+            .unwrap_or_default();
+        let no_setup = || Ok(());
+        let extra = head.as_ref().map(|head| Extra {
+            bytes: match head {
+                Head::Branch(local) => format!("ref: {local}\n").len() as u64,
+                Head::Detached => format!("{commit}\n").len() as u64,
+            },
+            entries: 1,
+            setup: &no_setup,
+        });
         let index_path = join(&location.gitdir, "index");
         let prepared = self.prepare(
             &mut odb,
@@ -751,28 +783,20 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             commit,
             partial,
             false,
-            None,
+            extra,
         )?;
         // Until the call exits 0 the committed files and index are not in the tree, so any
         // failure from here leaves it without its index.
         let written = self
             .fill(&mut odb, prepared, &worktree, &index_path)
             .map_err(|error| incomplete(error, &worktree, commit))?;
-        if partial.is_none() {
-            let local = format!("refs/heads/{rev}");
+        if let Some(head) = head {
             let gitdir = self.io.at(&location.gitdir);
-            (|| {
-                if refname_ok(&local) && odb.refs()?.contains_key(&local) {
-                    repo::write_symref(&gitdir, "HEAD", &local)
-                } else {
-                    gitdir.write_file("HEAD", format!("{commit}\n").as_bytes())
-                }
-            })()
+            match head {
+                Head::Branch(local) => repo::write_symref(&gitdir, "HEAD", &local),
+                Head::Detached => gitdir.write_file("HEAD", format!("{commit}\n").as_bytes()),
+            }
             .map_err(|error| incomplete(error, &worktree, commit))?;
-            let raw = odb
-                .commit(&commit)?
-                .map(|commit| commit.raw)
-                .unwrap_or_default();
             self.out.push_str(&format!(
                 "HEAD is now at {} {}\n",
                 &commit.to_hex().to_string()[..7],
@@ -827,6 +851,11 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         let mut odb = Odb::with_head(self.io.at(&location.common), head);
         let commit = Self::commit_of(&mut odb, &rev)?
             .ok_or_else(|| GitError::fatal(format!("invalid reference: {rev}")))?;
+        // Read before any write, so nothing can fail on it after the tree is placed.
+        let raw = odb
+            .commit(&commit)?
+            .map(|commit| commit.raw)
+            .unwrap_or_default();
         let base = target.rsplit('/').next().unwrap_or("worktree").to_owned();
         let admin_root = join(&location.common, "worktrees");
         self.io.create_dirs(&admin_root)?;
@@ -892,10 +921,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         let Some(written) = written else {
             return Ok(());
         };
-        let raw = odb
-            .commit(&commit)?
-            .map(|commit| commit.raw)
-            .unwrap_or_default();
         self.out
             .push_str(&format!("HEAD is now at {short} {}\n", subject(&raw)));
         self.out.push_str(&format!(
@@ -993,9 +1018,54 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 .collect()
         };
         let display = |path: &[u8]| join(worktree, &String::from_utf8_lossy(path));
-        if !fresh {
+        let mut dirs: BTreeSet<String> = BTreeSet::new();
+        for path in &writes {
+            let text = String::from_utf8_lossy(path).into_owned();
+            let mut parts: Vec<&str> = text.split('/').collect();
+            parts.pop();
+            let mut at = String::new();
+            for part in parts {
+                at = join(&at, part);
+                dirs.insert(at.clone());
+            }
+            if target[path].mode == GITLINK {
+                dirs.insert(text.clone());
+            }
+        }
+        let mut new_dirs = 0_u64;
+        if fresh {
+            new_dirs = dirs.len() as u64;
+        } else {
             let mut changed = Vec::new();
             let mut untracked = Vec::new();
+            let mut tracked_in_way = Vec::new();
+            // Directories are made after the removals, so a file where one goes must be a path
+            // the checkout removes, or a file that becomes a submodule (removed below), and
+            // nothing else may stand there.
+            for dir in &dirs {
+                match self.io.stat(&join(worktree, dir))? {
+                    None => new_dirs += 1,
+                    Some(stat) if crate::pool::is_dir(&stat) => {}
+                    Some(_) if removes.binary_search(&dir.as_bytes().to_vec()).is_ok() => {
+                        new_dirs += 1;
+                    }
+                    Some(_)
+                        if old
+                            .get(dir.as_bytes())
+                            .is_some_and(|was| was.mode != GITLINK)
+                            && target
+                                .get(dir.as_bytes())
+                                .is_some_and(|now| now.mode == GITLINK) => {}
+                    Some(_) if old.contains_key(dir.as_bytes()) => tracked_in_way.push(dir.clone()),
+                    Some(_) => untracked.push(dir.clone()),
+                }
+            }
+            if !tracked_in_way.is_empty() {
+                return Err(GitError::exit1(format!(
+                    "error: checking out these paths would replace the tracked files {} with directories; check out the whole revision instead\nAborting",
+                    tracked_in_way.join(", ")
+                )));
+            }
             for path in writes.iter().chain(&removes) {
                 let host = display(path);
                 match old.get(path) {
@@ -1047,6 +1117,9 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                         .collect::<String>()
                 )));
             }
+            // A new submodule's path is checked both as a path and as a directory.
+            untracked.sort();
+            untracked.dedup();
             if !untracked.is_empty() {
                 return Err(GitError::exit1(format!(
                     "error: The following untracked working tree files would be overwritten by checkout:\n{}Please move or remove them before you switch branches.\nAborting",
@@ -1091,30 +1164,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 && was.id == tracked.id
             {
                 tracked.size = was.size;
-            }
-        }
-        let mut dirs: BTreeSet<String> = BTreeSet::new();
-        for path in &writes {
-            let text = String::from_utf8_lossy(path).into_owned();
-            let mut parts: Vec<&str> = text.split('/').collect();
-            parts.pop();
-            let mut at = String::new();
-            for part in parts {
-                at = join(&at, part);
-                dirs.insert(at.clone());
-            }
-            if target[path].mode == GITLINK {
-                dirs.insert(text.clone());
-            }
-        }
-        let mut new_dirs = 0_u64;
-        if fresh {
-            new_dirs = dirs.len() as u64;
-        } else {
-            for dir in &dirs {
-                if self.io.stat(&join(worktree, dir))?.is_none() {
-                    new_dirs += 1;
-                }
             }
         }
         let files: Vec<(String, ObjectId)> = writes

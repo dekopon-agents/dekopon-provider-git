@@ -1269,6 +1269,7 @@ fn wide() -> Fixture {
     std::fs::rename(work.join("docs/old.md"), work.join("docs/new.md")).unwrap();
     std::fs::remove_file(work.join("drop.txt")).unwrap();
     write(&work.join("add.txt"), b"added\n");
+    write(&work.join("fresh/child.txt"), b"in a new directory\n");
     write(&work.join("pkg/m0/f0.txt"), b"changed\n");
     let head = commit_all(&work, "head", 1_700_002_000);
     for module in 0..6 {
@@ -1689,8 +1690,8 @@ fn a_checkout_that_fails_part_way_publishes_none_of_its_files() {
 }
 
 /// A checkout that rewrites files keeps each old file until the call ends, beside its new copy,
-/// and its up-front check counts both: one byte short is refused before anything is removed,
-/// and with room for them the checkout succeeds.
+/// and moves HEAD while they are held. Its up-front check counts all three: one byte short is
+/// refused before anything is removed, and exactly enough succeeds, detached or on a branch.
 #[test]
 fn a_rewriting_checkout_is_refused_up_front_when_old_and_new_copies_do_not_fit() {
     let fx = wide();
@@ -1709,56 +1710,129 @@ fn a_rewriting_checkout_is_refused_up_front_when_old_and_new_copies_do_not_fit()
         FetchCommand::Fetch,
         &["origin", &fx.r3],
     ));
+    let srv = fx.tmp.0.join("srv/acme/wide.git");
+    for (rev, head) in [
+        (fx.r3.as_str(), format!("{}\n", fx.r3)),
+        ("main", "ref: refs/heads/main\n".to_owned()),
+    ] {
+        let before = files(&pool_dir, &[]);
+        let used = Dir::new(&pool_dir).usage().used_bytes;
+        let quota = |headroom: u64| {
+            Dir::with_quota(
+                &pool_dir,
+                Quota {
+                    max_bytes: used + headroom,
+                    ..Quota::DEFAULT
+                },
+            )
+        };
+        let (_, message) = failed(&run(
+            &quota(0),
+            &fx,
+            Some("wide"),
+            FetchCommand::Checkout,
+            &[rev],
+        ));
+        let needs: u64 = message
+            .split(" needs ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|bytes| bytes.parse().ok())
+            .unwrap_or_else(|| panic!("{message}"));
+        assert_eq!(files(&pool_dir, &[]), before, "{rev}: {message}");
+        let (status, message) = failed(&run(
+            &quota(needs - 1),
+            &fx,
+            Some("wide"),
+            FetchCommand::Checkout,
+            &[rev],
+        ));
+        assert_eq!(status, 128, "{rev}: {message}");
+        assert!(
+            message.contains("1 short; nothing was written"),
+            "{rev}: {message}"
+        );
+        assert_eq!(files(&pool_dir, &[]), before, "{rev}");
+        succeeded(&run(
+            &quota(needs),
+            &fx,
+            Some("wide"),
+            FetchCommand::Checkout,
+            &[rev],
+        ));
+        let wide = pool_dir.join("wide");
+        assert_eq!(
+            files(&wide, &[".git"]),
+            archive(&srv, rev, &fx.dir(&format!("archive-{}", &rev[..4]))),
+            "{rev}"
+        );
+        assert_eq!(
+            std::fs::read(wide.join(".git/HEAD")).unwrap(),
+            head.as_bytes()
+        );
+    }
+}
+
+/// A file the checkout does not remove, where it needs a directory, refuses the checkout before
+/// anything is removed: an untracked one, full or path-limited, and a tracked one in a
+/// path-limited checkout. The tree, its index and HEAD stay as they were.
+#[test]
+fn a_file_left_where_a_directory_goes_refuses_the_checkout_before_any_write() {
+    let fx = wide();
+    let pool_dir = fx.dir("pool");
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/wide", "wide"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("wide"),
+        FetchCommand::Fetch,
+        &["origin", &fx.head],
+    ));
+    let wide = pool_dir.join("wide");
+    write(&wide.join("fresh"), b"untracked\n");
     let before = files(&pool_dir, &[]);
-    let used = Dir::new(&pool_dir).usage().used_bytes;
-    let quota = |headroom: u64| {
-        Dir::with_quota(
-            &pool_dir,
-            Quota {
-                max_bytes: used + headroom,
-                ..Quota::DEFAULT
-            },
-        )
-    };
-    let (_, message) = failed(&run(
-        &quota(0),
-        &fx,
-        Some("wide"),
-        FetchCommand::Checkout,
-        &[&fx.r3],
-    ));
-    let needs: u64 = message
-        .split(" needs ")
-        .nth(1)
-        .and_then(|rest| rest.split(' ').next())
-        .and_then(|bytes| bytes.parse().ok())
-        .unwrap_or_else(|| panic!("{message}"));
+    assert!(before.contains_key("wide/.git/index") && before.contains_key("wide/drop.txt"));
+    for args in [
+        vec![fx.head.as_str()],
+        vec![fx.head.as_str(), "--", "fresh"],
+    ] {
+        let (status, message) = failed(&run(
+            &Dir::new(&pool_dir),
+            &fx,
+            Some("wide"),
+            FetchCommand::Checkout,
+            &args,
+        ));
+        assert_eq!(status, 1, "{args:?}: {message}");
+        assert!(
+            message.contains(
+                "untracked working tree files would be overwritten by checkout:\n\tfresh\n"
+            ),
+            "{args:?}: {message}"
+        );
+        assert_eq!(files(&pool_dir, &[]), before, "{args:?}: {message}");
+    }
+    // A path-limited checkout removes nothing, so a tracked file where it needs a directory
+    // refuses it too.
     let (status, message) = failed(&run(
-        &quota(needs - 1),
+        &Dir::new(&pool_dir),
         &fx,
         Some("wide"),
         FetchCommand::Checkout,
-        &[&fx.r3],
+        &[&fx.head, "--", "kind"],
     ));
-    assert_eq!(status, 128, "{message}");
+    assert_eq!(status, 1, "{message}");
     assert!(
-        message.contains("1 short; nothing was written"),
+        message.contains("would replace the tracked files kind with directories"),
         "{message}"
     );
-    assert_eq!(files(&pool_dir, &[]), before);
-    // HEAD is written after the files are committed: room for its staged copy too.
-    succeeded(&run(
-        &quota(needs + 64),
-        &fx,
-        Some("wide"),
-        FetchCommand::Checkout,
-        &[&fx.r3],
-    ));
-    let srv = fx.tmp.0.join("srv/acme/wide.git");
-    assert_eq!(
-        files(&pool_dir.join("wide"), &[".git"]),
-        archive(&srv, &fx.r3, &fx.dir("r3"))
-    );
+    assert_eq!(files(&pool_dir, &[]), before, "{message}");
 }
 
 /// A submodule's directory is checked like a tracked file before a checkout removes it or
