@@ -290,8 +290,12 @@ struct Placement {
 /// An entry a clone or new worktree placed.
 enum Mine {
     Directory,
-    /// A file, with what the call published there.
-    File(Content),
+    /// A file, with what the call published there and its modification time, in milliseconds,
+    /// just before the rename.
+    File {
+        content: Content,
+        modified_ms: u64,
+    },
 }
 
 /// What removing a [`Placement`] left at its root.
@@ -453,7 +457,14 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                     stack.push(path.clone());
                     entries.push((path, Mine::Directory));
                 } else if let Some(content) = self.io.published(&join(root, &path)) {
-                    entries.push((path, Mine::File(content)));
+                    let modified_ms = entry.stat.modified_ms;
+                    entries.push((
+                        path,
+                        Mine::File {
+                            content,
+                            modified_ms,
+                        },
+                    ));
                 }
             }
         }
@@ -462,7 +473,8 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
 
     /// Removes, after `error`, each entry of each placement that is still as the call placed it,
     /// deepest first, then its root if the call made it and nothing is left in it. A file is the
-    /// call's only while it holds the bytes the call published there, read back to check. An
+    /// call's only while its size and modification time are what they were just before the
+    /// rename and it holds the bytes the call published there, read back to check. An
     /// entry another writer put there stays, with every directory on the way to it, and so does
     /// a file in place of the root; the error says which root was left. If a removal or a check
     /// fails, the error says what is left and the placements after it stay as they are.
@@ -506,16 +518,19 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 Mine::Directory if is_dir(&now) => {
                     self.io.remove_if_empty(&path)?;
                 }
-                // The size is checked first, so a file another writer resized is not read.
-                Mine::File(content)
-                    if !is_dir(&now)
-                        && now.size == content.size
-                        && self.io.content(&path)? == Some(*content) =>
+                // Size and time are checked first, so a file another writer touched is not read.
+                Mine::File {
+                    content,
+                    modified_ms,
+                } if !is_dir(&now)
+                    && now.size == content.size
+                    && now.modified_ms == *modified_ms
+                    && self.io.content(&path)? == Some(*content) =>
                 {
                     self.io.remove(&path)?;
                 }
                 // Another writer's entry in its place.
-                Mine::Directory | Mine::File(_) => {}
+                Mine::Directory | Mine::File { .. } => {}
             }
         }
         let root = &placement.root;

@@ -1532,6 +1532,113 @@ fn a_failed_call_keeps_a_placed_file_another_writer_edited_at_the_same_size_and_
     assert_eq!(pool_entries(&pool_dir), expected, "{message}");
 }
 
+/// Writes the file at `path` again with the same bytes, a second later, as another writer
+/// that rewrites it unchanged.
+fn rewrite_later(path: &Path) {
+    let bytes = std::fs::read(path).unwrap();
+    let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+    std::fs::write(path, &bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified + std::time::Duration::from_secs(1))
+        .unwrap();
+}
+
+/// After the rename another writer rewrites files the call placed with the same bytes and a
+/// later modification time. A failed clone or `worktree add` takes a file as its own only while
+/// its size, time and bytes are what it placed, so it keeps these, with the directories on the
+/// way to them.
+#[test]
+fn a_failed_call_keeps_a_placed_file_another_writer_rewrote_later_with_the_same_bytes() {
+    let fx = fixture();
+    let pool_dir = fx.dir("placed-rewritten");
+    let (config, head) = (
+        pool_dir.join("app/.git/config"),
+        pool_dir.join("app/.git/HEAD"),
+    );
+    let racing = Racing::meddling_after_rename(Dir::new(&pool_dir), 12, {
+        let (config, head) = (config.clone(), head.clone());
+        move || {
+            rewrite_later(&config);
+            rewrite_later(&head);
+        }
+    });
+    let (status, message) = failed(&run(
+        &racing,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(message.contains("pool-bytes"), "{message}");
+    assert!(
+        message.contains("'app' was left with entries this call did not place"),
+        "{message}"
+    );
+    assert_eq!(
+        pool_entries(&pool_dir),
+        BTreeMap::from([
+            ("app".to_owned(), None),
+            ("app/.git".to_owned(), None),
+            (
+                "app/.git/HEAD".to_owned(),
+                Some(std::fs::read(&head).unwrap())
+            ),
+            (
+                "app/.git/config".to_owned(),
+                Some(std::fs::read(&config).unwrap())
+            ),
+        ]),
+        "{message}"
+    );
+
+    let pool_dir = pool_with_a_worktree(&fx, "placed-rewritten-worktree");
+    let before = pool_entries(&pool_dir);
+    let (dotgit, head) = (
+        pool_dir.join("base/.git"),
+        pool_dir.join("app.git/worktrees/base/HEAD"),
+    );
+    let racing = Racing::meddling_after_rename(Dir::new(&pool_dir), 5, {
+        let (dotgit, head) = (dotgit.clone(), head.clone());
+        move || {
+            rewrite_later(&dotgit);
+            rewrite_later(&head);
+        }
+    });
+    let (status, message) = failed(&run(
+        &racing,
+        &fx,
+        Some("app.git"),
+        FetchCommand::Worktree,
+        &["add", "../base", &fx.base],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(message.contains("pool-bytes"), "{message}");
+    for left in ["'base'", "'app.git/worktrees/base'"] {
+        assert!(
+            message.contains(&format!(
+                "{left} was left with entries this call did not place"
+            )),
+            "{message}"
+        );
+    }
+    let mut expected = before;
+    expected.insert("base".to_owned(), None);
+    expected.insert(
+        "base/.git".to_owned(),
+        Some(std::fs::read(&dotgit).unwrap()),
+    );
+    expected.insert("app.git/worktrees/base".to_owned(), None);
+    expected.insert(
+        "app.git/worktrees/base/HEAD".to_owned(),
+        Some(std::fs::read(&head).unwrap()),
+    );
+    assert_eq!(pool_entries(&pool_dir), expected, "{message}");
+}
+
 /// After the rename another writer moves the directory the call placed aside and puts a file
 /// at its path, which fails the call's next write there. A failed clone (DIR missing or empty before) or `worktree add` keeps that file,
 /// at DIR and at the worktree's entry under `worktrees/`, and the error says so.
