@@ -1974,6 +1974,265 @@ fn a_checkout_keeps_local_work_where_a_submodule_was() {
     );
 }
 
+/// A git object made by `git ARGS` in `repo` with `input` on stdin, by a fixed author.
+fn make_object(repo: &Path, args: &[&str], input: &str) -> String {
+    let mut child = git_env(Command::new("git").arg("-C").arg(repo).args(args))
+        .env("GIT_AUTHOR_NAME", "A")
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", "A")
+        .env("GIT_COMMITTER_EMAIL", "a@example.com")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// The count a quota refusal says the checkout `needs`, in `unit`.
+fn needs(message: &str, unit: &str) -> u64 {
+    let count = message
+        .split(" needs ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("{message}"));
+    assert!(
+        message.contains(&format!(" needs {count} {unit};")),
+        "{message}"
+    );
+    count
+}
+
+/// A tracked file the checkout removes, under a directory replaced locally by a file, refuses
+/// the checkout before anything is removed, naming that file as untracked work in the way.
+#[test]
+fn a_file_where_a_removed_path_has_its_directory_refuses_the_checkout_before_any_write() {
+    let fx = fixture();
+    let pool_dir = fx.dir("pool");
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("app"),
+        FetchCommand::Fetch,
+        &["origin", &fx.head],
+    ));
+    let app = pool_dir.join("app");
+    std::fs::remove_dir_all(app.join("gone")).unwrap();
+    std::fs::write(app.join("gone"), b"local work\n").unwrap();
+    let before = files(&pool_dir, &[]);
+    assert!(before.contains_key("app/.git/index") && before.contains_key("app/gone.txt"));
+    let (status, message) = failed(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("app"),
+        FetchCommand::Checkout,
+        &[&fx.head],
+    ));
+    assert_eq!(status, 1, "{message}");
+    assert!(
+        message
+            .contains("untracked working tree files would be overwritten by checkout:\n\tgone\n"),
+        "{message}"
+    );
+    assert_eq!(files(&pool_dir, &[]), before, "{message}");
+}
+
+/// A submodule the checkout removes, under a directory replaced locally by a file, refuses the
+/// checkout before anything is removed, naming that file as untracked work in the way.
+#[test]
+fn a_file_where_a_removed_submodule_has_its_directory_refuses_the_checkout_before_any_write() {
+    let fx = fixture();
+    let srv = fx.tmp.0.join("srv/acme/app.git");
+    let listing = ok(&srv, &["ls-tree", &fx.base]);
+    let mods = make_object(
+        &srv,
+        &["mktree"],
+        &format!("160000 commit {}\tsub\n", fx.base),
+    );
+    let tree = make_object(
+        &srv,
+        &["mktree"],
+        &format!("{listing}\n040000 tree {mods}\tmods\n"),
+    );
+    let with_mods = make_object(
+        &srv,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &fx.base,
+            "-m",
+            "a nested submodule",
+        ],
+        "",
+    );
+    ok(&srv, &["update-ref", "refs/heads/with-mods", &with_mods]);
+
+    let pool_dir = fx.dir("pool");
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("app"),
+        FetchCommand::Fetch,
+        &["origin", &with_mods],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("app"),
+        FetchCommand::Checkout,
+        &[&with_mods],
+    ));
+    let app = pool_dir.join("app");
+    assert!(app.join("mods/sub").is_dir());
+    std::fs::remove_dir_all(app.join("mods")).unwrap();
+    std::fs::write(app.join("mods"), b"local work\n").unwrap();
+    let before = files(&pool_dir, &[]);
+    assert!(before.contains_key("app/.git/index") && before.contains_key("app/gone.txt"));
+    let (status, message) = failed(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("app"),
+        FetchCommand::Checkout,
+        &[&fx.base],
+    ));
+    assert_eq!(status, 1, "{message}");
+    assert!(
+        message
+            .contains("untracked working tree files would be overwritten by checkout:\n\tmods\n"),
+        "{message}"
+    );
+    assert_eq!(files(&pool_dir, &[]), before, "{message}");
+}
+
+/// A tracked file already deleted locally frees neither bytes nor an entry when the checkout
+/// removes it, so the quota check counts neither, and exactly the room it asks for is enough.
+#[test]
+fn a_tracked_file_already_gone_is_not_counted_as_room_a_checkout_frees() {
+    let fx = wide();
+    let pool_dir = fx.dir("pool");
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/wide", "wide"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("wide"),
+        FetchCommand::Fetch,
+        &["origin", &fx.r3],
+    ));
+    let wide = pool_dir.join("wide");
+    // What the checkout asks for, by bytes and then by entries, with nothing to spare.
+    let refused = || {
+        let usage = Dir::new(&pool_dir).usage();
+        let before = files(&pool_dir, &[]);
+        let mut asked = Vec::new();
+        for (quota, unit) in [
+            (
+                Quota {
+                    max_bytes: usage.used_bytes,
+                    ..Quota::DEFAULT
+                },
+                "bytes",
+            ),
+            (
+                Quota {
+                    max_files: usage.files,
+                    ..Quota::DEFAULT
+                },
+                "entries",
+            ),
+        ] {
+            let (status, message) = failed(&run(
+                &Dir::with_quota(&pool_dir, quota),
+                &fx,
+                Some("wide"),
+                FetchCommand::Checkout,
+                &[&fx.r3],
+            ));
+            assert_eq!(status, 128, "{message}");
+            assert!(message.contains("nothing was written"), "{message}");
+            assert_eq!(files(&pool_dir, &[]), before, "{message}");
+            asked.push(needs(&message, unit));
+        }
+        (asked[0], asked[1])
+    };
+    let (bytes, entries) = refused();
+    let dropped = std::fs::read(wide.join("drop.txt")).unwrap();
+    std::fs::remove_file(wide.join("drop.txt")).unwrap();
+    let (bytes_gone, entries_gone) = refused();
+    assert_eq!(bytes_gone, bytes + dropped.len() as u64);
+    assert_eq!(entries_gone, entries + 1);
+
+    let used = Dir::new(&pool_dir).usage().used_bytes;
+    let quota = |headroom: u64| {
+        Dir::with_quota(
+            &pool_dir,
+            Quota {
+                max_bytes: used + headroom,
+                ..Quota::DEFAULT
+            },
+        )
+    };
+    let before = files(&pool_dir, &[]);
+    let (status, message) = failed(&run(
+        &quota(bytes_gone - 1),
+        &fx,
+        Some("wide"),
+        FetchCommand::Checkout,
+        &[&fx.r3],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(
+        message.contains("1 short; nothing was written"),
+        "{message}"
+    );
+    assert_eq!(files(&pool_dir, &[]), before, "{message}");
+    succeeded(&run(
+        &quota(bytes_gone),
+        &fx,
+        Some("wide"),
+        FetchCommand::Checkout,
+        &[&fx.r3],
+    ));
+    let srv = fx.tmp.0.join("srv/acme/wide.git");
+    assert_eq!(
+        files(&wide, &[".git"]),
+        archive(&srv, &fx.r3, &fx.dir("archive-r3"))
+    );
+    assert_eq!(
+        std::fs::read(wide.join(".git/HEAD")).unwrap(),
+        format!("{}\n", fx.r3).as_bytes()
+    );
+    assert_eq!(ok(&wide, &["status", "--porcelain"]), "");
+}
+
 #[test]
 fn paths_and_origins_outside_their_bounds_are_refused() {
     let fx = fixture();

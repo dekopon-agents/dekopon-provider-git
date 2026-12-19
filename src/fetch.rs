@@ -1033,6 +1033,8 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             }
         }
         let mut new_dirs = 0_u64;
+        // Tracked paths already gone from the worktree: removing them frees nothing.
+        let mut missing: BTreeSet<&[u8]> = BTreeSet::new();
         if fresh {
             new_dirs = dirs.len() as u64;
         } else {
@@ -1076,7 +1078,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                     // It goes when the submodule leaves the tree or becomes a file: only an
                     // empty directory may go, as the provider checks out no submodule.
                     Some(was) if was.mode == GITLINK => match self.io.stat(&host)? {
-                        None => {}
+                        None => self.absent(worktree, path, &mut missing, &mut untracked)?,
                         Some(stat)
                             if crate::pool::is_dir(&stat)
                                 && self.io.list(&host)?.is_some_and(|in_it| in_it.is_empty()) => {}
@@ -1094,7 +1096,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                         None if self.io.stat(&host)?.is_some() => {
                             changed.push(String::from_utf8_lossy(path).into_owned());
                         }
-                        None => {}
+                        None => self.absent(worktree, path, &mut missing, &mut untracked)?,
                         Some(_) => changed.push(String::from_utf8_lossy(path).into_owned()),
                     },
                     None => match self.io.stat(&host)? {
@@ -1132,7 +1134,8 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         }
         // Each written file is committed, so it holds its bytes and an entry until the call ends,
         // beside the file it replaces. Only removals free room during the call: the old index,
-        // the paths that left the tree, and a file that becomes a submodule's directory.
+        // the paths that left the tree, and a file that becomes a submodule's directory, each
+        // only where it is still in the worktree.
         let mut need_bytes: u64 = 0;
         let mut freed: u64 = old_index.as_ref().map_or(0, |bytes| bytes.len() as u64);
         for path in &writes {
@@ -1152,12 +1155,18 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             if let Some(was) = old.get(path)
                 && was.mode != GITLINK
                 && tracked.mode == GITLINK
+                && !missing.contains(path.as_slice())
             {
                 freed += u64::from(was.size);
             }
         }
-        for path in &removes {
+        let mut freed_entries: u64 = u64::from(old_index.is_some());
+        for path in removes
+            .iter()
+            .filter(|path| !missing.contains(path.as_slice()))
+        {
             freed += u64::from(old[path].size);
+            freed_entries += 1;
         }
         for (path, tracked) in &mut target {
             if let Some(was) = old.get(path)
@@ -1189,8 +1198,8 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             .map_or((0, 0), |extra| (extra.bytes, extra.entries));
         let bytes_needed =
             (need_bytes + index_bytes.len() as u64 + extra_bytes).saturating_sub(freed);
-        let entries_needed = (new_dirs + files.len() as u64 + 1 + extra_entries)
-            .saturating_sub(removes.len() as u64 + u64::from(old_index.is_some()));
+        let entries_needed =
+            (new_dirs + files.len() as u64 + 1 + extra_entries).saturating_sub(freed_entries);
         let entries_free = usage.max_files.saturating_sub(usage.files);
         if bytes_needed > usage.headroom_bytes {
             return Err(GitError::quota(format!(
@@ -1274,6 +1283,35 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             index: index_bytes,
             removed,
         })
+    }
+
+    /// Sorts a tracked `path` the worktree no longer has: gone, so its removal frees nothing, or
+    /// hidden under an ancestor that is not a directory, which the checkout would fail to remove
+    /// it through, so that ancestor is untracked work in its way.
+    fn absent<'p>(
+        &self,
+        worktree: &str,
+        path: &'p [u8],
+        missing: &mut BTreeSet<&'p [u8]>,
+        untracked: &mut Vec<String>,
+    ) -> Result<(), GitError> {
+        let text = String::from_utf8_lossy(path);
+        let mut at = String::new();
+        let mut parts: Vec<&str> = text.split('/').collect();
+        parts.pop();
+        for part in parts {
+            at = join(&at, part);
+            match self.io.stat(&join(worktree, &at))? {
+                Some(stat) if crate::pool::is_dir(&stat) => {}
+                Some(_) => {
+                    untracked.push(at);
+                    return Ok(());
+                }
+                None => break,
+            }
+        }
+        missing.insert(path);
+        Ok(())
     }
 
     /// Whether the directory at `host`, the worktree's `prefix`, holds files and only files at
