@@ -868,21 +868,29 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             .read_file("HEAD")?
             .unwrap_or_default();
         let mut odb = Odb::with_head(self.io.at(&location.common), head);
-        let commit = Self::commit_of(&mut odb, &rev)?.ok_or_else(|| {
+        let partial = (!paths.is_empty()).then_some(paths.as_slice());
+        // A full checkout of a local branch's name takes the branch's commit, as native git does,
+        // even where a tag of the same name resolves first as a revision.
+        let local = format!("refs/heads/{rev}");
+        let branch = match partial {
+            None if refname_ok(&local) => odb.refs()?.get(&local).copied(),
+            _ => None,
+        };
+        let commit = match branch {
+            Some(id) => odb.peel(id, Kind::Commit)?,
+            None => Self::commit_of(&mut odb, &rev)?,
+        }
+        .ok_or_else(|| {
             GitError::exit1(format!(
                 "error: pathspec '{rev}' did not match any file(s) known to git"
             ))
         })?;
-        let partial = (!paths.is_empty()).then_some(paths.as_slice());
         // A full checkout moves HEAD after its files are committed, while their bytes are still
         // held, so its staged copy is counted with them. What it reads is read before any write.
-        let local = format!("refs/heads/{rev}");
-        let head = match partial {
-            Some(_) => None,
-            None if refname_ok(&local) && odb.refs()?.contains_key(&local) => {
-                Some(Head::Branch(local))
-            }
-            None => Some(Head::Detached),
+        let head = match (partial, branch) {
+            (Some(_), _) => None,
+            (None, Some(_)) => Some(Head::Branch(local)),
+            (None, None) => Some(Head::Detached),
         };
         let raw = odb
             .commit(&commit)?

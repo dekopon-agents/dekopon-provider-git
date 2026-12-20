@@ -711,6 +711,62 @@ fn a_non_bare_clone_checks_out_head_and_reads_through_git_read() {
 }
 
 #[test]
+fn checkout_of_a_branch_name_checks_out_the_branch_when_a_tag_shares_its_name() {
+    let fx = fixture();
+    let pool_dir = fx.dir("pool");
+    let pool = Dir::new(&pool_dir);
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &[&fx.url(), "app"],
+    ));
+    succeeded(&run(
+        &pool,
+        &fx,
+        Some("app"),
+        FetchCommand::Fetch,
+        &["origin", &fx.head],
+    ));
+    let app = pool_dir.join("app");
+    ok(&app, &["tag", "main", &fx.head]);
+
+    // `main` names both the branch, at base, and a tag, at head: native git takes the branch.
+    succeeded(&run(
+        &pool,
+        &fx,
+        Some("app"),
+        FetchCommand::Checkout,
+        &["main"],
+    ));
+    assert_eq!(ok(&app, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    assert_eq!(
+        files(&app, &[".git"]),
+        archive(&app, &fx.base, &fx.dir("base-archive"))
+    );
+    assert_eq!(ok(&app, &["status", "--porcelain"]), "");
+
+    // `main~0` is a revision, so the tag resolves first and HEAD detaches at it.
+    succeeded(&run(
+        &pool,
+        &fx,
+        Some("app"),
+        FetchCommand::Checkout,
+        &["main~0"],
+    ));
+    assert_eq!(
+        std::fs::read_to_string(app.join(".git/HEAD")).unwrap(),
+        format!("{}\n", fx.head)
+    );
+    assert_eq!(
+        files(&app, &[".git"]),
+        archive(&app, &fx.head, &fx.dir("head-archive"))
+    );
+    assert_eq!(ok(&app, &["status", "--porcelain"]), "");
+}
+
+#[test]
 fn shallow_reads_answer_as_native_git_does() {
     let fx = fixture();
     let pool_dir = fx.dir("pool");

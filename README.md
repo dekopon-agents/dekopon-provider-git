@@ -161,7 +161,7 @@ Two sets of limits apply. The broker's are set once for every capability of ever
 
 - `fetch` takes the remote name `origin` or nothing; every other word is a REV. There are no other remotes and no refspecs.
 - `clone` takes `--depth` and `--bare` only; `fetch` takes `--depth` and `--deepen`; `checkout` takes no options; `worktree` runs only `add`, with `--no-checkout`. Anything else exits 129.
-- `checkout` of a branch name switches to it only when a local branch exists; otherwise `HEAD` is detached at the revision. No branches are created.
+- `checkout` of a branch name switches to it only when a local branch exists, and checks out that branch's commit even when a tag has the same name, as native git does; otherwise `HEAD` is detached at the revision. No branches are created.
 - Packs are written as received, plus the delta bases a thin pack names, as `git index-pack --fix-thin` does; no objects are unpacked loose.
 
 ## Building and testing
