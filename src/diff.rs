@@ -561,7 +561,8 @@ fn needs_quote(name: &[u8]) -> bool {
         .any(|&byte| !(0x20..0x7f).contains(&byte) || byte == b'"' || byte == b'\\')
 }
 
-fn quote(name: &[u8]) -> Vec<u8> {
+/// `name` as git's C-style quoting writes it in diff headers and porcelain status.
+pub(crate) fn quote(name: &[u8]) -> Vec<u8> {
     quote_two(b"", name)
 }
 

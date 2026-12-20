@@ -156,6 +156,7 @@ Two sets of limits apply. The broker's are set once for every capability of ever
 - **To check out such trees**, raise the three per-invocation budgets, for example to the provider's 262,144,000 bytes and 400,000 calls, and `hostLimits.maxHttpResponseBytes` with the capability's `http.maxResponseBytes` above the largest pack. This raises them for every capability. `git.read` keeps its own 16 MiB and 4,096 calls (see [Limits](#limits)), so a read is bounded the same either way.
 - **The pool's limits** are the ones the provider names when it refuses: limit, used, cap and requested, as in [Quota](#quota-refuse-never-evict).
 - A broker below the provider's own limits refuses first. A provider limit refuses with exit 128 and names itself; a broker budget refuses as above.
+- **Path names must be UTF-8**, because the workspace's file names are. A `clone`, `checkout` or `worktree add` whose tree holds a name that is not, even outside the paths a path-limited checkout names, is refused with exit 128, naming the path in git's quoting, before it writes anything. Native git would check it out.
 
 ### Differences from native git
 
