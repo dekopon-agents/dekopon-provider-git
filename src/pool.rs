@@ -1,4 +1,5 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use dekopon_provider_sdk::provider::workspace::{
@@ -7,6 +8,8 @@ use dekopon_provider_sdk::provider::workspace::{
 };
 use dekopon_provider_sdk::provider::{Storage, Workspace};
 
+use gix_hash::ObjectId;
+
 use crate::error::GitError;
 
 pub const READ_LIMIT: u64 = 16 * 1024 * 1024;
@@ -14,6 +17,8 @@ pub const CALL_LIMIT: u32 = 4_096;
 const READ_CALL_BYTES: u64 = 256 * 1024;
 const WRITE_CALL_BYTES: usize = 1024 * 1024;
 const LIST_ENTRIES: u32 = 1_024;
+/// The most of a file read back at once to check it.
+const CHECK_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 
 /// What one invocation may spend on the workspace. `git.read` keeps the broker's defaults;
 /// `git.fetch` takes the pool-sized caps the owner set for clones (D2).
@@ -67,6 +72,9 @@ pub trait Pool {
         bytes: &[u8],
     ) -> Result<(), StorageError>;
     fn publish(&self, staged: Self::Staged) -> Result<(), StorageError>;
+    /// Hands the staged file to the broker, which publishes it when the call exits 0 and drops
+    /// it otherwise.
+    fn commit(&self, staged: Self::Staged) -> Result<(), StorageError>;
     fn discard(&self, staged: Self::Staged);
     fn create_directory(&self, path: &str) -> Result<(), StorageError>;
     fn remove(&self, path: &str) -> Result<(), StorageError>;
@@ -101,6 +109,9 @@ impl Pool for Storage<Workspace> {
     fn publish(&self, staged: StagedFile) -> Result<(), StorageError> {
         staged.publish()
     }
+    fn commit(&self, staged: StagedFile) -> Result<(), StorageError> {
+        staged.commit()
+    }
     fn discard(&self, staged: StagedFile) {
         staged.discard();
     }
@@ -125,6 +136,13 @@ pub(crate) enum Placed {
     Occupied,
 }
 
+/// Whether a directory was removed, or kept because something is in it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Emptied {
+    Removed,
+    Kept,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Stats {
     pub read_bytes: u64,
@@ -140,6 +158,15 @@ pub(crate) struct Io<'a, P: Pool> {
     gitdir: String,
     stats: Rc<Cell<Stats>>,
     limits: Limits,
+    published: Rc<RefCell<HashMap<String, Content>>>,
+}
+
+/// A file's size and the SHA-1 of its bytes: what this call published at a path, or what is
+/// there now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Content {
+    pub(crate) size: u64,
+    digest: ObjectId,
 }
 
 pub(crate) struct Opened<F> {
@@ -166,6 +193,7 @@ impl<'a, P: Pool> Io<'a, P> {
             gitdir,
             stats: Rc::new(Cell::new(Stats::default())),
             limits,
+            published: Rc::default(),
         }
     }
 
@@ -176,6 +204,7 @@ impl<'a, P: Pool> Io<'a, P> {
             gitdir: dir.to_owned(),
             stats: Rc::clone(&self.stats),
             limits: self.limits,
+            published: Rc::clone(&self.published),
         }
     }
 
@@ -211,12 +240,19 @@ impl<'a, P: Pool> Io<'a, P> {
         ))
     }
 
+    /// A path under a file is not there, as `open` and `list` take it: a checkout asks about
+    /// `DIR/FILE` where its tree turns the file `DIR` into a directory.
     pub(crate) fn stat(&self, rel: &str) -> Result<Option<EntryStat>, GitError> {
         let path = self.path(rel);
         self.call(&path)?;
-        self.pool
-            .stat(&path)
-            .map_err(|error| Self::failed(&path, &error))
+        match self.pool.stat(&path) {
+            Ok(stat) => Ok(stat),
+            Err(StorageError {
+                failure: Failure::NotADirectory,
+                ..
+            }) => Ok(None),
+            Err(error) => Err(Self::failed(&path, &error)),
+        }
     }
 
     pub(crate) fn open(&self, rel: &str) -> Result<Option<Opened<P::File>>, GitError> {
@@ -332,7 +368,59 @@ impl<'a, P: Pool> Io<'a, P> {
 
     /// Writes a whole file through a staged write, published at once. Any failure discards the
     /// staged bytes and leaves the committed file as it was.
+    /// Records what it published, for [`Self::published`].
     pub(crate) fn write_file(&self, rel: &str, bytes: &[u8]) -> Result<(), GitError> {
+        let path = self.path(rel);
+        let mut hasher = gix_hash::hasher(gix_hash::Kind::Sha1);
+        hasher.update(bytes);
+        let content = Content {
+            size: bytes.len() as u64,
+            digest: finish(hasher, &path)?,
+        };
+        let staged = self.stage_whole(rel, bytes)?;
+        self.pool
+            .publish(staged)
+            .map_err(|error| write_failed(&error))?;
+        self.published.borrow_mut().insert(path, content);
+        Ok(())
+    }
+
+    /// What this call last published at `rel` with [`Self::write_file`], through this `Io` or
+    /// another of the same call.
+    pub(crate) fn published(&self, rel: &str) -> Option<Content> {
+        self.published.borrow().get(&self.path(rel)).copied()
+    }
+
+    /// What the file at `rel` holds now, read back whole; `None` if no file is there.
+    pub(crate) fn content(&self, rel: &str) -> Result<Option<Content>, GitError> {
+        let Some(opened) = self.open(rel)? else {
+            return Ok(None);
+        };
+        let mut hasher = gix_hash::hasher(gix_hash::Kind::Sha1);
+        let mut offset = 0;
+        while offset < opened.size {
+            let len = (opened.size - offset).min(CHECK_CHUNK_BYTES);
+            hasher.update(&self.read(&opened.file, rel, offset, len)?);
+            offset += len;
+        }
+        Ok(Some(Content {
+            size: opened.size,
+            digest: finish(hasher, &self.path(rel))?,
+        }))
+    }
+
+    /// Writes a whole file through a staged write committed to the call: the broker publishes it
+    /// when the call exits 0, after every removal and rename the call made, and drops it when the
+    /// call fails. Its parent directory must exist then.
+    pub(crate) fn commit_file(&self, rel: &str, bytes: &[u8]) -> Result<(), GitError> {
+        let staged = self.stage_whole(rel, bytes)?;
+        self.pool
+            .commit(staged)
+            .map_err(|error| write_failed(&error))
+    }
+
+    /// Stages `bytes` at `rel`. Any failure discards the staged bytes.
+    fn stage_whole(&self, rel: &str, bytes: &[u8]) -> Result<P::Staged, GitError> {
         let path = self.path(rel);
         self.call(&path)?;
         let staged = self
@@ -350,10 +438,7 @@ impl<'a, P: Pool> Io<'a, P> {
             self.call(&path)
         })();
         match written {
-            Ok(()) => self
-                .pool
-                .publish(staged)
-                .map_err(|error| write_failed(&error)),
+            Ok(()) => Ok(staged),
             Err(error) => {
                 self.pool.discard(staged);
                 Err(error)
@@ -442,10 +527,35 @@ impl<'a, P: Pool> Io<'a, P> {
         }
     }
 
+    /// Removes a directory if nothing is in it; one that holds an entry is kept.
+    pub(crate) fn remove_if_empty(&self, rel: &str) -> Result<Emptied, GitError> {
+        let path = self.path(rel);
+        self.call(&path)?;
+        match self.pool.remove(&path) {
+            Ok(())
+            | Err(StorageError {
+                failure: Failure::NotFound,
+                ..
+            }) => Ok(Emptied::Removed),
+            Err(StorageError {
+                failure: Failure::NotEmpty,
+                ..
+            }) => Ok(Emptied::Kept),
+            Err(error) => Err(write_failed(&error)),
+        }
+    }
+
     pub(crate) fn usage(&self) -> Result<PoolUsage, GitError> {
         self.call("")?;
         Ok(self.pool.usage())
     }
+}
+
+/// gix's hasher detects collision attacks and refuses the input.
+fn finish(hasher: gix_hash::Hasher, path: &str) -> Result<ObjectId, GitError> {
+    hasher
+        .try_finalize()
+        .map_err(|error| GitError::fatal(format!("cannot hash '{path}': {error}")))
 }
 
 pub(crate) const fn is_dir(stat: &EntryStat) -> bool {

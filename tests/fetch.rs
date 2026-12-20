@@ -343,15 +343,27 @@ impl Fixture {
     }
 }
 
+/// The broker's side of a call's end: what the call committed is published when it exits 0,
+/// and dropped when it fails.
+trait Ends: Pool {
+    fn finish(&self, succeeded: bool);
+}
+
+impl Ends for Dir {
+    fn finish(&self, succeeded: bool) {
+        Self::finish(self, succeeded).expect("the committed files publish");
+    }
+}
+
 fn run(
-    pool: &impl Pool,
+    pool: &impl Ends,
     fx: &Fixture,
     dir: Option<&str>,
     command: FetchCommand,
     args: &[&str],
 ) -> FetchOutcome {
     let base = Base::parse(&fx.origin()).unwrap();
-    run_fetch(
+    let outcome = run_fetch(
         pool,
         &Loopback::new(),
         &base,
@@ -360,7 +372,9 @@ fn run(
             command,
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
         },
-    )
+    );
+    pool.finish(outcome.error.is_none());
+    outcome
 }
 
 fn succeeded(outcome: &FetchOutcome) -> String {
@@ -904,13 +918,15 @@ fn quota_refuses_a_fetch_and_a_checkout_and_evicts_nothing() {
 /// `stuck_removes`, where nothing can be removed after that, as when a budget runs out.
 /// `meddle` runs once, as the call creates its first directory: another writer at work.
 /// `refuse_rename` refuses every rename and every write and removal after it, as when the
-/// calls budget runs out at the rename that would publish a clone or worktree.
+/// calls budget runs out at the rename that would publish a clone or worktree. `renamed` runs
+/// once, after the first rename: another writer at work in what the call just placed.
 struct Racing {
     dir: Dir,
     left: std::cell::Cell<u32>,
     stuck_removes: bool,
     refuse_rename: bool,
     meddle: std::cell::RefCell<Option<Box<dyn FnOnce()>>>,
+    renamed: std::cell::RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
 impl Racing {
@@ -921,7 +937,14 @@ impl Racing {
             stuck_removes,
             refuse_rename: false,
             meddle: std::cell::RefCell::new(None),
+            renamed: std::cell::RefCell::new(None),
         }
+    }
+
+    fn meddling_after_rename(dir: Dir, writes: u32, meddle: impl FnOnce() + 'static) -> Self {
+        let racing = Self::new(dir, writes, false);
+        *racing.renamed.borrow_mut() = Some(Box::new(meddle));
+        racing
     }
 
     fn out_of_calls_at_rename(dir: Dir) -> Self {
@@ -982,6 +1005,9 @@ impl Pool for Racing {
     fn publish(&self, staged: Self::Staged) -> Result<(), StorageError> {
         self.dir.publish(staged)
     }
+    fn commit(&self, staged: Self::Staged) -> Result<(), StorageError> {
+        self.dir.commit(staged)
+    }
     fn discard(&self, staged: Self::Staged) {
         self.dir.discard(staged);
     }
@@ -1009,41 +1035,49 @@ impl Pool for Racing {
                 failure: Failure::Io,
             });
         }
-        self.dir.rename(from, to)
+        self.dir.rename(from, to)?;
+        let renamed = self.renamed.borrow_mut().take();
+        if let Some(renamed) = renamed {
+            renamed();
+        }
+        Ok(())
     }
     fn usage(&self) -> PoolUsage {
         self.dir.usage()
     }
 }
 
-/// A calls budget that runs out leaves what the README says. Out before the index:
-/// `DIR.incomplete` holds part of the tree and no index, and git does not take it for a
-/// checkout. Out at the final rename: it holds the whole tree and its index, and git reads it
-/// as clean. Either way DIR is as it was, absent or an empty directory, and the next attempt
-/// builds beside the leftover.
+impl Ends for Racing {
+    fn finish(&self, succeeded: bool) {
+        Ends::finish(&self.dir, succeeded);
+    }
+}
+
+/// A calls budget that runs out leaves what the README says. At the rename, `DIR.incomplete`
+/// holds the git directory and the tree's directories, no files and no index, and DIR is as it
+/// was, absent or an empty directory; the next attempt builds beside the leftover. After the
+/// rename, DIR holds the git directory and no files or index: no committed file is published,
+/// as the call fails.
 #[test]
 fn a_calls_budget_run_out_leaves_what_the_readme_says() {
     let fx = fixture();
-    for (at_rename, empty_dir) in [(false, false), (true, false), (true, true)] {
-        let pool_dir = fx.dir(&format!("out-of-calls-{at_rename}-{empty_dir}"));
+    for empty_dir in [false, true] {
+        let pool_dir = fx.dir(&format!("out-of-calls-at-rename-{empty_dir}"));
         if empty_dir {
             std::fs::create_dir(pool_dir.join("app")).unwrap();
         }
-        let racing = if at_rename {
-            Racing::out_of_calls_at_rename(Dir::new(&pool_dir))
-        } else {
-            Racing::new(Dir::new(&pool_dir), 12, true)
-        };
         let (status, message) = failed(&run(
-            &racing,
+            &Racing::out_of_calls_at_rename(Dir::new(&pool_dir)),
             &fx,
             None,
             FetchCommand::Clone,
             &["acme/app", "app"],
         ));
         assert_eq!(status, 128, "{message}");
-        assert!(message.contains("'app.incomplete'"), "{message}");
-        assert!(message.contains("was left as it is"), "{message}");
+        assert!(
+            message.contains("'app.incomplete' holds part of it and was left as it is"),
+            "{message}"
+        );
         let app = pool_dir.join("app");
         if empty_dir {
             assert_eq!(std::fs::read_dir(&app).unwrap().count(), 0, "{message}");
@@ -1051,12 +1085,10 @@ fn a_calls_budget_run_out_leaves_what_the_readme_says() {
             assert!(!app.exists(), "{message}");
         }
         let staging = pool_dir.join("app.incomplete");
-        assert_eq!(staging.join(".git/index").exists(), at_rename, "{message}");
-        let status = ok(
-            &staging,
-            &["-c", "core.fileMode=false", "status", "--porcelain"],
-        );
-        assert_eq!(status.is_empty(), at_rename, "{message}\n{status}");
+        assert!(staging.join(".git/HEAD").exists(), "{message}");
+        assert!(staging.join("src/lib/deep").is_dir(), "{message}");
+        assert!(!staging.join(".git/index").exists(), "{message}");
+        assert!(files(&staging, &[".git"]).is_empty(), "{message}");
 
         succeeded(&run(
             &Dir::new(&pool_dir),
@@ -1069,6 +1101,25 @@ fn a_calls_budget_run_out_leaves_what_the_readme_says() {
         assert!(staging.exists());
         assert!(!pool_dir.join("app.incomplete-1").exists());
     }
+
+    let pool_dir = fx.dir("out-of-calls-after-rename");
+    let (status, message) = failed(&run(
+        &Racing::new(Dir::new(&pool_dir), 12, true),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(
+        message.contains("'app' holds part of it and was left as it is"),
+        "{message}"
+    );
+    let app = pool_dir.join("app");
+    assert!(app.join(".git/HEAD").exists(), "{message}");
+    assert!(!app.join(".git/index").exists(), "{message}");
+    assert!(files(&app, &[".git"]).is_empty(), "{message}");
+    assert!(!pool_dir.join("app.incomplete").exists(), "{message}");
 
     let pool_dir = fx.dir("out-of-calls-worktree");
     succeeded(&run(
@@ -1087,22 +1138,24 @@ fn a_calls_budget_run_out_leaves_what_the_readme_says() {
     ));
     assert_eq!(status, 128, "{message}");
     assert!(!pool_dir.join("base").exists(), "{message}");
-    assert!(pool_dir.join("app.git/worktrees/base/index").exists());
-    assert_eq!(
-        ok(
-            &pool_dir.join("base.incomplete"),
-            &["-c", "core.fileMode=false", "status", "--porcelain"]
-        ),
-        "",
-        "{message}"
-    );
+    assert!(pool_dir.join("app.git/worktrees/base/HEAD").exists());
+    assert!(!pool_dir.join("app.git/worktrees/base/index").exists());
+    let staging = pool_dir.join("base.incomplete");
+    assert!(staging.join(".git").is_file(), "{message}");
+    assert!(files(&staging, &[".git"]).is_empty(), "{message}");
 }
 
+/// A bytes budget that runs out after the rename: what the call put at DIR is removed, and DIR
+/// is as it was; or, when nothing can be removed any more, the error says what is left there.
+/// Either way no committed file is published, and `DIR.incomplete` is gone.
 #[test]
 fn a_clone_refused_part_way_removes_what_it_made_or_says_what_is_left() {
     let fx = fixture();
-    for stuck_removes in [false, true] {
-        let pool_dir = fx.dir(if stuck_removes { "stuck" } else { "clean" });
+    for (stuck_removes, empty_dir) in [(false, false), (false, true), (true, false)] {
+        let pool_dir = fx.dir(&format!("refused-{stuck_removes}-{empty_dir}"));
+        if empty_dir {
+            std::fs::create_dir(pool_dir.join("app")).unwrap();
+        }
         let racing = Racing::new(Dir::new(&pool_dir), 12, stuck_removes);
         let (status, message) = failed(&run(
             &racing,
@@ -1113,28 +1166,33 @@ fn a_clone_refused_part_way_removes_what_it_made_or_says_what_is_left() {
         ));
         assert_eq!(status, 128, "{message}");
         assert!(message.contains("pool-bytes"), "{message}");
-        assert!(!pool_dir.join("app").exists(), "{message}");
+        assert!(!pool_dir.join("app.incomplete").exists(), "{message}");
+        let app = pool_dir.join("app");
         if stuck_removes {
             assert!(
-                message.contains("'app.incomplete' holds part of it and was left as it is"),
+                message.contains("'app' holds part of it and was left as it is"),
                 "{message}"
             );
-            assert!(pool_dir.join("app.incomplete/.git").exists(), "{message}");
+            assert!(app.join(".git").exists(), "{message}");
+            assert!(files(&app, &[".git"]).is_empty(), "{message}");
+        } else if empty_dir {
+            assert!(!message.contains("was left"), "{message}");
+            assert_eq!(std::fs::read_dir(&app).unwrap().count(), 0, "{message}");
         } else {
             assert!(!message.contains("was left"), "{message}");
-            assert!(!pool_dir.join("app.incomplete").exists(), "{message}");
+            assert!(!app.exists(), "{message}");
         }
     }
 }
 
 /// Another writer puts a file at the destination after the call checked it was empty. The
-/// clone or worktree is built beside it and refused at the one rename that would publish it;
-/// a refusal part-way removes only what the call made. The other writer's file is never
-/// touched.
+/// clone or worktree is built beside it and refused at the one rename that would place it;
+/// a refusal before the rename removes only what the call made. The other writer's file is
+/// never touched.
 #[test]
 fn another_writer_at_the_destination_keeps_its_files() {
     let fx = fixture();
-    for (writes, theirs) in [(u32::MAX, "app/README.md"), (12, "app/notes.txt")] {
+    for (writes, theirs) in [(u32::MAX, "app/README.md"), (3, "app/notes.txt")] {
         let pool_dir = fx.dir(&format!("meddled-{writes}"));
         std::fs::create_dir_all(pool_dir.join("app")).unwrap();
         let file = pool_dir.join(theirs);
@@ -1193,6 +1251,1340 @@ fn another_writer_at_the_destination_keeps_its_files() {
     assert_eq!(files(&pool_dir, &[]), expected, "{message}");
     for left in ["base.incomplete", "app.git/worktrees/base"] {
         assert!(!pool_dir.join(left).exists(), "{left}: {message}");
+    }
+}
+
+/// Every entry under `root`, directories (as `None`) and all: the whole pool.
+fn pool_entries(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                stack.push(path);
+                out.insert(rel, None);
+            } else if kind.is_symlink() {
+                let target = std::fs::read_link(&path).unwrap();
+                out.insert(
+                    rel,
+                    Some(target.to_string_lossy().into_owned().into_bytes()),
+                );
+            } else {
+                out.insert(rel, Some(std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    out
+}
+
+/// After a clone or `worktree add` renames its build into DIR, another writer puts a file at
+/// DIR's top level and one in `src/`, a directory the call made; then the call fails on the
+/// pool's quota. Its cleanup removes exactly what it placed: both files keep their bytes, with
+/// DIR and `src/` on the way to them, nothing else of the call's is left, and the error says DIR
+/// was left with entries the call did not place.
+#[test]
+fn a_failed_call_after_its_rename_removes_only_what_it_placed() {
+    let fx = fixture();
+    let theirs = |pool_dir: &Path, dir: &str| {
+        let (top, inner) = (
+            pool_dir.join(dir).join("theirs.txt"),
+            pool_dir.join(dir).join("src/theirs.txt"),
+        );
+        move || {
+            std::fs::write(top, b"theirs at the top\n").unwrap();
+            std::fs::write(inner, b"theirs inside\n").unwrap();
+        }
+    };
+    let expect = |before: &BTreeMap<String, Option<Vec<u8>>>, dir: &str| {
+        let mut expected = before.clone();
+        expected.insert(dir.to_owned(), None);
+        expected.insert(
+            format!("{dir}/theirs.txt"),
+            Some(b"theirs at the top\n".to_vec()),
+        );
+        expected.insert(format!("{dir}/src"), None);
+        expected.insert(
+            format!("{dir}/src/theirs.txt"),
+            Some(b"theirs inside\n".to_vec()),
+        );
+        expected
+    };
+
+    for empty_dir in [false, true] {
+        let pool_dir = fx.dir(&format!("placed-{empty_dir}"));
+        if empty_dir {
+            std::fs::create_dir(pool_dir.join("app")).unwrap();
+        }
+        let before = pool_entries(&pool_dir);
+        let racing =
+            Racing::meddling_after_rename(Dir::new(&pool_dir), 12, theirs(&pool_dir, "app"));
+        let (status, message) = failed(&run(
+            &racing,
+            &fx,
+            None,
+            FetchCommand::Clone,
+            &["acme/app", "app"],
+        ));
+        assert_eq!(status, 128, "{message}");
+        assert!(message.contains("pool-bytes"), "{message}");
+        assert!(
+            message.contains("'app' was left with entries this call did not place"),
+            "{message}"
+        );
+        assert_eq!(pool_entries(&pool_dir), expect(&before, "app"), "{message}");
+    }
+
+    // A worktree added before makes `worktrees/`, which a failed `worktree add` keeps, as git does.
+    let pool_dir = fx.dir("placed-worktree");
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["--bare", "acme/app", "app.git"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("app.git"),
+        FetchCommand::Worktree,
+        &["add", "../first", &fx.base],
+    ));
+    let before = pool_entries(&pool_dir);
+    let racing = Racing::meddling_after_rename(Dir::new(&pool_dir), 5, theirs(&pool_dir, "base"));
+    let (status, message) = failed(&run(
+        &racing,
+        &fx,
+        Some("app.git"),
+        FetchCommand::Worktree,
+        &["add", "../base", &fx.base],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(message.contains("pool-bytes"), "{message}");
+    assert!(
+        message.contains("'base' was left with entries this call did not place"),
+        "{message}"
+    );
+    assert_eq!(
+        pool_entries(&pool_dir),
+        expect(&before, "base"),
+        "{message}"
+    );
+}
+
+/// A file the call placed that another writer replaces after the rename is theirs now: a failed
+/// clone keeps it, with the directories on the way to it, and removes everything else it placed.
+#[test]
+fn a_failed_clone_keeps_a_placed_file_another_writer_replaced() {
+    let fx = fixture();
+    let pool_dir = fx.dir("placed-replaced");
+    let config = pool_dir.join("app/.git/config");
+    let racing = Racing::meddling_after_rename(Dir::new(&pool_dir), 12, move || {
+        std::fs::write(config, b"[core]\n\ttheirs = true\n").unwrap();
+    });
+    let (status, message) = failed(&run(
+        &racing,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(
+        message.contains("'app' was left with entries this call did not place"),
+        "{message}"
+    );
+    assert_eq!(
+        pool_entries(&pool_dir),
+        BTreeMap::from([
+            ("app".to_owned(), None),
+            ("app/.git".to_owned(), None),
+            (
+                "app/.git/config".to_owned(),
+                Some(b"[core]\n\ttheirs = true\n".to_vec())
+            ),
+        ]),
+        "{message}"
+    );
+}
+
+/// Changes one byte of the file at `path` and puts its modification time back, as another
+/// writer can within the same millisecond.
+/// Changes one byte of `path` and keeps its size and modification time, and keeps the bytes it
+/// wrote in `wrote` for the test to compare the file with afterwards.
+fn edit_keeping_size_and_time(path: &Path, wrote: &std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+    let last = bytes.len() - 2;
+    bytes[last] ^= 1;
+    std::fs::write(path, &bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    wrote.borrow_mut().push(bytes);
+}
+
+/// A pool with a bare clone `app.git` and one worktree added from it, for a second
+/// `worktree add` to fail in.
+fn pool_with_a_worktree(fx: &Fixture, name: &str) -> PathBuf {
+    let pool_dir = fx.dir(name);
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        fx,
+        None,
+        FetchCommand::Clone,
+        &["--bare", "acme/app", "app.git"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        fx,
+        Some("app.git"),
+        FetchCommand::Worktree,
+        &["add", "../first", &fx.base],
+    ));
+    pool_dir
+}
+
+/// After the rename another writer changes one byte of files the call placed, keeping each
+/// file's size and modification time. A failed clone or `worktree add` reads each placed file
+/// back before removing it, so it keeps these, with the directories on the way to them.
+#[test]
+fn a_failed_call_keeps_a_placed_file_another_writer_edited_at_the_same_size_and_time() {
+    let fx = fixture();
+    let pool_dir = fx.dir("placed-edited");
+    let config = pool_dir.join("app/.git/config");
+    let wrote = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let racing = Racing::meddling_after_rename(Dir::new(&pool_dir), 12, {
+        let (config, wrote) = (config.clone(), wrote.clone());
+        move || edit_keeping_size_and_time(&config, &wrote)
+    });
+    let (status, message) = failed(&run(
+        &racing,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(message.contains("pool-bytes"), "{message}");
+    assert!(
+        message.contains("'app' was left with entries this call did not place"),
+        "{message}"
+    );
+    assert_eq!(
+        pool_entries(&pool_dir),
+        BTreeMap::from([
+            ("app".to_owned(), None),
+            ("app/.git".to_owned(), None),
+            (
+                "app/.git/config".to_owned(),
+                Some(wrote.borrow()[0].clone())
+            ),
+        ]),
+        "{message}"
+    );
+
+    let pool_dir = pool_with_a_worktree(&fx, "placed-edited-worktree");
+    let before = pool_entries(&pool_dir);
+    let (dotgit, head) = (
+        pool_dir.join("base/.git"),
+        pool_dir.join("app.git/worktrees/base/HEAD"),
+    );
+    let wrote = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let racing = Racing::meddling_after_rename(Dir::new(&pool_dir), 5, {
+        let (dotgit, head, wrote) = (dotgit.clone(), head.clone(), wrote.clone());
+        move || {
+            edit_keeping_size_and_time(&dotgit, &wrote);
+            edit_keeping_size_and_time(&head, &wrote);
+        }
+    });
+    let (status, message) = failed(&run(
+        &racing,
+        &fx,
+        Some("app.git"),
+        FetchCommand::Worktree,
+        &["add", "../base", &fx.base],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(message.contains("pool-bytes"), "{message}");
+    for left in ["'base'", "'app.git/worktrees/base'"] {
+        assert!(
+            message.contains(&format!(
+                "{left} was left with entries this call did not place"
+            )),
+            "{message}"
+        );
+    }
+    let mut expected = before;
+    expected.insert("base".to_owned(), None);
+    expected.insert("base/.git".to_owned(), Some(wrote.borrow()[0].clone()));
+    expected.insert("app.git/worktrees/base".to_owned(), None);
+    expected.insert(
+        "app.git/worktrees/base/HEAD".to_owned(),
+        Some(wrote.borrow()[1].clone()),
+    );
+    assert_eq!(pool_entries(&pool_dir), expected, "{message}");
+}
+
+/// Writes the file at `path` again with the same bytes, a second later, as another writer
+/// that rewrites it unchanged.
+/// Rewrites `path` with the bytes it holds and a later modification time, and keeps those bytes
+/// in `wrote` for the test to compare the file with afterwards.
+fn rewrite_later(path: &Path, wrote: &std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>) {
+    let bytes = std::fs::read(path).unwrap();
+    let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+    std::fs::write(path, &bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified + std::time::Duration::from_secs(1))
+        .unwrap();
+    wrote.borrow_mut().push(bytes);
+}
+
+/// After the rename another writer rewrites files the call placed with the same bytes and a
+/// later modification time. A failed clone or `worktree add` takes a file as its own only while
+/// its size, time and bytes are what it placed, so it keeps these, with the directories on the
+/// way to them.
+#[test]
+fn a_failed_call_keeps_a_placed_file_another_writer_rewrote_later_with_the_same_bytes() {
+    let fx = fixture();
+    let pool_dir = fx.dir("placed-rewritten");
+    let (config, head) = (
+        pool_dir.join("app/.git/config"),
+        pool_dir.join("app/.git/HEAD"),
+    );
+    let wrote = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let racing = Racing::meddling_after_rename(Dir::new(&pool_dir), 12, {
+        let (config, head, wrote) = (config.clone(), head.clone(), wrote.clone());
+        move || {
+            rewrite_later(&config, &wrote);
+            rewrite_later(&head, &wrote);
+        }
+    });
+    let (status, message) = failed(&run(
+        &racing,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(message.contains("pool-bytes"), "{message}");
+    assert!(
+        message.contains("'app' was left with entries this call did not place"),
+        "{message}"
+    );
+    assert_eq!(
+        pool_entries(&pool_dir),
+        BTreeMap::from([
+            ("app".to_owned(), None),
+            ("app/.git".to_owned(), None),
+            ("app/.git/HEAD".to_owned(), Some(wrote.borrow()[1].clone())),
+            (
+                "app/.git/config".to_owned(),
+                Some(wrote.borrow()[0].clone())
+            ),
+        ]),
+        "{message}"
+    );
+
+    let pool_dir = pool_with_a_worktree(&fx, "placed-rewritten-worktree");
+    let before = pool_entries(&pool_dir);
+    let (dotgit, head) = (
+        pool_dir.join("base/.git"),
+        pool_dir.join("app.git/worktrees/base/HEAD"),
+    );
+    let wrote = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let racing = Racing::meddling_after_rename(Dir::new(&pool_dir), 5, {
+        let (dotgit, head, wrote) = (dotgit.clone(), head.clone(), wrote.clone());
+        move || {
+            rewrite_later(&dotgit, &wrote);
+            rewrite_later(&head, &wrote);
+        }
+    });
+    let (status, message) = failed(&run(
+        &racing,
+        &fx,
+        Some("app.git"),
+        FetchCommand::Worktree,
+        &["add", "../base", &fx.base],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(message.contains("pool-bytes"), "{message}");
+    for left in ["'base'", "'app.git/worktrees/base'"] {
+        assert!(
+            message.contains(&format!(
+                "{left} was left with entries this call did not place"
+            )),
+            "{message}"
+        );
+    }
+    let mut expected = before;
+    expected.insert("base".to_owned(), None);
+    expected.insert("base/.git".to_owned(), Some(wrote.borrow()[0].clone()));
+    expected.insert("app.git/worktrees/base".to_owned(), None);
+    expected.insert(
+        "app.git/worktrees/base/HEAD".to_owned(),
+        Some(wrote.borrow()[1].clone()),
+    );
+    assert_eq!(pool_entries(&pool_dir), expected, "{message}");
+}
+
+/// After the rename another writer moves the directory the call placed aside and puts a file
+/// at its path, which fails the call's next write there. A failed clone (DIR missing or empty before) or `worktree add` keeps that file,
+/// at DIR and at the worktree's entry under `worktrees/`, and the error says so.
+#[test]
+fn a_failed_call_keeps_a_file_another_writer_put_in_place_of_its_directory() {
+    let fx = fixture();
+    let swap = |root: PathBuf| {
+        move || {
+            let mut aside = root.clone().into_os_string();
+            aside.push(".aside");
+            std::fs::rename(&root, aside).unwrap();
+            std::fs::write(&root, b"theirs\n").unwrap();
+        }
+    };
+    for empty_dir in [false, true] {
+        let pool_dir = fx.dir(&format!("placed-swapped-{empty_dir}"));
+        if empty_dir {
+            std::fs::create_dir(pool_dir.join("app")).unwrap();
+        }
+        let racing =
+            Racing::meddling_after_rename(Dir::new(&pool_dir), 12, swap(pool_dir.join("app")));
+        let (status, message) = failed(&run(
+            &racing,
+            &fx,
+            None,
+            FetchCommand::Clone,
+            &["acme/app", "app"],
+        ));
+        assert_eq!(status, 128, "{message}");
+        assert!(
+            message.contains("'app' was left as it is: another writer put a file in place"),
+            "{message}"
+        );
+        assert_eq!(
+            std::fs::read(pool_dir.join("app")).unwrap(),
+            b"theirs\n",
+            "{message}"
+        );
+    }
+
+    let pool_dir = pool_with_a_worktree(&fx, "placed-swapped-worktree");
+    let (target, admin) = (
+        pool_dir.join("base"),
+        pool_dir.join("app.git/worktrees/base"),
+    );
+    let racing = Racing::meddling_after_rename(Dir::new(&pool_dir), 5, {
+        let (target, admin) = (swap(target.clone()), swap(admin.clone()));
+        move || {
+            target();
+            admin();
+        }
+    });
+    let (status, message) = failed(&run(
+        &racing,
+        &fx,
+        Some("app.git"),
+        FetchCommand::Worktree,
+        &["add", "../base", &fx.base],
+    ));
+    assert_eq!(status, 128, "{message}");
+    for (left, path) in [("'base'", &target), ("'app.git/worktrees/base'", &admin)] {
+        assert!(
+            message.contains(&format!(
+                "{left} was left as it is: another writer put a file in place"
+            )),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"theirs\n", "{message}");
+    }
+}
+
+/// A server repository with 65 files at `base`, 60 of them under `pkg/`. `head` turns a file
+/// into a directory and a directory into a file, renames, removes, adds and modifies a file;
+/// `r3` rewrites every file under `pkg/` at the same size.
+fn wide() -> Fixture {
+    let tmp = TempDir::new("wide");
+    let work = tmp.0.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    ok(&work, &["init", "-q", "-b", "main"]);
+    for module in 0..6 {
+        for file in 0..10 {
+            write(
+                &work.join(format!("pkg/m{module}/f{file}.txt")),
+                format!("module {module} file {file}\n").as_bytes(),
+            );
+        }
+    }
+    write(&work.join("kind"), b"a file\n");
+    write(&work.join("tree/leaf.txt"), b"a leaf\n");
+    write(&work.join("docs/old.md"), b"# docs\n");
+    write(&work.join("drop.txt"), b"dropped in head\n");
+    write(&work.join("keep.txt"), b"kept\n");
+    let base = commit_all(&work, "base", 1_700_001_000);
+    std::fs::remove_file(work.join("kind")).unwrap();
+    write(&work.join("kind/inner.txt"), b"now a directory\n");
+    std::fs::remove_dir_all(work.join("tree")).unwrap();
+    write(&work.join("tree"), b"now a file\n");
+    std::fs::rename(work.join("docs/old.md"), work.join("docs/new.md")).unwrap();
+    std::fs::remove_file(work.join("drop.txt")).unwrap();
+    write(&work.join("add.txt"), b"added\n");
+    write(&work.join("fresh/child.txt"), b"in a new directory\n");
+    write(&work.join("pkg/m0/f0.txt"), b"changed\n");
+    let head = commit_all(&work, "head", 1_700_002_000);
+    for module in 0..6 {
+        for file in 0..10 {
+            write(
+                &work.join(format!("pkg/m{module}/f{file}.txt")),
+                format!("MODULE {module} FILE {file}\n").as_bytes(),
+            );
+        }
+    }
+    let r3 = commit_all(&work, "round three", 1_700_003_000);
+    let srv = tmp.0.join("srv/acme/wide.git");
+    std::fs::create_dir_all(srv.parent().unwrap()).unwrap();
+    ok(
+        &tmp.0,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            "--no-local",
+            work.to_str().unwrap(),
+            srv.to_str().unwrap(),
+        ],
+    );
+    ok(
+        &srv,
+        &["config", "uploadpack.allowReachableSHA1InWant", "true"],
+    );
+    ok(&srv, &["update-ref", "refs/heads/main", &base]);
+    ok(&srv, &["update-ref", "refs/heads/next", &r3]);
+    let server = serve(tmp.0.join("srv"));
+    Fixture {
+        tmp,
+        server,
+        base,
+        head,
+        r3,
+    }
+}
+
+/// A pool that logs the paths it publishes and commits and counts its calls, each one host
+/// call to the workspace. `fail_commit` refuses that commit, counted from 1.
+struct Counting {
+    dir: Dir,
+    calls: std::cell::Cell<u64>,
+    published: std::cell::RefCell<Vec<String>>,
+    committed: std::cell::RefCell<Vec<String>>,
+    fail_commit: Option<usize>,
+}
+
+impl Counting {
+    fn new(dir: Dir) -> Self {
+        Self {
+            dir,
+            calls: std::cell::Cell::new(0),
+            published: std::cell::RefCell::new(Vec::new()),
+            committed: std::cell::RefCell::new(Vec::new()),
+            fail_commit: None,
+        }
+    }
+
+    fn failing_at(dir: Dir, commit: usize) -> Self {
+        Self {
+            fail_commit: Some(commit),
+            ..Self::new(dir)
+        }
+    }
+
+    fn call(&self) {
+        self.calls.set(self.calls.get() + 1);
+    }
+
+    /// The calls made, and the paths published and committed, since the last time.
+    fn take(&self) -> (u64, Vec<String>, Vec<String>) {
+        (
+            self.calls.replace(0),
+            self.published.take(),
+            self.committed.take(),
+        )
+    }
+}
+
+impl Pool for Counting {
+    type File = <Dir as Pool>::File;
+    type Staged = (String, <Dir as Pool>::Staged);
+    fn open(&self, path: &str) -> Result<Self::File, StorageError> {
+        self.call();
+        self.dir.open(path)
+    }
+    fn size(&self, file: &Self::File) -> Result<u64, StorageError> {
+        self.call();
+        self.dir.size(file)
+    }
+    fn read_at(&self, file: &Self::File, offset: u64, max: u32) -> Result<Vec<u8>, StorageError> {
+        self.call();
+        self.dir.read_at(file, offset, max)
+    }
+    fn stat(&self, path: &str) -> Result<Option<EntryStat>, StorageError> {
+        self.call();
+        self.dir.stat(path)
+    }
+    fn list(&self, dir: &str, cursor: Option<&str>) -> Result<Listing, StorageError> {
+        self.call();
+        self.dir.list(dir, cursor)
+    }
+    fn stage(&self, path: &str) -> Result<Self::Staged, StorageError> {
+        self.call();
+        self.dir.stage(path).map(|staged| (path.to_owned(), staged))
+    }
+    fn write_at(
+        &self,
+        (_, staged): &Self::Staged,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        self.call();
+        self.dir.write_at(staged, offset, bytes)
+    }
+    fn publish(&self, (path, staged): Self::Staged) -> Result<(), StorageError> {
+        self.call();
+        self.published.borrow_mut().push(path);
+        self.dir.publish(staged)
+    }
+    fn commit(&self, (path, staged): Self::Staged) -> Result<(), StorageError> {
+        self.call();
+        let mut committed = self.committed.borrow_mut();
+        if self.fail_commit == Some(committed.len() + 1) {
+            self.dir.discard(staged);
+            return Err(StorageError {
+                path,
+                failure: Failure::Io,
+            });
+        }
+        committed.push(path);
+        self.dir.commit(staged)
+    }
+    fn discard(&self, (_, staged): Self::Staged) {
+        self.call();
+        self.dir.discard(staged);
+    }
+    fn create_directory(&self, path: &str) -> Result<(), StorageError> {
+        self.call();
+        self.dir.create_directory(path)
+    }
+    fn remove(&self, path: &str) -> Result<(), StorageError> {
+        self.call();
+        self.dir.remove(path)
+    }
+    fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
+        self.call();
+        self.dir.rename(from, to)
+    }
+    fn usage(&self) -> PoolUsage {
+        self.call();
+        self.dir.usage()
+    }
+}
+
+impl Ends for Counting {
+    fn finish(&self, succeeded: bool) {
+        Ends::finish(&self.dir, succeeded);
+    }
+}
+
+/// `paths` under `dir`, sorted, then `index`: what a checkout commits.
+fn checkout_commits<'a>(
+    dir: &str,
+    paths: impl Iterator<Item = &'a String>,
+    index: &str,
+) -> Vec<String> {
+    let mut out: Vec<String> = paths.map(|path| format!("{dir}/{path}")).collect();
+    out.sort();
+    out.push(index.to_owned());
+    out
+}
+
+fn sorted_but_last(mut paths: Vec<String>) -> Vec<String> {
+    let last = paths.pop();
+    paths.sort();
+    paths.extend(last);
+    paths
+}
+
+/// Clone, `checkout REV` and `worktree add` commit each worktree file and then the index, and
+/// publish nothing in the worktree; the git metadata the call reads back is still published.
+/// Each tree matches `git archive`, and native git reads it as clean.
+#[test]
+fn a_checkout_commits_its_files_and_index_and_publishes_only_git_metadata() {
+    let fx = wide();
+    let srv = fx.tmp.0.join("srv/acme/wide.git");
+    let scratch = fx.dir("scratch");
+    let pool_dir = fx.dir("pool");
+    let pool = Counting::new(Dir::new(&pool_dir));
+    let clean = |dir: &Path| ok(dir, &["status", "--porcelain"]);
+
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/wide", "wide"],
+    ));
+    let (calls, published, committed) = pool.take();
+    let base = archive(&srv, &fx.base, &scratch.join("base"));
+    assert!(base.len() >= 50, "{}", base.len());
+    assert_eq!(
+        sorted_but_last(committed.clone()),
+        checkout_commits("wide", base.keys(), "wide/.git/index")
+    );
+    let metadata: Vec<&str> = published
+        .iter()
+        .map(|path| {
+            path.strip_prefix("wide.incomplete/.git/")
+                .unwrap_or_else(|| panic!("a publish outside the git directory: {path}"))
+        })
+        .collect();
+    for name in [
+        "config",
+        "HEAD",
+        "shallow",
+        "refs/heads/main",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/HEAD",
+    ] {
+        assert!(metadata.contains(&name), "{name}: {metadata:?}");
+    }
+    for suffix in [".pack", ".idx"] {
+        assert!(
+            metadata
+                .iter()
+                .any(|name| name.starts_with("objects/pack/") && name.ends_with(suffix)),
+            "{suffix}: {metadata:?}"
+        );
+    }
+    let wide = pool_dir.join("wide");
+    assert_eq!(files(&wide, &[".git"]), base);
+    assert_eq!(clean(&wide), "");
+    println!(
+        "clone: {calls} workspace calls, {} publishes, {} commits",
+        published.len(),
+        committed.len()
+    );
+
+    succeeded(&run(
+        &pool,
+        &fx,
+        Some("wide"),
+        FetchCommand::Fetch,
+        &["origin", &fx.head],
+    ));
+    // A file the checkout would remove the directory `tree` from under is local work.
+    write(&wide.join("tree/mine.txt"), b"mine\n");
+    let (status, message) = failed(&run(
+        &pool,
+        &fx,
+        Some("wide"),
+        FetchCommand::Checkout,
+        &[&fx.head],
+    ));
+    assert_eq!(status, 1, "{message}");
+    assert!(
+        message
+            .contains("untracked working tree files would be overwritten by checkout:\n\ttree\n"),
+        "{message}"
+    );
+    let mut with_mine = base.clone();
+    with_mine.insert("tree/mine.txt".to_owned(), b"mine\n".to_vec());
+    assert_eq!(files(&wide, &[".git"]), with_mine);
+    std::fs::remove_file(wide.join("tree/mine.txt")).unwrap();
+    pool.take();
+    succeeded(&run(
+        &pool,
+        &fx,
+        Some("wide"),
+        FetchCommand::Checkout,
+        &[&fx.head],
+    ));
+    let (calls, published, committed) = pool.take();
+    let head = archive(&srv, &fx.head, &scratch.join("head"));
+    let changed = head
+        .iter()
+        .filter(|(path, bytes)| base.get(*path) != Some(*bytes))
+        .map(|(path, _)| path);
+    assert_eq!(
+        sorted_but_last(committed.clone()),
+        checkout_commits("wide", changed, "wide/.git/index")
+    );
+    assert_eq!(published, ["wide/.git/HEAD"]);
+    assert_eq!(files(&wide, &[".git"]), head);
+    assert!(wide.join("kind").is_dir() && wide.join("tree").is_file());
+    assert_eq!(clean(&wide), "");
+    println!(
+        "checkout REV: {calls} workspace calls, {} publishes, {} commits",
+        published.len(),
+        committed.len()
+    );
+
+    succeeded(&run(
+        &pool,
+        &fx,
+        Some("wide"),
+        FetchCommand::Worktree,
+        &["add", "../wt", &fx.base],
+    ));
+    let (calls, mut published, committed) = pool.take();
+    assert_eq!(
+        sorted_but_last(committed.clone()),
+        checkout_commits("wt", base.keys(), "wide/.git/worktrees/wt/index")
+    );
+    published.sort();
+    assert_eq!(
+        published,
+        [
+            "wide/.git/worktrees/wt/HEAD",
+            "wide/.git/worktrees/wt/commondir",
+            "wide/.git/worktrees/wt/gitdir",
+            "wt.incomplete/.git",
+        ]
+    );
+    let wt = pool_dir.join("wt");
+    assert_eq!(files(&wt, &[".git"]), base);
+    assert_eq!(clean(&wt), "");
+    assert!(!pool_dir.join("wt.incomplete").exists());
+    println!(
+        "worktree add: {calls} workspace calls, {} publishes, {} commits",
+        published.len(),
+        committed.len()
+    );
+}
+
+/// A commit refused part-way through a checkout publishes none of its files: a fresh clone or
+/// worktree leaves nothing at its destination, or the empty directory it found there; an
+/// existing tree keeps its old files, less the paths that left the tree, and its old index.
+#[test]
+fn a_checkout_that_fails_part_way_publishes_none_of_its_files() {
+    let fx = wide();
+    for empty_dir in [false, true] {
+        let pool_dir = fx.dir(&format!("clone-{empty_dir}"));
+        if empty_dir {
+            std::fs::create_dir(pool_dir.join("wide")).unwrap();
+        }
+        let pool = Counting::failing_at(Dir::new(&pool_dir), 30);
+        let (status, message) = failed(&run(
+            &pool,
+            &fx,
+            None,
+            FetchCommand::Clone,
+            &["acme/wide", "wide"],
+        ));
+        assert_eq!(status, 128, "{message}");
+        assert!(!message.contains("was left"), "{message}");
+        assert_eq!(pool.take().2.len(), 29, "{message}");
+        let left: Vec<String> = std::fs::read_dir(&pool_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        if empty_dir {
+            assert_eq!(left, ["wide"], "{message}");
+            assert_eq!(
+                std::fs::read_dir(pool_dir.join("wide")).unwrap().count(),
+                0,
+                "{message}"
+            );
+        } else {
+            assert!(left.is_empty(), "{left:?}: {message}");
+        }
+    }
+
+    let pool_dir = fx.dir("existing");
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/wide", "wide"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("wide"),
+        FetchCommand::Fetch,
+        &["origin", &fx.head],
+    ));
+    let wide = pool_dir.join("wide");
+    let before = files(&wide, &[".git"]);
+    let head_before = std::fs::read(wide.join(".git/HEAD")).unwrap();
+    let index_before = std::fs::read(wide.join(".git/index")).unwrap();
+    let pool = Counting::failing_at(Dir::new(&pool_dir), 3);
+    let (status, message) = failed(&run(
+        &pool,
+        &fx,
+        Some("wide"),
+        FetchCommand::Checkout,
+        &[&fx.head],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(message.contains("'wide' is incomplete"), "{message}");
+    assert_eq!(pool.take().2.len(), 2, "{message}");
+    let mut expected = before;
+    for gone in ["kind", "tree/leaf.txt", "docs/old.md", "drop.txt"] {
+        expected.remove(gone);
+    }
+    assert_eq!(files(&wide, &[".git"]), expected, "{message}");
+    assert_eq!(
+        std::fs::read(wide.join(".git/index")).unwrap(),
+        index_before,
+        "{message}"
+    );
+    assert_eq!(std::fs::read(wide.join(".git/HEAD")).unwrap(), head_before);
+
+    let (status, message) = failed(&run(
+        &Counting::failing_at(Dir::new(&pool_dir), 30),
+        &fx,
+        Some("wide"),
+        FetchCommand::Worktree,
+        &["add", "../wt", &fx.base],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(!message.contains("was left"), "{message}");
+    for left in ["wt", "wt.incomplete", "wide/.git/worktrees/wt"] {
+        assert!(!pool_dir.join(left).exists(), "{left}: {message}");
+    }
+}
+
+/// A checkout that rewrites files keeps each old file until the call ends, beside its new copy,
+/// and moves HEAD while they are held. Its up-front check counts all three: one byte short is
+/// refused before anything is removed, and exactly enough succeeds, detached or on a branch.
+#[test]
+fn a_rewriting_checkout_is_refused_up_front_when_old_and_new_copies_do_not_fit() {
+    let fx = wide();
+    let pool_dir = fx.dir("pool");
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/wide", "wide"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("wide"),
+        FetchCommand::Fetch,
+        &["origin", &fx.r3],
+    ));
+    let srv = fx.tmp.0.join("srv/acme/wide.git");
+    for (rev, head) in [
+        (fx.r3.as_str(), format!("{}\n", fx.r3)),
+        ("main", "ref: refs/heads/main\n".to_owned()),
+    ] {
+        let before = files(&pool_dir, &[]);
+        let used = Dir::new(&pool_dir).usage().used_bytes;
+        let quota = |headroom: u64| {
+            Dir::with_quota(
+                &pool_dir,
+                Quota {
+                    max_bytes: used + headroom,
+                    ..Quota::DEFAULT
+                },
+            )
+        };
+        let (_, message) = failed(&run(
+            &quota(0),
+            &fx,
+            Some("wide"),
+            FetchCommand::Checkout,
+            &[rev],
+        ));
+        let needs: u64 = message
+            .split(" needs ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|bytes| bytes.parse().ok())
+            .unwrap_or_else(|| panic!("{message}"));
+        assert_eq!(files(&pool_dir, &[]), before, "{rev}: {message}");
+        let (status, message) = failed(&run(
+            &quota(needs - 1),
+            &fx,
+            Some("wide"),
+            FetchCommand::Checkout,
+            &[rev],
+        ));
+        assert_eq!(status, 128, "{rev}: {message}");
+        assert!(
+            message.contains("1 short; nothing was written"),
+            "{rev}: {message}"
+        );
+        assert_eq!(files(&pool_dir, &[]), before, "{rev}");
+        succeeded(&run(
+            &quota(needs),
+            &fx,
+            Some("wide"),
+            FetchCommand::Checkout,
+            &[rev],
+        ));
+        let wide = pool_dir.join("wide");
+        assert_eq!(
+            files(&wide, &[".git"]),
+            archive(&srv, rev, &fx.dir(&format!("archive-{}", &rev[..4]))),
+            "{rev}"
+        );
+        assert_eq!(
+            std::fs::read(wide.join(".git/HEAD")).unwrap(),
+            head.as_bytes()
+        );
+    }
+}
+
+/// A file the checkout does not remove, where it needs a directory, refuses the checkout before
+/// anything is removed: an untracked one, full or path-limited, and a tracked one in a
+/// path-limited checkout. The tree, its index and HEAD stay as they were.
+#[test]
+fn a_file_left_where_a_directory_goes_refuses_the_checkout_before_any_write() {
+    let fx = wide();
+    let pool_dir = fx.dir("pool");
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/wide", "wide"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("wide"),
+        FetchCommand::Fetch,
+        &["origin", &fx.head],
+    ));
+    let wide = pool_dir.join("wide");
+    write(&wide.join("fresh"), b"untracked\n");
+    let before = files(&pool_dir, &[]);
+    assert!(before.contains_key("wide/.git/index") && before.contains_key("wide/drop.txt"));
+    for args in [
+        vec![fx.head.as_str()],
+        vec![fx.head.as_str(), "--", "fresh"],
+    ] {
+        let (status, message) = failed(&run(
+            &Dir::new(&pool_dir),
+            &fx,
+            Some("wide"),
+            FetchCommand::Checkout,
+            &args,
+        ));
+        assert_eq!(status, 1, "{args:?}: {message}");
+        assert!(
+            message.contains(
+                "untracked working tree files would be overwritten by checkout:\n\tfresh\n"
+            ),
+            "{args:?}: {message}"
+        );
+        assert_eq!(files(&pool_dir, &[]), before, "{args:?}: {message}");
+    }
+    // A path-limited checkout removes nothing, so a tracked file where it needs a directory
+    // refuses it too.
+    let (status, message) = failed(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("wide"),
+        FetchCommand::Checkout,
+        &[&fx.head, "--", "kind"],
+    ));
+    assert_eq!(status, 1, "{message}");
+    assert!(
+        message.contains("would replace the tracked files kind with directories"),
+        "{message}"
+    );
+    assert_eq!(files(&pool_dir, &[]), before, "{message}");
+}
+
+/// A full checkout that would replace or remove a staged change, an index entry that differs
+/// from `HEAD`, refuses before any write, though the file matches the index: an edit where a
+/// file becomes a directory, an edit and an addition under a directory that becomes a file, an
+/// edit to a file the revision changes and one to a file it keeps. A worktree added with
+/// `--no-checkout` has no index and nothing staged, so a path-limited and then a full checkout
+/// both succeed there.
+#[test]
+fn a_full_checkout_refuses_to_replace_or_remove_a_staged_change() {
+    let fx = wide();
+    for (case, path, bytes) in [
+        ("file-to-dir", "kind", &b"staged edit\n"[..]),
+        ("dir-to-file-edit", "tree/leaf.txt", b"staged edit\n"),
+        ("dir-to-file-add", "tree/my-notes.txt", b"staged notes\n"),
+        ("changed", "pkg/m0/f0.txt", b"staged edit\n"),
+        ("kept", "keep.txt", b"staged edit\n"),
+    ] {
+        let pool_dir = fx.dir(case);
+        succeeded(&run(
+            &Dir::new(&pool_dir),
+            &fx,
+            None,
+            FetchCommand::Clone,
+            &["acme/wide", "wide"],
+        ));
+        succeeded(&run(
+            &Dir::new(&pool_dir),
+            &fx,
+            Some("wide"),
+            FetchCommand::Fetch,
+            &["origin", &fx.head],
+        ));
+        let wide = pool_dir.join("wide");
+        write(&wide.join(path), bytes);
+        ok(&wide, &["add", path]);
+        let staged = ok(&wide, &["ls-files", "-s", "--", path]);
+        assert!(!staged.is_empty(), "{case}");
+        let before = files(&pool_dir, &[]);
+        let (status, message) = failed(&run(
+            &Dir::new(&pool_dir),
+            &fx,
+            Some("wide"),
+            FetchCommand::Checkout,
+            &[&fx.head],
+        ));
+        assert_eq!(status, 1, "{case}: {message}");
+        assert!(
+            message.contains(&format!(
+                "Your local changes to the following files would be overwritten by checkout:\n\t{path}\n"
+            )),
+            "{case}: {message}"
+        );
+        assert_eq!(std::fs::read(wide.join(path)).unwrap(), bytes, "{case}");
+        assert_eq!(ok(&wide, &["ls-files", "-s", "--", path]), staged, "{case}");
+        assert_eq!(files(&pool_dir, &[]), before, "{case}: {message}");
+    }
+
+    // A staged mode change alone, with the file as the index has it, is a staged change too.
+    let pool_dir = wide_clone(&fx, "mode-only");
+    let wide = pool_dir.join("wide");
+    ok(&wide, &["update-index", "--chmod=+x", "keep.txt"]);
+    let staged = ok(&wide, &["ls-files", "-s", "--", "keep.txt"]);
+    assert!(staged.starts_with("100755 "), "{staged}");
+    let before = files(&pool_dir, &[]);
+    let (status, message) = failed(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("wide"),
+        FetchCommand::Checkout,
+        &[&fx.head],
+    ));
+    assert_eq!(status, 1, "{message}");
+    assert!(
+        message.contains(
+            "Your local changes to the following files would be overwritten by checkout:\n\tkeep.txt\n"
+        ),
+        "{message}"
+    );
+    assert_eq!(ok(&wide, &["ls-files", "-s", "--", "keep.txt"]), staged);
+    assert_eq!(files(&pool_dir, &[]), before, "{message}");
+
+    let pool_dir = fx.dir("no-checkout");
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/wide", "wide"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("wide"),
+        FetchCommand::Fetch,
+        &["origin", &fx.head],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("wide"),
+        FetchCommand::Worktree,
+        &["add", "--no-checkout", "../part", &fx.base],
+    ));
+    let part = pool_dir.join("part");
+    assert!(files(&part, &[".git"]).is_empty());
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("part"),
+        FetchCommand::Checkout,
+        &[&fx.base, "--", "keep.txt", "pkg/m0"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("part"),
+        FetchCommand::Checkout,
+        &[&fx.head],
+    ));
+    assert_eq!(
+        files(&part, &[".git"]),
+        archive(
+            &fx.tmp.0.join("srv/acme/wide.git"),
+            &fx.head,
+            &fx.tmp.0.join("archive")
+        ),
+    );
+}
+
+/// A pool holding a clone of the `wide()` fixture at `wide`, with `head` fetched into it.
+fn wide_clone(fx: &Fixture, name: &str) -> PathBuf {
+    let pool_dir = fx.dir(name);
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/wide", "wide"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        fx,
+        Some("wide"),
+        FetchCommand::Fetch,
+        &["origin", &fx.head],
+    ));
+    pool_dir
+}
+
+/// A checkout that fails part-way keeps the index it found, staged changes to paths it does
+/// not name included, so git still holds them.
+#[test]
+fn a_failed_checkout_keeps_the_index() {
+    let fx = wide();
+    let pool_dir = wide_clone(&fx, "failed-keeps-index");
+    let wide = pool_dir.join("wide");
+    write(&wide.join("keep.txt"), b"staged edit\n");
+    ok(&wide, &["add", "keep.txt"]);
+    ok(&wide, &["update-index", "--chmod=+x", "keep.txt"]);
+    write(&wide.join("keep.txt"), b"edited again\n");
+    let staged = ok(&wide, &["ls-files", "-s", "--", "keep.txt"]);
+    assert!(staged.starts_with("100755 "), "{staged}");
+    let (status, message) = failed(&run(
+        &Counting::failing_at(Dir::new(&pool_dir), 1),
+        &fx,
+        Some("wide"),
+        FetchCommand::Checkout,
+        &[&fx.head, "--", "pkg/m0/f0.txt"],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(message.contains("'wide' is incomplete"), "{message}");
+    assert_eq!(
+        ok(&wide, &["ls-files", "-s", "--", "keep.txt"]),
+        staged,
+        "{message}"
+    );
+    assert_eq!(
+        std::fs::read(wide.join("keep.txt")).unwrap(),
+        b"edited again\n"
+    );
+}
+
+/// An index with a path at merge stages 1 to 3 is refused by a full and a path-limited
+/// checkout with native git's message, before any write, and keeps its three stages.
+#[test]
+fn a_checkout_refuses_an_unmerged_index() {
+    let fx = wide();
+    let pool_dir = wide_clone(&fx, "unmerged");
+    let wide = pool_dir.join("wide");
+    let path = "pkg/m0/f0.txt";
+    let ident = ["-c", "user.name=A", "-c", "user.email=a@example.com"];
+    ok(&wide, &["checkout", &fx.head, "--", path]);
+    ok(&wide, &[&ident[..], &["stash", "-q"]].concat());
+    write(&wide.join(path), b"staged edit\n");
+    ok(&wide, &["add", path]);
+    let (_, stderr, status) = native(&wide, &[&ident[..], &["stash", "apply"]].concat());
+    assert_eq!(status, 1, "{}", String::from_utf8_lossy(&stderr));
+    ok(&wide, &["checkout", "--theirs", path]);
+    let stages = ok(&wide, &["ls-files", "-s"]);
+    for stage in 1..=3 {
+        assert!(
+            stages.contains(&format!(" {stage}\t{path}")),
+            "{stage}: {stages}"
+        );
+    }
+    let (_, stderr, status) = native(&wide, &["checkout", &fx.head]);
+    let native_message = String::from_utf8_lossy(&stderr).into_owned();
+    assert_eq!(status, 1, "{native_message}");
+    assert!(
+        native_message.contains("error: you need to resolve your current index first"),
+        "{native_message}"
+    );
+    for args in [
+        vec![fx.head.as_str()],
+        vec![fx.head.as_str(), "--", "add.txt"],
+    ] {
+        let before = files(&pool_dir, &[]);
+        let (status, message) = failed(&run(
+            &Dir::new(&pool_dir),
+            &fx,
+            Some("wide"),
+            FetchCommand::Checkout,
+            &args,
+        ));
+        assert_eq!(status, 1, "{args:?}: {message}");
+        assert!(
+            message.contains("error: you need to resolve your current index first"),
+            "{args:?}: {message}"
+        );
+        assert_eq!(files(&pool_dir, &[]), before, "{args:?}: {message}");
+        assert_eq!(ok(&wide, &["ls-files", "-s"]), stages, "{args:?}");
+    }
+}
+
+/// A split index (`core.splitIndex`) keeps its entries in a shared index the provider does
+/// not read, so a full and a path-limited checkout refuse it, naming its `link` extension,
+/// before any write, and the staged file stays in it.
+#[test]
+fn a_checkout_refuses_a_split_index() {
+    let fx = wide();
+    let pool_dir = wide_clone(&fx, "split");
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("wide"),
+        FetchCommand::Worktree,
+        &["add", "--no-checkout", "../part", &fx.base],
+    ));
+    let part = pool_dir.join("part");
+    write(&part.join("my-notes.txt"), b"staged notes\n");
+    ok(
+        &part,
+        &["-c", "core.splitIndex=true", "add", "my-notes.txt"],
+    );
+    write(&part.join("my-notes.txt"), b"edited again\n");
+    let staged = ok(&part, &["ls-files", "-s"]);
+    assert!(staged.contains("\tmy-notes.txt"), "{staged}");
+    for args in [
+        vec![fx.head.as_str()],
+        vec![fx.head.as_str(), "--", "keep.txt"],
+    ] {
+        let before = files(&pool_dir, &[]);
+        let (status, message) = failed(&run(
+            &Dir::new(&pool_dir),
+            &fx,
+            Some("part"),
+            FetchCommand::Checkout,
+            &args,
+        ));
+        assert_eq!(status, 128, "{args:?}: {message}");
+        assert!(message.contains("link"), "{args:?}: {message}");
+        assert_eq!(files(&pool_dir, &[]), before, "{args:?}: {message}");
+        assert_eq!(ok(&part, &["ls-files", "-s"]), staged, "{args:?}");
     }
 }
 
@@ -1333,6 +2725,265 @@ fn a_checkout_keeps_local_work_where_a_submodule_was() {
         archive(&srv, &fx.base, &fx.tmp.0.join("archive-base")),
         files(&pool_dir.join("w"), &[".git"])
     );
+}
+
+/// A git object made by `git ARGS` in `repo` with `input` on stdin, by a fixed author.
+fn make_object(repo: &Path, args: &[&str], input: &str) -> String {
+    let mut child = git_env(Command::new("git").arg("-C").arg(repo).args(args))
+        .env("GIT_AUTHOR_NAME", "A")
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", "A")
+        .env("GIT_COMMITTER_EMAIL", "a@example.com")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// The count a quota refusal says the checkout `needs`, in `unit`.
+fn needs(message: &str, unit: &str) -> u64 {
+    let count = message
+        .split(" needs ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("{message}"));
+    assert!(
+        message.contains(&format!(" needs {count} {unit};")),
+        "{message}"
+    );
+    count
+}
+
+/// A tracked file the checkout removes, under a directory replaced locally by a file, refuses
+/// the checkout before anything is removed, naming that file as untracked work in the way.
+#[test]
+fn a_file_where_a_removed_path_has_its_directory_refuses_the_checkout_before_any_write() {
+    let fx = fixture();
+    let pool_dir = fx.dir("pool");
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("app"),
+        FetchCommand::Fetch,
+        &["origin", &fx.head],
+    ));
+    let app = pool_dir.join("app");
+    std::fs::remove_dir_all(app.join("gone")).unwrap();
+    std::fs::write(app.join("gone"), b"local work\n").unwrap();
+    let before = files(&pool_dir, &[]);
+    assert!(before.contains_key("app/.git/index") && before.contains_key("app/gone.txt"));
+    let (status, message) = failed(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("app"),
+        FetchCommand::Checkout,
+        &[&fx.head],
+    ));
+    assert_eq!(status, 1, "{message}");
+    assert!(
+        message
+            .contains("untracked working tree files would be overwritten by checkout:\n\tgone\n"),
+        "{message}"
+    );
+    assert_eq!(files(&pool_dir, &[]), before, "{message}");
+}
+
+/// A submodule the checkout removes, under a directory replaced locally by a file, refuses the
+/// checkout before anything is removed, naming that file as untracked work in the way.
+#[test]
+fn a_file_where_a_removed_submodule_has_its_directory_refuses_the_checkout_before_any_write() {
+    let fx = fixture();
+    let srv = fx.tmp.0.join("srv/acme/app.git");
+    let listing = ok(&srv, &["ls-tree", &fx.base]);
+    let mods = make_object(
+        &srv,
+        &["mktree"],
+        &format!("160000 commit {}\tsub\n", fx.base),
+    );
+    let tree = make_object(
+        &srv,
+        &["mktree"],
+        &format!("{listing}\n040000 tree {mods}\tmods\n"),
+    );
+    let with_mods = make_object(
+        &srv,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &fx.base,
+            "-m",
+            "a nested submodule",
+        ],
+        "",
+    );
+    ok(&srv, &["update-ref", "refs/heads/with-mods", &with_mods]);
+
+    let pool_dir = fx.dir("pool");
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("app"),
+        FetchCommand::Fetch,
+        &["origin", &with_mods],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("app"),
+        FetchCommand::Checkout,
+        &[&with_mods],
+    ));
+    let app = pool_dir.join("app");
+    assert!(app.join("mods/sub").is_dir());
+    std::fs::remove_dir_all(app.join("mods")).unwrap();
+    std::fs::write(app.join("mods"), b"local work\n").unwrap();
+    let before = files(&pool_dir, &[]);
+    assert!(before.contains_key("app/.git/index") && before.contains_key("app/gone.txt"));
+    let (status, message) = failed(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("app"),
+        FetchCommand::Checkout,
+        &[&fx.base],
+    ));
+    assert_eq!(status, 1, "{message}");
+    assert!(
+        message
+            .contains("untracked working tree files would be overwritten by checkout:\n\tmods\n"),
+        "{message}"
+    );
+    assert_eq!(files(&pool_dir, &[]), before, "{message}");
+}
+
+/// A tracked file already deleted locally frees neither bytes nor an entry when the checkout
+/// removes it, so the quota check counts neither, and exactly the room it asks for is enough.
+#[test]
+fn a_tracked_file_already_gone_is_not_counted_as_room_a_checkout_frees() {
+    let fx = wide();
+    let pool_dir = fx.dir("pool");
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/wide", "wide"],
+    ));
+    succeeded(&run(
+        &Dir::new(&pool_dir),
+        &fx,
+        Some("wide"),
+        FetchCommand::Fetch,
+        &["origin", &fx.r3],
+    ));
+    let wide = pool_dir.join("wide");
+    // What the checkout asks for, by bytes and then by entries, with nothing to spare.
+    let refused = || {
+        let usage = Dir::new(&pool_dir).usage();
+        let before = files(&pool_dir, &[]);
+        let mut asked = Vec::new();
+        for (quota, unit) in [
+            (
+                Quota {
+                    max_bytes: usage.used_bytes,
+                    ..Quota::DEFAULT
+                },
+                "bytes",
+            ),
+            (
+                Quota {
+                    max_files: usage.files,
+                    ..Quota::DEFAULT
+                },
+                "entries",
+            ),
+        ] {
+            let (status, message) = failed(&run(
+                &Dir::with_quota(&pool_dir, quota),
+                &fx,
+                Some("wide"),
+                FetchCommand::Checkout,
+                &[&fx.r3],
+            ));
+            assert_eq!(status, 128, "{message}");
+            assert!(message.contains("nothing was written"), "{message}");
+            assert_eq!(files(&pool_dir, &[]), before, "{message}");
+            asked.push(needs(&message, unit));
+        }
+        (asked[0], asked[1])
+    };
+    let (bytes, entries) = refused();
+    let dropped = std::fs::read(wide.join("drop.txt")).unwrap();
+    std::fs::remove_file(wide.join("drop.txt")).unwrap();
+    let (bytes_gone, entries_gone) = refused();
+    assert_eq!(bytes_gone, bytes + dropped.len() as u64);
+    assert_eq!(entries_gone, entries + 1);
+
+    let used = Dir::new(&pool_dir).usage().used_bytes;
+    let quota = |headroom: u64| {
+        Dir::with_quota(
+            &pool_dir,
+            Quota {
+                max_bytes: used + headroom,
+                ..Quota::DEFAULT
+            },
+        )
+    };
+    let before = files(&pool_dir, &[]);
+    let (status, message) = failed(&run(
+        &quota(bytes_gone - 1),
+        &fx,
+        Some("wide"),
+        FetchCommand::Checkout,
+        &[&fx.r3],
+    ));
+    assert_eq!(status, 128, "{message}");
+    assert!(
+        message.contains("1 short; nothing was written"),
+        "{message}"
+    );
+    assert_eq!(files(&pool_dir, &[]), before, "{message}");
+    succeeded(&run(
+        &quota(bytes_gone),
+        &fx,
+        Some("wide"),
+        FetchCommand::Checkout,
+        &[&fx.r3],
+    ));
+    let srv = fx.tmp.0.join("srv/acme/wide.git");
+    assert_eq!(
+        files(&wide, &[".git"]),
+        archive(&srv, &fx.r3, &fx.dir("archive-r3"))
+    );
+    assert_eq!(
+        std::fs::read(wide.join(".git/HEAD")).unwrap(),
+        format!("{}\n", fx.r3).as_bytes()
+    );
+    assert_eq!(ok(&wide, &["status", "--porcelain"]), "");
 }
 
 #[test]
@@ -1596,6 +3247,7 @@ fn proof_of_concept() {
         } else {
             run_fetch(&pool, &loopback, &base_url, &input)
         };
+        pool.finish(outcome.error.is_none()).unwrap();
         let elapsed = started.elapsed();
         let out = succeeded(&outcome);
         println!(

@@ -71,6 +71,12 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Entries, GitError> {
         if flags & 0x4000 != 0 {
             return Err(corrupt());
         }
+        // An entry at a merge stage: the rewritten index would keep one stage of the path.
+        if flags & 0x3000 != 0 {
+            return Err(GitError::exit1(
+                "error: you need to resolve your current index first",
+            ));
+        }
         let name_at = at + 62;
         let end = bytes[name_at..]
             .iter()
@@ -81,6 +87,31 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Entries, GitError> {
         let len = end - at;
         at += len + (8 - len % 8);
         entries.insert(path, Tracked { mode, id, size });
+    }
+    // Extensions sit between the last entry and the checksum. One whose signature does not
+    // start with `A`-`Z` changes what the entries mean (`link`, a split index's shared entries),
+    // so git requires its readers to understand it; the optional ones are ignored.
+    let end = bytes.len() - 20;
+    if at > end {
+        return Err(corrupt());
+    }
+    while at < end {
+        let header = bytes
+            .get(at..at + 8)
+            .filter(|_| at + 8 <= end)
+            .ok_or_else(corrupt)?;
+        let signature = &header[..4];
+        if !signature[0].is_ascii_uppercase() {
+            return Err(GitError::fatal(format!(
+                "index uses the {} extension, which this provider does not read",
+                String::from_utf8_lossy(signature)
+            )));
+        }
+        at = usize::try_from(be_u32(header, 4))
+            .ok()
+            .and_then(|size| at.checked_add(8)?.checked_add(size))
+            .filter(|next| *next <= end)
+            .ok_or_else(corrupt)?;
     }
     Ok(entries)
 }
@@ -104,5 +135,36 @@ mod tests {
         let bytes = write(&entries).unwrap();
         assert_eq!((bytes.len() - 12 - 20) % 8, 0);
         assert_eq!(read(&bytes).unwrap(), entries);
+    }
+
+    /// Optional extensions are skipped; one git requires its readers to understand is refused
+    /// by name, and one that runs into the checksum is corrupt.
+    #[test]
+    fn extensions_are_skipped_or_refused() {
+        let mut entries = Entries::new();
+        let id = ObjectId::from_hex(b"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391").unwrap();
+        entries.insert(
+            b"a".to_vec(),
+            Tracked {
+                mode: 0o100_644,
+                id,
+                size: 0,
+            },
+        );
+        let plain = write(&entries).unwrap();
+        let with = |signature: &[u8], size: u32, data: &[u8]| {
+            let mut bytes = plain[..plain.len() - 20].to_vec();
+            bytes.extend_from_slice(signature);
+            bytes.extend_from_slice(&size.to_be_bytes());
+            bytes.extend_from_slice(data);
+            bytes.extend_from_slice(&[0; 20]);
+            bytes
+        };
+        assert_eq!(read(&with(b"TREE", 3, b"abc")).unwrap(), entries);
+        let error = read(&with(b"link", 3, b"abc")).unwrap_err();
+        assert_eq!(error.status(), 128);
+        assert!(error.to_string().contains("link"), "{error}");
+        let error = read(&with(b"TREE", 4, b"abc")).unwrap_err();
+        assert!(error.to_string().contains("index file corrupt"), "{error}");
     }
 }
