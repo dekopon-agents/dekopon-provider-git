@@ -6,6 +6,7 @@ use gix_object::Kind;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::diff;
 use crate::error::GitError;
 use crate::index::{self, Entries, Tracked};
 use crate::layout::{self, Location};
@@ -1086,6 +1087,15 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 }
                 let mut path = prefix.clone();
                 path.extend_from_slice(&name);
+                // The workspace names its files in UTF-8. A name that is not would be written
+                // under its lossy form while the index records its bytes, and git would see the
+                // file as deleted and another as untracked.
+                if std::str::from_utf8(&name).is_err() {
+                    return Err(GitError::fatal(format!(
+                        "path is not UTF-8, which the workspace's file names must be: {}",
+                        String::from_utf8_lossy(&diff::quote(&path))
+                    )));
+                }
                 if mode == 0o040_000 {
                     path.push(b'/');
                     stack.push((path, id));

@@ -3154,6 +3154,116 @@ fn a_tree_naming_a_path_outside_the_checkout_is_refused_before_any_write() {
     assert_eq!(files(&pool_dir, &[]), before);
 }
 
+#[test]
+fn a_tree_naming_a_path_that_is_not_utf8_is_refused_before_any_write() {
+    let fx = fixture();
+    let srv = fx.tmp.0.join("srv/acme/app.git");
+    // The base tree plus a blob named with the bytes `\xffname.txt`, built in the object store
+    // so no such name is ever on a disk.
+    let readme = ok(&srv, &["rev-parse", &format!("{}:README.md", fx.base)]);
+    let mut listing = ok(&srv, &["ls-tree", &fx.base]).into_bytes();
+    listing.extend_from_slice(format!("\n100644 blob {readme}\t").as_bytes());
+    listing.extend_from_slice(b"\xffname.txt\n");
+    let tree = {
+        let mut child = git_env(Command::new("git").arg("-C").arg(&srv).arg("mktree"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&listing).unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let named = {
+        let out = git_env(Command::new("git").arg("-C").arg(&srv).args([
+            "commit-tree",
+            &tree,
+            "-p",
+            &fx.base,
+            "-m",
+            "a name that is not UTF-8",
+        ]))
+        .env("GIT_AUTHOR_NAME", "A")
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", "A")
+        .env("GIT_COMMITTER_EMAIL", "a@example.com")
+        .output()
+        .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    assert!(
+        ok(&srv, &["ls-tree", "--name-only", &named]).contains("\"\\377name.txt\""),
+        "the commit holds the name"
+    );
+    let refused = |outcome: &FetchOutcome, route: &str| {
+        let (status, message) = failed(outcome);
+        assert_eq!(status, 128, "{route}: {message}");
+        assert!(
+            message.contains("path is not UTF-8") && message.contains("\"\\377name.txt\""),
+            "{route}: {message}"
+        );
+    };
+
+    let pool_dir = fx.dir("pool");
+    let pool = Dir::new(&pool_dir);
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["--bare", "acme/app", "app.git"],
+    ));
+    succeeded(&run(
+        &pool,
+        &fx,
+        Some("app.git"),
+        FetchCommand::Fetch,
+        &[&fx.base, &named],
+    ));
+
+    // `worktree add` at the commit.
+    let before = files(&pool_dir, &[]);
+    refused(
+        &run(
+            &pool,
+            &fx,
+            Some("app.git"),
+            FetchCommand::Worktree,
+            &["add", "../u", &named],
+        ),
+        "worktree add",
+    );
+    assert_eq!(files(&pool_dir, &[]), before, "worktree add");
+    assert!(!pool_dir.join("u").exists());
+
+    // `checkout` of the commit in a worktree at the base: its files, index and HEAD stay.
+    succeeded(&run(
+        &pool,
+        &fx,
+        Some("app.git"),
+        FetchCommand::Worktree,
+        &["add", "../w", &fx.base],
+    ));
+    let before = files(&pool_dir, &[]);
+    refused(
+        &run(&pool, &fx, Some("w"), FetchCommand::Checkout, &[&named]),
+        "checkout",
+    );
+    assert_eq!(files(&pool_dir, &[]), before, "checkout");
+    assert_eq!(ok(&pool_dir.join("w"), &["rev-parse", "HEAD"]), fx.base);
+
+    // A non-bare clone whose remote HEAD is the commit.
+    ok(&srv, &["update-ref", "refs/heads/main", &named]);
+    refused(
+        &run(&pool, &fx, None, FetchCommand::Clone, &["acme/app", "app"]),
+        "clone",
+    );
+    assert_eq!(files(&pool_dir, &[]), before, "clone");
+    assert!(!pool_dir.join("app").exists());
+}
+
 fn hex(text: &str) -> Vec<u8> {
     (0..text.len())
         .step_by(2)
