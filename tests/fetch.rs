@@ -2783,6 +2783,109 @@ fn a_checkout_keeps_local_work_where_a_submodule_was() {
     );
 }
 
+/// A path-limited checkout that turns a file into a directory, or a directory into a file,
+/// drops the index entry it displaces when that path is already gone from disk, as native
+/// git's does, so native git can still write a tree from the index.
+#[test]
+fn a_path_limited_checkout_drops_the_index_entries_it_displaces() {
+    let fx = fixture();
+    let srv = fx.tmp.0.join("srv/acme/app.git");
+    let listing = ok(&srv, &["ls-tree", &fx.base]);
+    let readme = ok(&srv, &["rev-parse", &format!("{}:README.md", fx.base)]);
+    let main_rs = ok(&srv, &["rev-parse", &format!("{}:src/main.rs", fx.base)]);
+    let inner = make_object(
+        &srv,
+        &["mktree"],
+        &format!("100644 blob {main_rs}\tinner.txt\n"),
+    );
+    let commit = |entry: &str, message: &str| {
+        let tree = make_object(&srv, &["mktree"], &format!("{listing}\n{entry}\n"));
+        make_object(
+            &srv,
+            &["commit-tree", &tree, "-p", &fx.base, "-m", message],
+            "",
+        )
+    };
+    let file = commit(&format!("100644 blob {readme}\tkind"), "kind is a file");
+    let dir = commit(&format!("040000 tree {inner}\tkind"), "kind is a directory");
+    ok(&srv, &["update-ref", "refs/heads/kind-file", &file]);
+    ok(&srv, &["update-ref", "refs/heads/kind-dir", &dir]);
+
+    let pool_dir = fx.dir("pool");
+    let pool = Dir::new(&pool_dir);
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["--bare", "acme/app", "app.git"],
+    ));
+    succeeded(&run(
+        &pool,
+        &fx,
+        Some("app.git"),
+        FetchCommand::Fetch,
+        &[&file, &dir],
+    ));
+    let native_dir = fx.tmp.0.join("native");
+    ok(
+        &fx.tmp.0,
+        &[
+            "clone",
+            "-q",
+            "--no-checkout",
+            srv.to_str().unwrap(),
+            native_dir.to_str().unwrap(),
+        ],
+    );
+
+    for (name, from, to, keeps, drops) in [
+        ("w-file", &file, &dir, "kind/inner.txt", "kind"),
+        ("w-dir", &dir, &file, "kind", "kind/inner.txt"),
+    ] {
+        succeeded(&run(
+            &pool,
+            &fx,
+            Some("app.git"),
+            FetchCommand::Worktree,
+            &["add", &format!("../{name}"), from],
+        ));
+        let work = pool_dir.join(name);
+        ok(&native_dir, &["checkout", "-q", "--detach", from]);
+        for at in [&work, &native_dir] {
+            let kind = at.join("kind");
+            if kind.is_dir() {
+                std::fs::remove_dir_all(&kind).unwrap();
+            } else {
+                std::fs::remove_file(&kind).unwrap();
+            }
+        }
+        succeeded(&run(
+            &pool,
+            &fx,
+            Some(name),
+            FetchCommand::Checkout,
+            &[to, "--", "kind"],
+        ));
+        ok(&native_dir, &["checkout", to, "--", "kind"]);
+
+        let staged = ok(&work, &["ls-files", "--stage"]);
+        assert_eq!(staged, ok(&native_dir, &["ls-files", "--stage"]), "{name}");
+        let paths: Vec<&str> = staged
+            .lines()
+            .filter_map(|line| line.split('\t').nth(1))
+            .collect();
+        assert!(paths.contains(&keeps), "{name}: {staged}");
+        assert!(!paths.contains(&drops), "{name}: {staged}");
+        ok(&work, &["write-tree"]);
+        assert_eq!(
+            files(&work, &[".git"]),
+            files(&native_dir, &[".git"]),
+            "{name}"
+        );
+    }
+}
+
 /// A git object made by `git ARGS` in `repo` with `input` on stdin, by a fixed author.
 fn make_object(repo: &Path, args: &[&str], input: &str) -> String {
     let mut child = git_env(Command::new("git").arg("-C").arg(repo).args(args))

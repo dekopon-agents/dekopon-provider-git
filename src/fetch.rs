@@ -1368,7 +1368,24 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             .map(|path| (String::from_utf8_lossy(path).into_owned(), target[path].id))
             .collect();
         let all: Entries = if partial.is_some() {
+            // Each checked-out entry displaces an old one at a directory above it, or beneath
+            // it, as in native git's index, so no path is also a directory above another.
             let mut merged = old.clone();
+            for path in target.keys() {
+                for (at, _) in path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
+                    merged.remove(&path[..at]);
+                }
+                let mut under = path.clone();
+                under.push(b'/');
+                let beneath: Vec<Vec<u8>> = merged
+                    .range(under.clone()..)
+                    .take_while(|(old_path, _)| old_path.starts_with(&under))
+                    .map(|(old_path, _)| old_path.clone())
+                    .collect();
+                for old_path in beneath {
+                    merged.remove(&old_path);
+                }
+            }
             merged.extend(
                 target
                     .iter()
