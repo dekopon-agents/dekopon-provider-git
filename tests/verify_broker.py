@@ -40,7 +40,7 @@ GITHUB = os.environ.get("GIT_PROVIDER_FETCH_GITHUB") == "1"
 CREDENTIAL = b"ghs_verifyBrokerTestCredential4f1c9d"
 PR1062 = ("178336b6499f201cb1ea128678b550763e5f9659", "f03b1e83919ff878b8a393c0b277d6d958fe0fb9",
           "bae32c774cd11ef9af7d5ba1b80703e56e01207d")
-VERSION = "dekopon-brokerd 0.122.0"
+VERSION = "dekopon-brokerd 0.128.0"
 SUBJECT = "drn:slack:user:t0123abc:u9xyz"
 TRACE_PARENT = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 PASSES = frozenset(b"abcdefghijklmnopqrstuvwxyz0123456789._-")
@@ -577,13 +577,11 @@ def fetch_broker(home, authority, repositories=("acme/app",), injections=3, limi
     # responses is raised for it, as an operator raises it for every provider.
     extra = {"providerSettings": {"git": {"baseUrl": f"{'http' if loopback else 'https'}://{authority}"}},
              "hostLimits": {"maxHttpResponseBytes": 64 * MIB}}
-    fetch = dict(FETCH_GRANT)
     if credential:
         secret_map(home, authority, repositories, injections)
         extra["secretMapPath"] = "secrets.yaml"
-        # On git.fetch alone: the broker would otherwise want a binding for git.read and git.hash too.
-        fetch["defaultSecretUse"] = {"drn": "drn:secret:github/app-test", "sink": "httpBasic"}
-    return Broker(home, {"git.read": READ_GRANT, "git.hash": {}, "git.fetch": fetch},
+        extra["agents"] = {"reviewer": {"credentials": {"git": ["drn:secret:github/app-test"]}}}
+    return Broker(home, {"git.read": READ_GRANT, "git.hash": {}, "git.fetch": FETCH_GRANT},
                   limits=limits or FETCH_LIMITS, extra=extra, http=http)
 
 
@@ -689,7 +687,8 @@ def verify_fetch(scratch):
         try:
             origin.requests.clear()
             status, message = refused(broker, ["clone", "--bare", "acme/other", "other.git"])
-            assert message == "denied" and not origin.requests, (message, origin.requests)
+            assert "outside this secret's authorized HTTP scope" in message, message
+            assert not origin.requests, origin.requests
             print(f"a repository outside the binding's paths is refused before any request: {message}")
         finally:
             broker.stop()
@@ -810,16 +809,18 @@ def no_credential(home, basic):
 
 
 def left_behind(tree, name, index, count, scratch):
-    """What a checkout the broker stopped part-way left: nothing at `name`, and in `name.incomplete`,
-    where it was built, part of the tree at most and never its index, so native git does not take it
-    for a checkout."""
-    assert not (tree / encode(name)).exists(), name
+    """What a checkout the broker stopped part-way left: at `name`, nothing or its git metadata with no
+    worktree file and no index; and in `name.incomplete`, where it was built, part of the tree at most
+    and never its index, so native git does not take it for a checkout."""
+    placed = tree / encode(name)
+    assert not files(placed) and not (placed / ".git" / "index").exists(), name
+    at_name = "git metadata only" if placed.exists() else "absent"
     partial = f"{name}.incomplete"
     root = tree / encode(partial)
     written = [path for path in root.rglob("*") if path.is_file() and path.name != ".git"] if root.exists() else []
     assert len(written) < count and not tree.joinpath(*map(encode, index.split("/"))).exists(), (name, index)
-    line = (f"  '{name}': absent; '{partial}': {len(written)} of {count} files and no index in the pool"
-            if root.exists() else f"  '{name}' and '{partial}': absent from the pool")
+    line = (f"  '{name}': {at_name}; '{partial}': {len(written)} of {count} files and no index in the pool"
+            if root.exists() else f"  '{name}': {at_name}; '{partial}': absent from the pool")
     if written:
         copy = unpool(tree, ".", scratch / f"refused-{name}")
         status = subprocess.run(["git", "-C", str(copy / partial), "status", "--porcelain"], capture_output=True,

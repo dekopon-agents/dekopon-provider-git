@@ -1,6 +1,6 @@
 # Dekopon git provider
 
-`git` for Dekopon agents. The provider has two Low-risk, read-only typed capabilities and one Medium-risk write capability:
+`git` for Dekopon agents. It needs a broker that serves `dekopon:storage` 0.2.0, as `dekopon-brokerd` 0.128.0 does. The provider has two Low-risk, read-only typed capabilities and one Medium-risk write capability:
 
 - **`git.read`** runs `git rev-parse`, `git log`, `git show REV:PATH` and `git diff` on a bare repository in the conversation's workspace. It reads the pool only through `dekopon:storage/workspace` (`open`, `stat`, `list`, `read-at`) and never writes. The broker must grant it the workspace, read-only.
 - **`git.hash`** runs `git hash-object --stdin`: it prints the blob id of piped stdin. It imports nothing beyond stdio and needs no storage grant.
@@ -152,7 +152,7 @@ Two sets of limits apply. The broker's are set once for every capability of ever
 | Workspace calls in one call | 400,000 |
 | One object | 100 MiB |
 
-- **At the broker's defaults** a clone or fetch of a pack under 4 MiB works, but a large project's tree does not check out. A review-sized tree (885 files, 21 MB) takes about 3,400 workspace calls and 21.5 MB of writes, past the 16 MiB write budget. The broker refuses the call with its own `storage-quota` rejection, which names only the class of failure, not the limit or the provider's message. DIR is as it was, as above.
+- **At the broker's defaults** a clone or fetch of a pack under 4 MiB works, but a large project's tree does not check out. A review-sized tree (885 files, 21 MB) takes about 3,400 workspace calls and 21.5 MB of writes, past the 16 MiB write budget. The broker refuses the call with its own `storage-quota` rejection, which names only the class of failure, not the limit or the provider's message. Cleaning up needs more reads than the default budget has left, so DIR holds the git directory with no files and no index; remove it before trying again, as above.
 - **To check out such trees**, raise the three per-invocation budgets, for example to the provider's 262,144,000 bytes and 400,000 calls, and `hostLimits.maxHttpResponseBytes` with the capability's `http.maxResponseBytes` above the largest pack. This raises them for every capability. `git.read` keeps its own 16 MiB and 4,096 calls (see [Limits](#limits)), so a read is bounded the same either way.
 - **The pool's limits** are the ones the provider names when it refuses: limit, used, cap and requested, as in [Quota](#quota-refuse-never-evict).
 - A broker below the provider's own limits refuses first. A provider limit refuses with exit 128 and names itself; a broker budget refuses as above.
@@ -173,7 +173,7 @@ DEKOPON_PROVIDER_COMPONENT=$PWD/git-provider.wasm cargo test --locked
 DEKOPON_BROKERD=dekopon-brokerd python3 tests/verify_broker.py
 ```
 
-`tests/verify_broker.py` needs `dekopon-brokerd` of the release `Cargo.toml` pins (0.122.0) and `git http-backend`. CI does not run it. It checks every capability through the broker against native git, with `git.fetch` cloning and fetching from `git http-backend` on loopback with a test credential bound as `httpBasic`. Its review section checks out a generated review-sized repository at the broker's default budgets, then with them raised, and prints the timings.
+`tests/verify_broker.py` needs `dekopon-brokerd` of the release `Cargo.toml` pins (0.128.0) and `git http-backend`. CI does not run it. It checks every capability through the broker against native git, with `git.fetch` cloning and fetching from `git http-backend` on loopback with a test credential bound as `httpBasic`. Its review section checks out a generated review-sized repository at the broker's default budgets, then with them raised, and prints the timings.
 
 The tests compare the provider with native `git`, which must be on `PATH`. They use the committed fixture of dekopon PR #976 (`tests/fixtures/build-pr976.sh` rebuilds it) and small repositories built at test time. `tests/fetch.rs` serves its repositories with `git http-backend` on loopback.
 

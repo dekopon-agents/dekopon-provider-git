@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use dekopon_provider_sdk::provider::workspace::{
-    DirEntry, EntryKind, EntryStat, Failure, File, Listing, PoolUsage, QuotaLimit, StageFrom,
-    StagedFile, StorageError,
+    DirEntry, EntryKind, EntryStat, Expect, Failure, File, Listing, PoolUsage, QuotaLimit,
+    StageFrom, StagedFile, StorageError,
 };
 use dekopon_provider_sdk::provider::{Storage, Workspace};
 
@@ -110,7 +110,7 @@ impl Pool for Storage<Workspace> {
         staged.publish()
     }
     fn commit(&self, staged: StagedFile) -> Result<(), StorageError> {
-        staged.commit()
+        staged.commit(Expect::Any)
     }
     fn discard(&self, staged: StagedFile) {
         staged.discard();
@@ -604,5 +604,6 @@ const fn failure(failure: &Failure) -> &'static str {
         Failure::QuotaExceeded(_) => "quota-exceeded",
         Failure::Closed => "closed",
         Failure::Io => "io",
+        Failure::Changed => "changed",
     }
 }
