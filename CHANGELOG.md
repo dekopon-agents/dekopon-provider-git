@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 - 2026-12-23
+
+### Changed
+
+- The provider needs a broker that serves `dekopon:storage` 0.2.0, as `dekopon-brokerd` 0.128.0 does. An older broker refuses to load it. Commands, output and grants are unchanged.
+
 ## 0.1.1 - 2026-12-22
 
 ### Changed

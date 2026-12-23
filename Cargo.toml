@@ -2,7 +2,7 @@
 
 [package]
 name = "dekopon-git-provider"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.98.1"
 license = "MIT OR Apache-2.0"
@@ -14,7 +14,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-dekopon-provider-sdk = "=0.122.0"
+dekopon-provider-sdk = "=0.128.0"
 clap = { version = "=4.6.6", features = ["derive"] }
 schemars = "=1.2.2"
 serde = { version = "=1.0.229", features = ["derive"] }
@@ -30,8 +30,8 @@ gix-zlib = { version = "=0.4.0", default-features = false }
 crc32fast = { version = "=1.5.6", default-features = false }
 
 [dev-dependencies]
-dekopon-provider-sdk-testkit = "=0.122.0"
-dekopon-broker-host = "=0.122.0"
+dekopon-provider-sdk-testkit = "=0.128.0"
+dekopon-broker-host = "=0.128.0"
 
 [lints.rust]
 # `deny`, not `forbid`: wit-bindgen's export glue is `unsafe` by construction and expands in this

@@ -325,6 +325,7 @@ impl Pool for Dir {
             broker_headroom_bytes: u64::MAX,
             headroom_bytes: self.quota.max_bytes.saturating_sub(used),
             limiting: QuotaLimit::PoolBytes,
+            max_call_bytes: u64::MAX,
         }
     }
 

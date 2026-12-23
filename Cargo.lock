@@ -660,12 +660,13 @@ dependencies = [
 
 [[package]]
 name = "dekopon-broker-host"
-version = "0.122.0"
+version = "0.128.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7600f879a6a447ea56256926fe7af04ffd851d414520c6bada6f4ff93c679dd8"
+checksum = "25147a03fa6b6b9a24e5cc7bdd96d4f9f9ab7639590705d9efa80855cc3536e7"
 dependencies = [
  "dekopon-broker-protocol",
  "dekopon-capability",
+ "dekopon-concurrency",
  "dekopon-core",
  "dekopon-http-host",
  "dekopon-provider-sdk",
@@ -686,12 +687,13 @@ dependencies = [
 
 [[package]]
 name = "dekopon-broker-protocol"
-version = "0.122.0"
+version = "0.128.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "416539bf86b29dcac70cd60dcb2f6215f198e11c55f48f454a71d5ed21f73034"
+checksum = "403dd686f1bf2fee2a8b2463bee56e5f3c46074f90bc526e0e6188b00b2c302f"
 dependencies = [
  "base64 0.23.1",
  "dekopon-capability",
+ "dekopon-concurrency",
  "dekopon-core",
  "dekopon-provider-sdk",
  "ring",
@@ -706,9 +708,9 @@ dependencies = [
 
 [[package]]
 name = "dekopon-capability"
-version = "0.122.0"
+version = "0.128.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "977420362578a5f5ec788d75ba1bb7081d7c70a4c5463e0866baaaf6442040bb"
+checksum = "58c5e25337269035eed9f46c06a6a01168f1690ac9936f297023ab5af9aa48fc"
 dependencies = [
  "dekopon-core",
  "serde",
@@ -717,26 +719,40 @@ dependencies = [
 ]
 
 [[package]]
-name = "dekopon-core"
-version = "0.122.0"
+name = "dekopon-concurrency"
+version = "0.128.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16edb6d38427887651d7f0d726eb26fd85f27a377746a834c1937767182c9089"
+checksum = "4c583954732ed29c75a3a82a994fd2504778d72736d3e50a95e66715d83fe342"
 dependencies = [
- "base64 0.23.1",
- "libc",
- "rustix",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "tempfile",
+ "dekopon-core",
+ "parking_lot 0.13.0",
  "thiserror",
  "tokio",
  "tracing",
 ]
 
 [[package]]
+name = "dekopon-core"
+version = "0.128.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4bddb872cfd5c22f92af8b695a71f9c6bfb8c94e5996b0d31739ad4aa3823809"
+dependencies = [
+ "base64 0.23.1",
+ "libc",
+ "parking_lot 0.13.0",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "dekopon-git-provider"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "clap",
  "crc32fast",
@@ -755,14 +771,15 @@ dependencies = [
 
 [[package]]
 name = "dekopon-http-host"
-version = "0.122.0"
+version = "0.128.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "955b02a953eab7aa7e71ec15f2afadf039022c2c1c41603bd46e16b336fb82af"
+checksum = "3ef59738abed199d17ca94681d4f6aba2e798ffdc43ebfc731909dc0de963134"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
  "bytes",
  "dekopon-capability",
+ "dekopon-concurrency",
  "dekopon-core",
  "dekopon-telemetry",
  "flate2",
@@ -783,9 +800,9 @@ dependencies = [
 
 [[package]]
 name = "dekopon-provider-sdk"
-version = "0.122.0"
+version = "0.128.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04e618ac5272f36d4fd2e58ac40794ce65e97e24edff9e8358c9208a0d9cfb48"
+checksum = "39aef6289aea2b9ff8d1c507a0d942947aebb96c3a2d57567930c8dbb03c3baf"
 dependencies = [
  "clap",
  "dekopon-capability",
@@ -799,14 +816,15 @@ dependencies = [
 
 [[package]]
 name = "dekopon-provider-sdk-testkit"
-version = "0.122.0"
+version = "0.128.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c845e574975997f343606e485ccf2241f8c30165472b799f0b29fcec7c4dae41"
+checksum = "060afe3649dd7dc9b00c7608f1370efa9b964bb78d87e1ad760f674c5cf2082c"
 dependencies = [
  "axum",
  "dekopon-broker-host",
  "dekopon-broker-protocol",
  "dekopon-capability",
+ "dekopon-concurrency",
  "dekopon-core",
  "dekopon-http-host",
  "dekopon-provider-sdk",
@@ -825,14 +843,15 @@ dependencies = [
 
 [[package]]
 name = "dekopon-storage-host"
-version = "0.122.0"
+version = "0.128.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cbf30c107af7110e707dcc65d0d2b3619c0fdc37bab0635bd3d43355a877a672"
+checksum = "585730620ff9c223b759b28ffc50b72e7242ab818cc396c43b963f49b7ca2fe9"
 dependencies = [
  "dekopon-capability",
+ "dekopon-concurrency",
  "dekopon-core",
  "getrandom 0.4.4",
- "parking_lot 0.13.0",
+ "libc",
  "rustix",
  "serde",
  "serde_json",
@@ -843,9 +862,9 @@ dependencies = [
 
 [[package]]
 name = "dekopon-telemetry"
-version = "0.122.0"
+version = "0.128.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e442aee2150ec065d28957866aaf7cc70be407b9f4355c5c171d83c1125ab67a"
+checksum = "4aaa60c8343415ca742963ce47b398f463fdbd0d93534bce7c8c75978ebd30eb"
 dependencies = [
  "opentelemetry",
  "parking_lot 0.13.0",
@@ -957,7 +976,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2148,7 +2167,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2372,14 +2391,14 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "rustls"
-version = "0.23.48"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "once_cell",
  "ring",
@@ -2720,7 +2739,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3431,7 +3450,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
