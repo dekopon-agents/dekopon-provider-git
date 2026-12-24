@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `clone`, `worktree add` and `checkout` apply whole when the call succeeds, or not at all. A new clone or worktree is built out of sight and appears whole; `DIR.incomplete` is gone.
+- A checkout is refused, with the path named, when another writer changes a file, the index or `HEAD` that it read, and `clone` and `worktree add` when something appears at DIR. Before, a checkout replaced such a file.
+- Of two `worktree add` calls at once with the same base name, the second to finish is refused. Before, it took the next name.
+- `worktree add` refuses a path that overlaps the new worktree's own entry under `worktrees/`, with a message that says so.
+- A large checkout makes far fewer workspace calls: about 590 for an 885-file tree, from about 3,400.
+
+### Fixed
+
+- A clone or `worktree add` that fails or is killed part-way leaves nothing in the workspace, and its quota comes back.
+
 ## 0.2.0 - 2026-12-23
 
 ### Changed

@@ -29,7 +29,7 @@ use dekopon_provider_sdk::provider::{
 use dekopon_provider_sdk::{EffectKind, RiskLevel};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use dir::{Dir, Quota};
+pub use dir::Dir;
 pub use error::GitError;
 pub use fetch::{FetchCommand, FetchInput, FetchOutcome, run as run_fetch};
 pub use input::{HashInput, ReadCommand, ReadInput};
@@ -37,7 +37,7 @@ use input::{Outside, repository_dir};
 #[cfg(not(target_arch = "wasm32"))]
 pub use net::Loopback;
 pub use odb::OBJECT_CAP;
-pub use pool::{CALL_LIMIT, Pool, READ_LIMIT, Stats};
+pub use pool::{CALL_LIMIT, Op, Pool, READ_LIMIT, Stats};
 pub use remote::Transport;
 pub use run::OUTPUT_CAP;
 

@@ -1,14 +1,11 @@
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::cell::Cell;
 use std::rc::Rc;
 
 use dekopon_provider_sdk::provider::workspace::{
-    DirEntry, EntryKind, EntryStat, Expect, Failure, File, Listing, PoolUsage, QuotaLimit,
+    self, DirEntry, EntryKind, EntryStat, Expect, Failure, File, Listing, PoolUsage, QuotaLimit,
     StageFrom, StagedFile, StorageError,
 };
 use dekopon_provider_sdk::provider::{Storage, Workspace};
-
-use gix_hash::ObjectId;
 
 use crate::error::GitError;
 
@@ -17,8 +14,6 @@ pub const CALL_LIMIT: u32 = 4_096;
 const READ_CALL_BYTES: u64 = 256 * 1024;
 const WRITE_CALL_BYTES: usize = 1024 * 1024;
 const LIST_ENTRIES: u32 = 1_024;
-/// The most of a file read back at once to check it.
-const CHECK_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 
 /// What one invocation may spend on the workspace. `git.read` keeps the broker's defaults;
 /// `git.fetch` takes the pool-sized caps the owner set for clones (D2).
@@ -51,6 +46,62 @@ fn mib(bytes: u64) -> String {
     format!("{} MiB ({bytes} bytes)", bytes / 1024 / 1024)
 }
 
+/// A change the broker holds until the call exits 0: then every queued change applies, or none
+/// does. The SDK's own `Op`, over any [`Pool`]'s file handle.
+pub enum Op<F> {
+    /// A directory only this call sees until then. It lands where nothing is, or an empty
+    /// directory.
+    CreateDirectory(String),
+    /// Removes the directory if nothing is in it by then.
+    PruneDirectory(String),
+    /// Removes the very file the handle opened.
+    Remove { path: String, unchanged: F },
+    Write {
+        path: String,
+        bytes: Vec<u8>,
+        expect: Expect<F>,
+    },
+}
+
+impl<F> Op<F> {
+    fn path(&self) -> &str {
+        match self {
+            Self::CreateDirectory(path)
+            | Self::PruneDirectory(path)
+            | Self::Remove { path, .. }
+            | Self::Write { path, .. } => path,
+        }
+    }
+
+    /// What the change takes from the call's write budget: its path beside its bytes.
+    fn cost(&self) -> usize {
+        self.path().len()
+            + match self {
+                Self::Write { bytes, .. } => bytes.len(),
+                Self::CreateDirectory(_) | Self::PruneDirectory(_) | Self::Remove { .. } => 0,
+            }
+    }
+}
+
+impl From<Op<File>> for workspace::Op {
+    fn from(op: Op<File>) -> Self {
+        match op {
+            Op::CreateDirectory(path) => Self::CreateDirectory(path),
+            Op::PruneDirectory(path) => Self::PruneDirectory(path),
+            Op::Remove { path, unchanged } => Self::remove(path, unchanged),
+            Op::Write {
+                path,
+                bytes,
+                expect,
+            } => Self::Write {
+                path,
+                bytes,
+                expect,
+            },
+        }
+    }
+}
+
 pub trait Pool {
     type File;
     type Staged;
@@ -72,13 +123,13 @@ pub trait Pool {
         bytes: &[u8],
     ) -> Result<(), StorageError>;
     fn publish(&self, staged: Self::Staged) -> Result<(), StorageError>;
-    /// Hands the staged file to the broker, which publishes it when the call exits 0 and drops
-    /// it otherwise.
-    fn commit(&self, staged: Self::Staged) -> Result<(), StorageError>;
+    /// Queues `ops` behind what the call has queued, all of them or none.
+    fn queue(&self, ops: Vec<Op<Self::File>>) -> Result<(), StorageError>;
+    /// Queues the staged file as a write of its path.
+    fn commit(&self, staged: Self::Staged, expect: Expect<Self::File>) -> Result<(), StorageError>;
     fn discard(&self, staged: Self::Staged);
     fn create_directory(&self, path: &str) -> Result<(), StorageError>;
     fn remove(&self, path: &str) -> Result<(), StorageError>;
-    fn rename(&self, from: &str, to: &str) -> Result<(), StorageError>;
     fn usage(&self) -> PoolUsage;
 }
 
@@ -109,8 +160,12 @@ impl Pool for Storage<Workspace> {
     fn publish(&self, staged: StagedFile) -> Result<(), StorageError> {
         staged.publish()
     }
-    fn commit(&self, staged: StagedFile) -> Result<(), StorageError> {
-        staged.commit(Expect::Any)
+    fn queue(&self, ops: Vec<Op<File>>) -> Result<(), StorageError> {
+        let ops: Vec<workspace::Op> = ops.into_iter().map(Into::into).collect();
+        self.queue_batched(&ops)
+    }
+    fn commit(&self, staged: StagedFile, expect: Expect<File>) -> Result<(), StorageError> {
+        staged.commit(expect.as_ref())
     }
     fn discard(&self, staged: StagedFile) {
         staged.discard();
@@ -121,26 +176,9 @@ impl Pool for Storage<Workspace> {
     fn remove(&self, path: &str) -> Result<(), StorageError> {
         Self::remove(self, path)
     }
-    fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
-        Self::rename(self, from, to)
-    }
     fn usage(&self) -> PoolUsage {
         Self::usage(self)
     }
-}
-
-/// Whether a directory went where it was asked to, or something else was already there.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Placed {
-    Done,
-    Occupied,
-}
-
-/// Whether a directory was removed, or kept because something is in it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Emptied {
-    Removed,
-    Kept,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -158,16 +196,10 @@ pub(crate) struct Io<'a, P: Pool> {
     gitdir: String,
     stats: Rc<Cell<Stats>>,
     limits: Limits,
-    published: Rc<RefCell<HashMap<String, Content>>>,
 }
 
-/// A file's size and the SHA-1 of its bytes: what this call published at a path, or what is
-/// there now.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Content {
-    pub(crate) size: u64,
-    digest: ObjectId,
-}
+/// A file's handle and the bytes read through it.
+pub(crate) type Held<F> = (F, Vec<u8>);
 
 pub(crate) struct Opened<F> {
     pub(crate) file: F,
@@ -189,7 +221,6 @@ impl<'a, P: Pool> Io<'a, P> {
             gitdir,
             stats: Rc::new(Cell::new(Stats::default())),
             limits,
-            published: Rc::default(),
         }
     }
 
@@ -200,7 +231,6 @@ impl<'a, P: Pool> Io<'a, P> {
             gitdir: dir.to_owned(),
             stats: Rc::clone(&self.stats),
             limits: self.limits,
-            published: Rc::clone(&self.published),
         }
     }
 
@@ -318,10 +348,17 @@ impl<'a, P: Pool> Io<'a, P> {
     }
 
     pub(crate) fn read_file(&self, rel: &str) -> Result<Option<Vec<u8>>, GitError> {
+        Ok(self.read_held(rel)?.map(|(_, bytes)| bytes))
+    }
+
+    /// The file at `rel` and its bytes. A queued change that names the handle holds only while
+    /// that very file is at the path; opening the path again could name another.
+    pub(crate) fn read_held(&self, rel: &str) -> Result<Option<Held<P::File>>, GitError> {
         let Some(opened) = self.open(rel)? else {
             return Ok(None);
         };
-        self.read(&opened.file, rel, 0, opened.size).map(Some)
+        let bytes = self.read(&opened.file, rel, 0, opened.size)?;
+        Ok(Some((opened.file, bytes)))
     }
 
     pub(crate) fn list(&self, rel: &str) -> Result<Option<Vec<DirEntry>>, GitError> {
@@ -364,55 +401,40 @@ impl<'a, P: Pool> Io<'a, P> {
 
     /// Writes a whole file through a staged write, published at once. Any failure discards the
     /// staged bytes and leaves the committed file as it was.
-    /// Records what it published, for [`Self::published`].
     pub(crate) fn write_file(&self, rel: &str, bytes: &[u8]) -> Result<(), GitError> {
-        let path = self.path(rel);
-        let mut hasher = gix_hash::hasher(gix_hash::Kind::Sha1);
-        hasher.update(bytes);
-        let content = Content {
-            size: bytes.len() as u64,
-            digest: finish(hasher, &path)?,
-        };
         let staged = self.stage_whole(rel, bytes)?;
         self.pool
             .publish(staged)
-            .map_err(|error| write_failed(&error))?;
-        self.published.borrow_mut().insert(path, content);
-        Ok(())
-    }
-
-    /// What this call last published at `rel` with [`Self::write_file`], through this `Io` or
-    /// another of the same call.
-    pub(crate) fn published(&self, rel: &str) -> Option<Content> {
-        self.published.borrow().get(&self.path(rel)).copied()
-    }
-
-    /// What the file at `rel` holds now, read back whole; `None` if no file is there.
-    pub(crate) fn content(&self, rel: &str) -> Result<Option<Content>, GitError> {
-        let Some(opened) = self.open(rel)? else {
-            return Ok(None);
-        };
-        let mut hasher = gix_hash::hasher(gix_hash::Kind::Sha1);
-        let mut offset = 0;
-        while offset < opened.size {
-            let len = (opened.size - offset).min(CHECK_CHUNK_BYTES);
-            hasher.update(&self.read(&opened.file, rel, offset, len)?);
-            offset += len;
-        }
-        Ok(Some(Content {
-            size: opened.size,
-            digest: finish(hasher, &self.path(rel))?,
-        }))
-    }
-
-    /// Writes a whole file through a staged write committed to the call: the broker publishes it
-    /// when the call exits 0, after every removal and rename the call made, and drops it when the
-    /// call fails. Its parent directory must exist then.
-    pub(crate) fn commit_file(&self, rel: &str, bytes: &[u8]) -> Result<(), GitError> {
-        let staged = self.stage_whole(rel, bytes)?;
-        self.pool
-            .commit(staged)
             .map_err(|error| write_failed(&error))
+    }
+
+    pub(crate) fn batch(&self) -> Batch<'_, 'a, P> {
+        Batch {
+            io: self,
+            ops: Vec::new(),
+            size: 0,
+        }
+    }
+
+    /// Queues the directory at `rel`, and any missing parents, private to this call until it
+    /// succeeds. The outermost one lands with everything under it in one step.
+    pub(crate) fn queue_directory(&self, rel: &str) -> Result<(), GitError> {
+        let mut batch = self.batch();
+        for (at, _) in rel.match_indices('/') {
+            let parent = &rel[..at];
+            match self.stat(parent)? {
+                Some(stat) if is_dir(&stat) => {}
+                Some(_) => {
+                    return Err(GitError::fatal(format!(
+                        "cannot create directory '{}': a file is in the way",
+                        self.path(parent)
+                    )));
+                }
+                None => batch.push(Op::CreateDirectory(self.path(parent)))?,
+            }
+        }
+        batch.push(Op::CreateDirectory(self.path(rel)))?;
+        batch.flush()
     }
 
     /// Stages `bytes` at `rel`. Any failure discards the staged bytes.
@@ -478,38 +500,6 @@ impl<'a, P: Pool> Io<'a, P> {
             .map_err(|error| write_failed(&error))
     }
 
-    /// Creates one directory whose parent exists, only where nothing is.
-    pub(crate) fn claim_directory(&self, rel: &str) -> Result<Placed, GitError> {
-        let path = self.path(rel);
-        self.call(&path)?;
-        match self.pool.create_directory(&path) {
-            Ok(()) => Ok(Placed::Done),
-            Err(StorageError {
-                failure: Failure::AlreadyExists,
-                ..
-            }) => Ok(Placed::Occupied),
-            Err(error) => Err(write_failed(&error)),
-        }
-    }
-
-    /// Moves a directory in one step, onto nothing or an empty directory.
-    pub(crate) fn rename_into(&self, from: &str, to: &str) -> Result<Placed, GitError> {
-        let (from, to) = (self.path(from), self.path(to));
-        self.call(&to)?;
-        match self.pool.rename(&from, &to) {
-            Ok(()) => Ok(Placed::Done),
-            Err(StorageError {
-                failure:
-                    Failure::NotEmpty
-                    | Failure::AlreadyExists
-                    | Failure::NotADirectory
-                    | Failure::IsADirectory,
-                ..
-            }) => Ok(Placed::Occupied),
-            Err(error) => Err(write_failed(&error)),
-        }
-    }
-
     pub(crate) fn remove(&self, rel: &str) -> Result<(), GitError> {
         let path = self.path(rel);
         self.call(&path)?;
@@ -523,35 +513,63 @@ impl<'a, P: Pool> Io<'a, P> {
         }
     }
 
-    /// Removes a directory if nothing is in it; one that holds an entry is kept.
-    pub(crate) fn remove_if_empty(&self, rel: &str) -> Result<Emptied, GitError> {
-        let path = self.path(rel);
-        self.call(&path)?;
-        match self.pool.remove(&path) {
-            Ok(())
-            | Err(StorageError {
-                failure: Failure::NotFound,
-                ..
-            }) => Ok(Emptied::Removed),
-            Err(StorageError {
-                failure: Failure::NotEmpty,
-                ..
-            }) => Ok(Emptied::Kept),
-            Err(error) => Err(write_failed(&error)),
-        }
-    }
-
     pub(crate) fn usage(&self) -> Result<PoolUsage, GitError> {
         self.call("")?;
         Ok(self.pool.usage())
     }
 }
 
-/// gix's hasher detects collision attacks and refuses the input.
-fn finish(hasher: gix_hash::Hasher, path: &str) -> Result<ObjectId, GitError> {
-    hasher
-        .try_finalize()
-        .map_err(|error| GitError::fatal(format!("cannot hash '{path}': {error}")))
+/// Queued changes, handed to the broker about [`WRITE_CALL_BYTES`] at a time, so the guest never
+/// holds a whole tree.
+pub(crate) struct Batch<'io, 'pool, P: Pool> {
+    io: &'io Io<'pool, P>,
+    ops: Vec<Op<P::File>>,
+    size: usize,
+}
+
+impl<P: Pool> Batch<'_, '_, P> {
+    /// Adds `op`, whose path is relative to the workspace's root. A file too big for one batch
+    /// is staged in chunks and committed under its condition.
+    pub(crate) fn push(&mut self, op: Op<P::File>) -> Result<(), GitError> {
+        let cost = op.cost();
+        if self.size + cost > WRITE_CALL_BYTES {
+            self.flush()?;
+        }
+        match op {
+            Op::Write {
+                path,
+                bytes,
+                expect,
+            } if cost > WRITE_CALL_BYTES => {
+                let staged = self.io.at("").stage_whole(&path, &bytes)?;
+                self.io.spend_write(&path, path.len() as u64)?;
+                self.io
+                    .pool
+                    .commit(staged, expect)
+                    .map_err(|error| write_failed(&error))
+            }
+            op => {
+                self.io.spend_write(op.path(), cost as u64)?;
+                self.size += cost;
+                self.ops.push(op);
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn flush(&mut self) -> Result<(), GitError> {
+        let Some(first) = self.ops.first() else {
+            return Ok(());
+        };
+        // The SDK asks the pool for its limit on one call, then queues.
+        self.io.call(first.path())?;
+        self.io.call(first.path())?;
+        self.size = 0;
+        self.io
+            .pool
+            .queue(std::mem::take(&mut self.ops))
+            .map_err(|error| write_failed(&error))
+    }
 }
 
 pub(crate) const fn is_dir(stat: &EntryStat) -> bool {

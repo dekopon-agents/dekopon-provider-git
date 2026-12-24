@@ -32,6 +32,9 @@ crc32fast = { version = "=1.5.6", default-features = false }
 [dev-dependencies]
 dekopon-provider-sdk-testkit = "=0.128.0"
 dekopon-broker-host = "=0.128.0"
+# The broker's own workspace pools, which tests/fetch.rs runs git.fetch on.
+dekopon-storage-host = "=0.128.0"
+dekopon-capability = "=0.128.0"
 
 [lints.rust]
 # `deny`, not `forbid`: wit-bindgen's export glue is `unsafe` by construction and expands in this
