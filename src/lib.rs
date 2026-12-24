@@ -19,6 +19,7 @@ mod rename;
 mod repo;
 mod revs;
 mod run;
+mod stat;
 
 use std::io::{Read as _, Write as _};
 

@@ -139,6 +139,13 @@ impl<'a, P: Pool> Odb<'a, P> {
         Ok(ids)
     }
 
+    /// The branch `HEAD` is on, by its full name; `None` when it is detached.
+    pub(crate) fn head_branch(&self) -> Option<String> {
+        let head = String::from_utf8_lossy(&self.head);
+        let name = head.strip_prefix("ref:")?.trim();
+        name.starts_with("refs/heads/").then(|| name.to_owned())
+    }
+
     /// Every ref, loose over packed, by name.
     pub(crate) fn refs(&mut self) -> Result<BTreeMap<String, ObjectId>, GitError> {
         let mut refs = self.packed_refs()?.clone();

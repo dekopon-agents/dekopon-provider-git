@@ -244,6 +244,16 @@ pub(crate) fn subject<'a>(mut message: &'a [u8], separator: &[u8], out: &mut Vec
     }
 }
 
+/// The values `--date` takes.
+pub(crate) fn date_style(value: &str) -> Option<DateStyle> {
+    Some(match value {
+        "short" => DateStyle::Short,
+        "iso" => DateStyle::Iso,
+        "iso-strict" => DateStyle::IsoStrict,
+        _ => return None,
+    })
+}
+
 #[derive(Clone)]
 pub(crate) enum Pretty {
     Oneline,
@@ -273,14 +283,14 @@ impl Pretty {
                         format: format.as_bytes().to_vec(),
                         terminator: true,
                     }
-                } else if value.contains('%') {
+                } else if value.is_empty() || value.contains('%') {
                     Self::User {
                         format: value.as_bytes().to_vec(),
                         terminator: true,
                     }
                 } else {
                     return Err(GitError::unsupported(format!(
-                        "git log --pretty={value}: this provider prints oneline, short, medium, full, fuller, format: and tformat:"
+                        "error: --pretty={value} is not supported by this provider; it prints oneline, short, medium, full, fuller, format: and tformat:"
                     )));
                 }
             }
@@ -293,6 +303,11 @@ impl Pretty {
             Self::User { terminator, .. } => *terminator,
             _ => false,
         }
+    }
+
+    /// An empty format, as in `--format=`: no message, and no line for one.
+    pub(crate) const fn is_empty(&self) -> bool {
+        matches!(self, Self::User { format, .. } if format.is_empty())
     }
 
     pub(crate) fn check(&self) -> Result<(), GitError> {
@@ -322,7 +337,8 @@ pub(crate) enum Field {
     ParentsAbbrev,
     Name(bool),
     Email(bool),
-    Date(bool, DateStyle),
+    /// `None` is `%ad`, in the style `--date` names.
+    Date(bool, Option<DateStyle>),
     Subject,
     Body,
     Raw,
@@ -333,7 +349,7 @@ pub(crate) enum Field {
 pub(crate) fn placeholder(rest: &[u8]) -> Result<(usize, Field), GitError> {
     let refuse = |name: &[u8]| {
         Err(GitError::unsupported(format!(
-            "git log format placeholder %{} is not supported by this provider",
+            "error: the format placeholder %{} is not supported by this provider; it takes %H %h %T %t %P %p %s %b %B %n %% %xNN, and %an %ae %ad %at %ai %aI %as, the same for the committer as %cn",
             String::from_utf8_lossy(name)
         )))
     };
@@ -365,11 +381,11 @@ pub(crate) fn placeholder(rest: &[u8]) -> Result<(usize, Field), GitError> {
             let field = match rest.get(1) {
                 Some(b'n' | b'N') => Field::Name(author),
                 Some(b'e' | b'E') => Field::Email(author),
-                Some(b'd') => Field::Date(author, DateStyle::Normal),
-                Some(b'i') => Field::Date(author, DateStyle::Iso),
-                Some(b'I') => Field::Date(author, DateStyle::IsoStrict),
-                Some(b's') => Field::Date(author, DateStyle::Short),
-                Some(b't') => Field::Date(author, DateStyle::Unix),
+                Some(b'd') => Field::Date(author, None),
+                Some(b'i') => Field::Date(author, Some(DateStyle::Iso)),
+                Some(b'I') => Field::Date(author, Some(DateStyle::IsoStrict)),
+                Some(b's') => Field::Date(author, Some(DateStyle::Short)),
+                Some(b't') => Field::Date(author, Some(DateStyle::Unix)),
                 Some(_) => return refuse(&rest[..2]),
                 None => return Ok((0, Field::Verbatim)),
             };

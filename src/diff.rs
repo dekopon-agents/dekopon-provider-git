@@ -13,6 +13,7 @@ use crate::pool::Pool;
 use crate::rename;
 use crate::revs::shorthand_base;
 use crate::run::{Out, SHORTHAND};
+use crate::stat::{self, Row, Size};
 
 pub(crate) const MODE_TYPE: u32 = 0o170_000;
 const MODE_TREE: u32 = 0o040_000;
@@ -60,12 +61,15 @@ impl Renames {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Options {
-    renames: Renames,
+    pub(crate) renames: Renames,
     name_only: bool,
     name_status: bool,
     numstat: bool,
-    patch: bool,
+    pub(crate) stat: bool,
+    /// Asked for by name. Without it the patch still prints when nothing else was asked for.
+    pub(crate) patch: bool,
     context: u32,
     full_index: bool,
 }
@@ -78,6 +82,7 @@ impl Options {
             name_only: false,
             name_status: false,
             numstat: false,
+            stat: false,
             patch: false,
             context: 3,
             full_index: false,
@@ -159,6 +164,13 @@ fn refuse(arg: &str, hint: &str) -> GitError {
     GitError::unsupported(format!(
         "error: git diff: '{arg}' is not supported by this provider{hint}"
     ))
+}
+
+/// Whether `arg` asks for `--stat` in a width or shape this provider doesn't print.
+pub(crate) fn is_stat_form(arg: &str) -> bool {
+    arg.starts_with("--stat")
+        || arg.starts_with("--dirstat")
+        || matches!(arg, "--shortstat" | "--compact-summary" | "--summary")
 }
 
 enum Bases {
@@ -279,6 +291,8 @@ pub(crate) fn diff<P: Pool>(
             "--name-only" => options.name_only = true,
             "--name-status" => options.name_status = true,
             "--numstat" => options.numstat = true,
+            "--stat" => options.stat = true,
+            "-p" | "-u" | "--patch" => options.patch = true,
             "--full-index" => options.full_index = true,
             "--no-renames" => options.renames = Renames::Skip,
             "--no-ext-diff" | "--no-textconv" | "--no-color" => {}
@@ -286,17 +300,13 @@ pub(crate) fn diff<P: Pool>(
                 arg,
                 "; renames are already found, at 50% alike or more. --no-renames turns that off",
             )),
-            "--stat" => refuse_once(refuse(
+            _ if is_stat_form(arg) => refuse_once(refuse(
                 arg,
-                " (it is a documented difference); use --numstat for per-file counts",
-            )),
-            _ if arg.starts_with("--stat=") => refuse_once(refuse(
-                arg,
-                " (it is a documented difference); use --numstat for per-file counts",
+                "; use --stat for native git's summary at 80 columns, or --numstat for exact per-file counts",
             )),
             _ => refuse_once(refuse(
                 arg,
-                "; it takes --name-only, --name-status, --numstat, -U<n>, --full-index, --no-renames and the no-op --no-ext-diff, --no-textconv and --no-color",
+                "; it takes --stat, --numstat, --name-only, --name-status, -p, -U<n>, --full-index, --no-renames and the no-op --no-ext-diff, --no-textconv and --no-color",
             )),
         }
     }
@@ -432,28 +442,30 @@ pub(crate) fn print<P: Pool>(
         }
         return Ok(());
     }
-    let patch = options.patch || !options.numstat;
-    if options.numstat {
+    let counted = options.numstat || options.stat;
+    if counted {
+        let mut rows = Vec::with_capacity(changes.len());
         for change in changes {
-            let old = options.renames.noted(content(odb, change.old))?;
-            let new = options.renames.noted(content(odb, change.new))?;
-            if is_binary(&old) || is_binary(&new) {
-                out.put(b"-\t-\t")?;
-            } else {
-                let (added, deleted) = counts(&old, &new, options.context);
-                out.put(format!("{added}\t{deleted}\t").as_bytes())?;
-            }
-            out.put(&match &change.renamed {
-                Some(Renamed { from, .. }) => both_names(from, &change.path),
-                None => quote(&change.path),
-            })?;
-            out.put(b"\n")?;
+            rows.push(row(odb, change, options)?);
         }
-        if patch {
+        if options.numstat {
+            for Row { name, size } in &rows {
+                out.put(&match size {
+                    Size::Lines { added, deleted } => format!("{added}\t{deleted}\t").into_bytes(),
+                    Size::Binary { .. } | Size::SameBinary => b"-\t-\t".to_vec(),
+                })?;
+                out.put(name)?;
+                out.put(b"\n")?;
+            }
+        }
+        if options.stat {
+            stat::print(&rows, out)?;
+        }
+        if options.patch {
             out.put(b"\n")?;
         }
     }
-    if patch {
+    if options.patch || !counted {
         let abbrev = if options.full_index {
             40
         } else {
@@ -477,6 +489,27 @@ pub(crate) fn print<P: Pool>(
         }
     }
     Ok(())
+}
+
+fn row<P: Pool>(odb: &mut Odb<'_, P>, change: &Change, options: &Options) -> Result<Row, GitError> {
+    let old = options.renames.noted(content(odb, change.old))?;
+    let new = options.renames.noted(content(odb, change.new))?;
+    let size = if !is_binary(&old) && !is_binary(&new) {
+        let (added, deleted) = counts(&old, &new, options.context);
+        Size::Lines { added, deleted }
+    } else if change.old.map(|side| side.id) == change.new.map(|side| side.id) {
+        Size::SameBinary
+    } else {
+        Size::Binary {
+            old: old.len(),
+            new: new.len(),
+        }
+    };
+    let name = match &change.renamed {
+        Some(Renamed { from, .. }) => both_names(from, &change.path),
+        None => quote(&change.path),
+    };
+    Ok(Row { name, size })
 }
 
 fn tree_of<P: Pool>(odb: &mut Odb<'_, P>, id: ObjectId) -> Result<ObjectId, GitError> {
@@ -688,7 +721,7 @@ fn quote_two(prefix: &[u8], name: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A rename as `--numstat` names it, `dir/{old => new}/file`: the directories the two paths
+/// A rename as `--numstat` and `--stat` name it, `dir/{old => new}/file`: the directories the two paths
 /// share at either end are written once.
 fn both_names(from: &[u8], to: &[u8]) -> Vec<u8> {
     if needs_quote(from) || needs_quote(to) {
