@@ -8,13 +8,13 @@ use gix_object::Kind;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::diff;
+use crate::diff::{self, Pathspec};
 use crate::error::GitError;
 use crate::index::{self, Entries, Tracked};
 use crate::layout::{self, Location};
 use crate::odb::{Odb, refname_ok};
 use crate::pack;
-use crate::pool::{FETCH_LIMITS, Io, Op, Pool, Stats, is_dir, join, limit_name};
+use crate::pool::{FETCH_LIMITS, Io, Op, Opened, Pool, Stats, is_dir, join, limit_name};
 use crate::remote::{Depth, Remote, Traffic, Transport, Want};
 use crate::repo;
 
@@ -240,14 +240,44 @@ fn checked_name(name: &[u8]) -> bool {
         && !name.contains(&0)
 }
 
-/// What a checkout writes its tree into.
+/// `prefix` and a tree or index entry's `name` under it, refused unless a checkout can write it.
+fn checked_path(prefix: &[u8], name: &[u8]) -> Result<Vec<u8>, GitError> {
+    if !checked_name(name) {
+        return Err(GitError::fatal(format!(
+            "invalid path '{}{}'",
+            String::from_utf8_lossy(prefix),
+            String::from_utf8_lossy(name)
+        )));
+    }
+    let path = [prefix, name].concat();
+    // The workspace names its files in UTF-8. A name that is not would be written under its
+    // lossy form while the index records its bytes, and git would see the file as deleted and
+    // another as untracked.
+    if std::str::from_utf8(name).is_err() {
+        return Err(GitError::fatal(format!(
+            "path is not UTF-8, which the workspace's file names must be: {}",
+            String::from_utf8_lossy(&diff::quote(&path))
+        )));
+    }
+    Ok(path)
+}
+
+/// What a checkout writes, and into what.
 enum Scope<'a, F> {
-    /// A clone's or a new worktree's directory, which this call queued and nobody else sees.
-    Fresh,
-    /// All of a worktree, moving its HEAD.
-    Full(Head<F>),
-    /// The paths named in a worktree; HEAD stays.
-    Paths(&'a [String]),
+    /// A commit into a clone's or a new worktree's directory, which this call queued and nobody
+    /// else sees.
+    Fresh(ObjectId),
+    /// A commit into all of a worktree, moving its HEAD.
+    Full(ObjectId, Head<F>),
+    /// The paths named, over whatever a worktree has there; HEAD stays.
+    Paths(Source, &'a [String]),
+}
+
+/// Where a path-limited checkout takes its blobs from.
+#[derive(Clone, Copy)]
+enum Source {
+    Commit(ObjectId),
+    Index,
 }
 
 /// The HEAD a full checkout writes, over the one it read.
@@ -262,6 +292,10 @@ struct Written {
     files: u64,
     bytes: u64,
     removed: u64,
+}
+
+fn is_blob(bytes: &[u8], id: ObjectId) -> bool {
+    gix_object::compute_hash(gix_hash::Kind::Sha1, Kind::Blob, bytes).is_ok_and(|hash| hash == id)
 }
 
 /// A queued write replaces the very file that was read, or lands only where nothing is.
@@ -461,8 +495,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 &mut odb,
                 &target,
                 &join(&gitdir_path, "index"),
-                head,
-                Scope::Fresh,
+                Scope::Fresh(head),
             )?
         };
         self.out.push_str(&format!(
@@ -617,32 +650,57 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         let Some(worktree) = location.worktree.clone() else {
             return Err(GitError::fatal("this operation must be run in a work tree"));
         };
-        let (rev, paths) = match args.split_first() {
-            Some((rev, rest)) if !rev.starts_with('-') || rev == "--" => {
-                let paths: Vec<String> = rest.iter().filter(|arg| *arg != "--").cloned().collect();
-                (rev.clone(), paths)
+        let (before, named) = match args.iter().position(|arg| arg == "--") {
+            Some(at) => (&args[..at], Some(&args[at + 1..])),
+            None => (args, None),
+        };
+        if let Some(option) = before.iter().find(|arg| arg.starts_with('-')) {
+            return Err(GitError::unsupported(format!(
+                "error: git checkout: '{option}' is not supported by this provider; it takes REV, or [REV] -- PATH..."
+            )));
+        }
+        let (rev, paths) = match (before, named) {
+            ([], None) => {
+                return Err(usage(
+                    "error: git checkout: name the revision to check out, or the files to restore, as in git checkout -- FILE",
+                ));
             }
-            Some((option, _)) => {
-                return Err(GitError::unsupported(format!(
-                    "error: git checkout: '{option}' is not supported by this provider; it takes REV [-- PATH...]"
+            ([], Some([])) => {
+                return Err(usage(
+                    "error: git checkout: name the files to restore after --, as in git checkout -- FILE",
+                ));
+            }
+            ([], Some(paths)) => (None, paths),
+            ([rev], Some(paths)) => (Some(rev), paths),
+            ([rev, paths @ ..], None) => (Some(rev), paths),
+            (revs, Some(_)) => {
+                return Err(GitError::fatal(format!(
+                    "only one reference expected, {} given.",
+                    revs.len()
                 )));
             }
-            None => return Err(usage("error: git checkout: name the revision to check out")),
         };
         let head_path = join(&location.gitdir, "HEAD");
         let (held, head) = self.io.read_held(&head_path)?.unzip();
         let mut odb = Odb::with_head(self.io.at(&location.common), head.unwrap_or_default());
-        let partial = (!paths.is_empty()).then_some(paths.as_slice());
+        let index_path = join(&location.gitdir, "index");
+        let Some(rev) = rev else {
+            let scope = Scope::Paths(Source::Index, paths);
+            let written = self.check_out(&mut odb, &worktree, &index_path, scope)?;
+            self.report(&written, &worktree);
+            return Ok(());
+        };
         // A full checkout of a local branch's name takes the branch's commit, as native git does,
         // even where a tag of the same name resolves first as a revision.
         let local = format!("refs/heads/{rev}");
-        let branch = match partial {
-            None if refname_ok(&local) => odb.refs()?.get(&local).copied(),
-            _ => None,
+        let branch = if paths.is_empty() && refname_ok(&local) {
+            odb.refs()?.get(&local).copied()
+        } else {
+            None
         };
         let commit = match branch {
             Some(id) => odb.peel(id, Kind::Commit)?,
-            None => Self::commit_of(&mut odb, &rev)?,
+            None => Self::commit_of(&mut odb, rev)?,
         }
         .ok_or_else(|| {
             GitError::exit1(format!(
@@ -653,33 +711,39 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             .commit(&commit)?
             .map(|commit| commit.raw)
             .unwrap_or_default();
-        let scope = partial.map_or_else(
-            || {
-                Scope::Full(Head {
+        let scope = if paths.is_empty() {
+            let text = match branch {
+                Some(_) => format!("ref: {local}\n"),
+                None => format!("{commit}\n"),
+            };
+            Scope::Full(
+                commit,
+                Head {
                     path: head_path,
-                    text: match branch {
-                        Some(_) => format!("ref: {local}\n"),
-                        None => format!("{commit}\n"),
-                    },
+                    text,
                     expect: over(held),
-                })
-            },
-            Scope::Paths,
-        );
-        let index_path = join(&location.gitdir, "index");
-        let written = self.check_out(&mut odb, &worktree, &index_path, commit, scope)?;
-        if partial.is_none() {
+                },
+            )
+        } else {
+            Scope::Paths(Source::Commit(commit), paths)
+        };
+        let written = self.check_out(&mut odb, &worktree, &index_path, scope)?;
+        if paths.is_empty() {
             self.out.push_str(&format!(
                 "HEAD is now at {} {}\n",
                 &commit.to_hex().to_string()[..7],
                 subject(&raw)
             ));
         }
+        self.report(&written, &worktree);
+        Ok(())
+    }
+
+    fn report(&mut self, written: &Written, worktree: &str) {
         self.out.push_str(&format!(
             "Updated {} files ({} bytes) and removed {} in '{worktree}'.\n",
             written.files, written.bytes, written.removed
         ));
-        Ok(())
     }
 
     fn worktree(&mut self, args: &[String]) -> Result<(), GitError> {
@@ -759,7 +823,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             None
         } else {
             let index_path = join(&wt_gitdir, "index");
-            Some(self.check_out(&mut odb, &target, &index_path, commit, Scope::Fresh)?)
+            Some(self.check_out(&mut odb, &target, &index_path, Scope::Fresh(commit))?)
         };
         self.out
             .push_str(&format!("Preparing worktree (detached HEAD {short})\n"));
@@ -780,24 +844,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         let mut stack = vec![(Vec::new(), tree)];
         while let Some((prefix, tree)) = stack.pop() {
             for (name, mode, id) in odb.tree(&tree)? {
-                if !checked_name(&name) {
-                    return Err(GitError::fatal(format!(
-                        "invalid path '{}{}'",
-                        String::from_utf8_lossy(&prefix),
-                        String::from_utf8_lossy(&name)
-                    )));
-                }
-                let mut path = prefix.clone();
-                path.extend_from_slice(&name);
-                // The workspace names its files in UTF-8. A name that is not would be written
-                // under its lossy form while the index records its bytes, and git would see the
-                // file as deleted and another as untracked.
-                if std::str::from_utf8(&name).is_err() {
-                    return Err(GitError::fatal(format!(
-                        "path is not UTF-8, which the workspace's file names must be: {}",
-                        String::from_utf8_lossy(&diff::quote(&path))
-                    )));
-                }
+                let mut path = checked_path(&prefix, &name)?;
                 if mode == 0o040_000 {
                     path.push(b'/');
                     stack.push((path, id));
@@ -809,28 +856,23 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         Ok(entries)
     }
 
-    /// Checks out `commit`'s tree, or the paths `scope` names, into `worktree` and records it in
-    /// `index_path`. Whatever refuses it, the pool's headroom included, does so before anything
-    /// is queued. In a worktree that exists, each replace and remove holds only while the path
-    /// has the very file read here, and a new file only while its path is vacant.
+    /// Checks out what `scope` names into `worktree` and records it in `index_path`. Whatever
+    /// refuses it, the pool's headroom included, does so before anything is queued. In a worktree
+    /// that exists, each replace and remove holds only while the path has the very file read here,
+    /// and a new file only while its path is vacant.
     #[allow(clippy::too_many_lines)]
     fn check_out(
         &self,
         odb: &mut Odb<'_, P>,
         worktree: &str,
         index_path: &str,
-        commit: ObjectId,
         scope: Scope<'_, P::File>,
     ) -> Result<Written, GitError> {
-        let (fresh, partial, head) = match scope {
-            Scope::Fresh => (true, None, None),
-            Scope::Full(head) => (false, None, Some(head)),
-            Scope::Paths(paths) => (false, Some(paths), None),
+        let (source, fresh, partial, head) = match scope {
+            Scope::Fresh(commit) => (Source::Commit(commit), true, None, None),
+            Scope::Full(commit, head) => (Source::Commit(commit), false, None, Some(head)),
+            Scope::Paths(source, paths) => (source, false, Some(paths), None),
         };
-        let tree = odb
-            .peel(commit, Kind::Tree)?
-            .ok_or_else(|| GitError::fatal(format!("reference is not a tree: {commit}")))?;
-        let mut target = Self::flatten(odb, tree)?;
         let (held_index, old_index) = if fresh {
             (None, None)
         } else {
@@ -839,6 +881,15 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         let old = old_index
             .as_deref()
             .map_or_else(|| Ok(Entries::new()), index::read)?;
+        let mut target = match source {
+            Source::Commit(commit) => {
+                let tree = odb
+                    .peel(commit, Kind::Tree)?
+                    .ok_or_else(|| GitError::fatal(format!("reference is not a tree: {commit}")))?;
+                Self::flatten(odb, tree)?
+            }
+            Source::Index => old.clone(),
+        };
         // A full checkout of a worktree with an index keeps what is staged: an index entry that
         // HEAD's tree lacks, or holds with another blob or mode. A path-limited checkout
         // replaces the entries it names, as native git's does.
@@ -862,33 +913,61 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         } else {
             BTreeSet::new()
         };
-        if let Some(specs) = partial {
-            for spec in specs {
-                let spec = spec.trim_end_matches('/');
-                let hit = target.keys().any(|path| {
-                    path == spec.as_bytes() || path.starts_with(format!("{spec}/").as_bytes())
-                });
-                if spec.is_empty() || !hit {
-                    return Err(GitError::exit1(format!(
-                        "error: pathspec '{spec}' did not match any file(s) known to git"
-                    )));
+        if let Some(args) = partial {
+            let specs = args
+                .iter()
+                .map(|arg| Pathspec::parse("checkout", std::slice::from_ref(arg)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let missed: Vec<String> = args
+                .iter()
+                .zip(&specs)
+                .filter(|(_, spec)| !target.keys().any(|path| spec.file(path)))
+                .map(|(arg, _)| {
+                    format!("error: pathspec '{arg}' did not match any file(s) known to git")
+                })
+                .collect();
+            if !missed.is_empty() {
+                return Err(GitError::exit1(missed.join("\n")));
+            }
+            target.retain(|path, _| specs.iter().any(|spec| spec.file(path)));
+        }
+        if matches!(source, Source::Index) {
+            for path in target.keys() {
+                let mut prefix = Vec::new();
+                for name in path.split(|&byte| byte == b'/') {
+                    prefix = checked_path(&prefix, name)?;
+                    prefix.push(b'/');
                 }
             }
-            target.retain(|path, _| {
-                specs.iter().any(|spec| {
-                    let spec = spec.trim_end_matches('/');
-                    path == spec.as_bytes() || path.starts_with(format!("{spec}/").as_bytes())
-                })
-            });
         }
-        let writes: Vec<Vec<u8>> = target
-            .iter()
-            .filter(|(path, tracked)| {
-                old.get(*path)
-                    .is_none_or(|was| was.id != tracked.id || was.mode != tracked.mode)
-            })
-            .map(|(path, _)| path.clone())
-            .collect();
+        let display = |path: &[u8]| join(worktree, &String::from_utf8_lossy(path));
+        // The files read here and below, by path, for the changes that name them.
+        let mut held: BTreeMap<Vec<u8>, P::File> = BTreeMap::new();
+        let mut writes: Vec<Vec<u8>> = Vec::new();
+        for (path, now) in &target {
+            let was = old.get(path);
+            let listed = was.is_some_and(|was| was.id == now.id && was.mode == now.mode);
+            let stands = match was {
+                Some(was) if partial.is_some() && was.mode != GITLINK && now.mode != GITLINK => {
+                    match self.io.open(&display(path))? {
+                        Some(found)
+                            if listed && self.holds(odb, &display(path), &found, was)? =>
+                        {
+                            true
+                        }
+                        Some(found) => {
+                            held.insert(path.clone(), found.file);
+                            false
+                        }
+                        None => false,
+                    }
+                }
+                _ => listed,
+            };
+            if !stands {
+                writes.push(path.clone());
+            }
+        }
         let removes: Vec<Vec<u8>> = if partial.is_some() {
             Vec::new()
         } else {
@@ -897,7 +976,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 .cloned()
                 .collect()
         };
-        let display = |path: &[u8]| join(worktree, &String::from_utf8_lossy(path));
         let mut dirs: BTreeSet<String> = BTreeSet::new();
         for path in &writes {
             let text = String::from_utf8_lossy(path).into_owned();
@@ -913,8 +991,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             }
         }
         let mut new_dirs: Vec<&String> = Vec::new();
-        // The files read below, by path, for the changes that name them.
-        let mut held: BTreeMap<&[u8], P::File> = BTreeMap::new();
         if fresh {
             new_dirs.extend(&dirs);
         } else {
@@ -960,6 +1036,17 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                     Some(_) if staged.contains(path) => {
                         changed.push(String::from_utf8_lossy(path).into_owned());
                     }
+                    // A named file is replaced whatever is in it, but a directory in its place
+                    // could hold somebody's only copy.
+                    Some(was)
+                        if partial.is_some()
+                            && was.mode != GITLINK
+                            && target.get(path).is_some_and(|now| now.mode != GITLINK) =>
+                    {
+                        if !held.contains_key(path) && self.io.stat(&host)?.is_some() {
+                            untracked.push(String::from_utf8_lossy(path).into_owned());
+                        }
+                    }
                     // A submodule's directory stays when only its commit moves.
                     Some(was)
                         if was.mode == GITLINK
@@ -974,15 +1061,8 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                         Some(_) => changed.push(String::from_utf8_lossy(path).into_owned()),
                     },
                     Some(was) => match self.io.read_held(&host)? {
-                        Some((file, bytes))
-                            if gix_object::compute_hash(
-                                gix_hash::Kind::Sha1,
-                                Kind::Blob,
-                                &bytes,
-                            )
-                            .is_ok_and(|id| id == was.id) =>
-                        {
-                            held.insert(path, file);
+                        Some((file, bytes)) if is_blob(&bytes, was.id) => {
+                            held.insert(path.clone(), file);
                         }
                         // A directory where the file was is a local change too.
                         None if self.io.stat(&host)?.is_some() => {
@@ -1025,6 +1105,14 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         }
         // Each written file, the index and HEAD hold their bytes and an entry until the call ends,
         // beside what they replace, and a queued removal frees nothing until then.
+        // An entry whose file stays keeps the size it has; a written one takes its blob's below.
+        for (path, tracked) in &mut target {
+            if let Some(was) = old.get(path)
+                && was.id == tracked.id
+            {
+                tracked.size = was.size;
+            }
+        }
         let mut need_bytes: u64 = 0;
         for path in &writes {
             let tracked = target.get_mut(path).ok_or_else(|| {
@@ -1039,13 +1127,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                     .ok_or_else(|| GitError::fatal(format!("unable to read {}", tracked.id)))?;
                 tracked.size = u32::try_from(size).unwrap_or(u32::MAX);
                 need_bytes += size;
-            }
-        }
-        for (path, tracked) in &mut target {
-            if let Some(was) = old.get(path)
-                && was.id == tracked.id
-            {
-                tracked.size = was.size;
             }
         }
         let files: Vec<(&Vec<u8>, ObjectId)> = writes
@@ -1083,6 +1164,10 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         };
         let index_bytes = index::write(&all)?;
         let usage = self.io.usage()?;
+        let what = match source {
+            Source::Commit(commit) => commit.to_string(),
+            Source::Index => "the index".to_owned(),
+        };
         let (head_bytes, head_entries) = head
             .as_ref()
             .map_or((0, 0), |head| (head.text.len() as u64, 1));
@@ -1091,7 +1176,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         let entries_free = usage.max_files.saturating_sub(usage.files);
         if bytes_needed > usage.headroom_bytes {
             return Err(GitError::quota(format!(
-                "checking out {commit} into '{worktree}' needs {bytes_needed} bytes; the workspace has {} bytes of headroom under its {} limit, {} short; nothing was written",
+                "checking out {what} into '{worktree}' needs {bytes_needed} bytes; the workspace has {} bytes of headroom under its {} limit, {} short; nothing was written",
                 usage.headroom_bytes,
                 limit_name(usage.limiting),
                 bytes_needed - usage.headroom_bytes
@@ -1099,7 +1184,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         }
         if entries_needed > entries_free {
             return Err(GitError::quota(format!(
-                "checking out {commit} into '{worktree}' needs {entries_needed} entries; the workspace has {entries_free} free under its {} limit, {} short; nothing was written",
+                "checking out {what} into '{worktree}' needs {entries_needed} entries; the workspace has {entries_free} free under its {} limit, {} short; nothing was written",
                 limit_name(dekopon_provider_sdk::provider::workspace::QuotaLimit::PoolFiles),
                 entries_needed - entries_free
             )));
@@ -1163,6 +1248,24 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         }
         batch.flush()?;
         Ok(written)
+    }
+
+    /// Whether the file found at `host` has the bytes of the blob its index entry `was` names.
+    /// They are read only when the size is the blob's, or the one the index gives it.
+    fn holds(
+        &self,
+        odb: &mut Odb<'_, P>,
+        host: &str,
+        found: &Opened<P::File>,
+        was: &Tracked,
+    ) -> Result<bool, GitError> {
+        // Native git can record another size than the blob's, zero for one, so a size that
+        // differs is checked against the object.
+        if u64::from(was.size) != found.size && odb.header(&was.id)? != Some(found.size) {
+            return Ok(false);
+        }
+        let bytes = self.io.read(&found.file, host, 0, found.size)?;
+        Ok(is_blob(&bytes, was.id))
     }
 
     /// Looks for what hides a tracked `path` the worktree no longer has: an ancestor that is not

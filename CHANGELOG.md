@@ -10,8 +10,12 @@
 - `git show` takes `-s`, `--oneline`, `--format=` and `--date=`, and `git show` and `git diff` take `-p`.
 - `git log` takes `--decorate`, `--all`, and `--date=short`, `iso` or `iso-strict`.
 
+- `git checkout -- PATH...` brings files back as they were last staged. `.` and `./FILE` work as a PATH.
+
 ### Changed
 
+- `git hash-object --stdin` with nothing piped in is a usage error, exit 2. Before, it printed the empty blob's id. An empty pipe still does.
+- `-C`, `--git-dir` and `--no-pager` come before the command word, as in native git. Before, one right after it was taken too.
 - `git diff` finds renames, as native git does by default. `--no-renames` prints a deletion and an addition, as before.
 - `clone`, `worktree add` and `checkout` apply whole when the call succeeds, or not at all. A new clone or worktree is built out of sight and appears whole; `DIR.incomplete` is gone.
 - A checkout is refused, with the path named, when another writer changes a file, the index or `HEAD` that it read, and `clone` and `worktree add` when something appears at DIR. Before, a checkout replaced such a file.
@@ -21,6 +25,8 @@
 
 ### Fixed
 
+- `git checkout REV -- PATH...` writes a named file that was edited or deleted. Before, it compared only the index, printed `Updated 0 files` and left the edit, or refused it as a local change.
+- `git log -- PATH` keeps its `--` when nothing comes before it.
 - A clone or `worktree add` that fails or is killed part-way leaves nothing in the workspace, and its quota comes back.
 
 ## 0.2.0 - 2026-12-23

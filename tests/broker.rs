@@ -133,6 +133,19 @@ fn clone_fetch_checkout_and_worktree_add_go_to_git_fetch() {
         proposed(&["-C", "repos/head", "checkout", "HEAD", "--", "src/"]).1,
         json!({"repository": "repos/head", "command": "checkout", "args": ["HEAD", "--", "src/"]})
     );
+    // The `--` that comes first is what tells a file from a revision.
+    assert_eq!(
+        proposed(&["-C", "repos/head", "checkout", "--", "README.md", "-C"]).1,
+        json!({"repository": "repos/head", "command": "checkout", "args": ["--", "README.md", "-C"]})
+    );
+    assert_eq!(
+        proposed(&["checkout", "README.md"]).1["args"],
+        json!(["README.md"])
+    );
+    assert_eq!(
+        proposed(&["log", "--", "src/"]).1["args"],
+        json!(["--", "src/"])
+    );
     assert_eq!(
         proposed(&[
             "-C",
@@ -154,10 +167,25 @@ fn clone_fetch_checkout_and_worktree_add_go_to_git_fetch() {
 
 #[test]
 fn hash_object_stdin_is_its_own_capability() {
-    assert_eq!(
-        proposed(&["hash-object", "--stdin"]),
-        ("git.hash".to_owned(), json!({}))
-    );
+    match propose(&["hash-object", "--stdin"], true) {
+        CommandRunOutcome::Proposed {
+            capability, input, ..
+        } => assert_eq!((capability.as_str(), input), ("git.hash", json!({}))),
+        other => panic!("{other:?}"),
+    }
+    match propose(&["hash-object", "--stdin"], false) {
+        CommandRunOutcome::Failed { error } => {
+            assert_eq!(error.code, "usage");
+            assert!(
+                error
+                    .message
+                    .starts_with("git hash-object --stdin: nothing was piped in"),
+                "{}",
+                error.message
+            );
+        }
+        other => panic!("{other:?}"),
+    }
     assert!(usage(&["hash-object", "-w", "--stdin"]).contains("read-only"));
     assert!(usage(&["hash-object", "README.md"]).contains("--stdin"));
 }
@@ -174,21 +202,24 @@ fn other_git_commands_are_refused_by_name() {
         CommandRunOutcome::Rendered { status, .. } => assert_eq!(status, 2),
         other => panic!("{other:?}"),
     }
-    match propose(&["--help"], false) {
-        CommandRunOutcome::Rendered { status, stdout, .. } => {
-            assert_eq!(status, 0);
-            assert!(stdout.contains("hash-object --stdin"));
-            for line in [
-                "show COMMIT",
-                "log [RANGE] -- PATH...",
-                "--no-renames",
-                "diff --stat BASE HEAD and show --stat COMMIT",
-                "show -s",
-                "log --decorate",
-            ] {
-                assert!(stdout.contains(line), "{line}: {stdout}");
-            }
+    for words in [&["--help"][..], &["checkout", "--help"], &["log", "-h"]] {
+        let CommandRunOutcome::Rendered { status, stdout, .. } = propose(words, false) else {
+            panic!("{words:?} prints the help page");
+        };
+        assert_eq!(status, 0);
+        assert!(stdout.starts_with("git over repositories"), "{stdout}");
+        for line in [
+            "hash-object --stdin",
+            "show COMMIT",
+            "log [RANGE] -- PATH...",
+            "--no-renames",
+            "diff --stat BASE HEAD and show --stat COMMIT",
+            "show -s",
+            "log --decorate",
+            "checkout -- FILE",
+            "worktree add",
+        ] {
+            assert!(stdout.contains(line), "{line}: {stdout}");
         }
-        other => panic!("{other:?}"),
     }
 }

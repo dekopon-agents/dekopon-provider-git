@@ -1578,6 +1578,19 @@ fn a_checkout_queues_what_differs_and_matches_native_git() {
     let wt = pool_dir.join("wt");
     assert_eq!(files(&wt, &[".git"]), base);
     assert_eq!(clean(&wt), "");
+
+    // Its index is in the repository's own directory, and a file is restored from there.
+    write(&wt.join("keep.txt"), b"edited\n");
+    std::fs::remove_file(wt.join("drop.txt")).unwrap();
+    succeeded(&run(
+        &pool,
+        &fx,
+        Some("wt"),
+        FetchCommand::Checkout,
+        &["--", "keep.txt", "drop.txt"],
+    ));
+    assert_eq!(files(&wt, &[".git"]), base);
+    assert_eq!(clean(&wt), "");
 }
 
 /// A checkout refused part-way, or killed, leaves every file, the index and `HEAD` as they were:
@@ -3218,4 +3231,292 @@ fn proof_of_concept() {
             .sum::<usize>(),
         files(&pool_dir, &[]).len()
     );
+}
+
+/// A copy of `wide` in `pool_dir` for native git to run the same command in.
+fn twin(pool_dir: &Path, name: &str) -> PathBuf {
+    let to = pool_dir.with_extension(name);
+    let _ = std::fs::remove_dir_all(&to);
+    for (path, bytes) in pool_entries(&pool_dir.join("wide")) {
+        match bytes {
+            Some(bytes) => write(&to.join(path), &bytes),
+            None => std::fs::create_dir_all(to.join(path)).unwrap(),
+        }
+    }
+    to
+}
+
+/// The files, the index and what `git status` says of them.
+fn state(repo: &Path) -> (BTreeMap<String, Vec<u8>>, String, String) {
+    let index = ok(repo, &["ls-files", "-s"]);
+    let status = ok(repo, &["status", "--porcelain", "-uall"]);
+    (files(repo, &[".git"]), index, status)
+}
+
+/// A path-limited checkout brings each named file back whatever was done to it, and touches no
+/// other: files, index, status and the count of files written are native git's.
+#[test]
+fn a_named_file_comes_back_as_native_git_brings_it_back() {
+    type Edit = fn(&Path);
+    let edited: Edit = |at| write(&at.join("keep.txt"), b"edited, and longer\n");
+    let deleted: Edit = |at| std::fs::remove_file(at.join("keep.txt")).unwrap();
+    let emptied: Edit = |at| write(&at.join("keep.txt"), b"");
+    let same_size: Edit = |at| write(&at.join("keep.txt"), b"KEPT\n");
+    let two: Edit = |at| {
+        write(&at.join("keep.txt"), b"edited\n");
+        std::fs::remove_dir_all(at.join("pkg/m1")).unwrap();
+        write(&at.join("mine.txt"), b"untracked\n");
+    };
+    let staged: Edit = |at| {
+        write(&at.join("keep.txt"), b"staged\n");
+        ok(at, &["add", "keep.txt"]);
+        write(&at.join("keep.txt"), b"edited since\n");
+    };
+    let removed: Edit = |at| {
+        ok(at, &["rm", "-q", "keep.txt"]);
+    };
+    let other: Edit = |at| {
+        write(&at.join("pkg/m0/f0.txt"), b"edited\n");
+        write(&at.join("keep.txt"), b"edited too\n");
+    };
+    // An index entry native git made without looking at the file gives its size as zero.
+    let unsized_entry: Edit = |at| {
+        let blob = ok(at, &["rev-parse", "HEAD:keep.txt"]);
+        let entry = format!("100644,{blob},keep.txt");
+        ok(at, &["update-index", "--cacheinfo", &entry]);
+    };
+    let none: Edit = |_| {};
+    let fx = wide();
+    let head = fx.head.as_str();
+    let mut cases: Vec<(&str, Edit, Vec<&str>, usize)> = Vec::new();
+    for (name, edit) in [
+        ("edited", edited),
+        ("deleted", deleted),
+        ("emptied", emptied),
+        ("same size", same_size),
+    ] {
+        cases.push((name, edit, vec!["HEAD", "--", "keep.txt"], 1));
+        cases.push((name, edit, vec!["--", "keep.txt"], 1));
+    }
+    cases.extend([
+        ("dot slash", edited, vec!["--", "./keep.txt"], 1),
+        ("no dashes", edited, vec!["HEAD", "keep.txt"], 1),
+        ("all of it", two, vec!["--", "."], 11),
+        ("all of HEAD", two, vec!["HEAD", "--", "."], 11),
+        ("no size", unsized_entry, vec!["--", "keep.txt"], 0),
+        ("staged, HEAD", staged, vec!["HEAD", "--", "keep.txt"], 1),
+        ("staged, index", staged, vec!["--", "keep.txt"], 1),
+        ("git rm", removed, vec!["HEAD", "--", "keep.txt"], 1),
+        ("other", other, vec![head, "--", "pkg/m0/f0.txt"], 1),
+        ("nothing to do", none, vec!["HEAD", "--", "."], 0),
+    ]);
+    let pool_dir = wide_clone(&fx, "restore");
+    let wide = pool_dir.join("wide");
+    let clean = pool_entries(&wide);
+    for (name, edit, args, count) in cases {
+        let case = format!("{name}: {args:?}");
+        edit(&wide);
+        let theirs = twin(&pool_dir, "native");
+        let (_, stderr, status) = native(&theirs, &[&["checkout"], &args[..]].concat());
+        let stderr = String::from_utf8_lossy(&stderr);
+        assert_eq!(status, 0, "{case}: {stderr}");
+        // Native git counts them only when there is no `--`.
+        assert!(
+            args.contains(&"--") || stderr.starts_with(&format!("Updated {count} path")),
+            "{case}: {stderr}"
+        );
+        let (pool, log) = recording(&pool_dir);
+        let outcome = run(&pool, &fx, Some("wide"), FetchCommand::Checkout, &args);
+        let out = succeeded(&outcome);
+        assert!(
+            out.starts_with(&format!("Updated {count} files ")),
+            "{case}: {out}"
+        );
+        if name == "other" {
+            assert!(
+                !log.borrow().iter().any(|call| call.path == "wide/keep.txt"),
+                "{case}: a file that isn't named is not looked at"
+            );
+        }
+        assert_eq!(state(&wide), state(&theirs), "{case}");
+        std::fs::remove_dir_all(&wide).unwrap();
+        for (path, bytes) in &clean {
+            match bytes {
+                Some(bytes) => write(&wide.join(path), bytes),
+                None => std::fs::create_dir_all(wide.join(path)).unwrap(),
+            }
+        }
+    }
+}
+
+/// What a path-limited checkout refuses, it refuses whole, with the edited file it also names
+/// left as it was: a path nothing matches, in native git's words, and work it can't bring back.
+#[test]
+fn a_refused_restore_changes_nothing() {
+    let fx = wide();
+    let pool_dir = wide_clone(&fx, "refused");
+    let wide = pool_dir.join("wide");
+    write(&wide.join("keep.txt"), b"edited\n");
+    // Untracked work where a named file goes, and where its directory goes.
+    std::fs::remove_file(wide.join("drop.txt")).unwrap();
+    write(&wide.join("drop.txt/mine"), b"mine\n");
+    std::fs::remove_dir_all(wide.join("docs")).unwrap();
+    write(&wide.join("docs"), b"mine\n");
+    write(&wide.join("add.txt"), b"mine\n");
+    // A name the workspace cannot hold.
+    let blob = ok(&wide, &["rev-parse", "HEAD:keep.txt"]);
+    let entry = format!("100644 {blob}\t\"odd/caf\\351.txt\"\n");
+    make_object(&wide, &["update-index", "--add", "--index-info"], &entry);
+    let before = pool_entries(&pool_dir);
+    let refused = |args: &[&str]| {
+        let outcome = run(
+            &Dir::new(&pool_dir),
+            &fx,
+            Some("wide"),
+            FetchCommand::Checkout,
+            args,
+        );
+        assert_eq!(pool_entries(&pool_dir), before, "{args:?}");
+        failed(&outcome)
+    };
+    for args in [
+        &["HEAD", "--", "keep.txt", "nope", "./nor/this"][..],
+        &["--", "keep.txt", "nope", "./nor/this"],
+        &["--", "keep.txt/"],
+        &["--", "--", "keep.txt"],
+        &["HEAD", "keep.txt", "--", "keep.txt"],
+        &["--", "keep.txt", ""],
+    ] {
+        let (_, stderr, status) =
+            native(&twin(&pool_dir, "native"), &[&["checkout"], args].concat());
+        let theirs = String::from_utf8_lossy(&stderr).trim_end().to_owned();
+        assert_eq!(
+            refused(args),
+            (u8::try_from(status).unwrap(), theirs),
+            "{args:?}"
+        );
+    }
+    let head = fx.head.as_str();
+    for (args, status, says) in [
+        (&["--"][..], 2, "git checkout -- FILE"),
+        (&[], 2, "git checkout -- FILE"),
+        // Native git restores it; this provider asks for the `--`.
+        (&["keep.txt"], 1, "error: pathspec 'keep.txt' did not match"),
+        (&["-f", "--", "keep.txt"], 129, "'-f' is not supported"),
+        (
+            &["--", "keep.txt", "*.txt"],
+            129,
+            "error: git checkout: glob",
+        ),
+        (
+            &["--", "keep.txt", "drop.txt"],
+            1,
+            "untracked working tree files would be overwritten by checkout:\n\tdrop.txt\n",
+        ),
+        (
+            &["HEAD", "--", "keep.txt", "docs"],
+            1,
+            "untracked working tree files would be overwritten by checkout:\n\tdocs\n",
+        ),
+        (
+            &[head, "--", "keep.txt", "add.txt"],
+            1,
+            "untracked working tree files would be overwritten by checkout:\n\tadd.txt\n",
+        ),
+        (&["--", "keep.txt", "odd"], 128, "path is not UTF-8"),
+    ] {
+        let (got, message) = refused(args);
+        assert_eq!(got, status, "{args:?}: {message}");
+        assert!(message.contains(says), "{args:?}: {message}");
+    }
+}
+
+/// Another writer's change to a named file after the checkout read it refuses the call, though
+/// the file was already edited when it was read, or missing.
+#[test]
+fn an_edit_during_a_restore_is_kept() {
+    let fx = wide();
+    let pool_dir = wide_clone(&fx, "raced");
+    let wide = pool_dir.join("wide");
+    for (missing, why) in [(false, Refusal::Changed), (true, Refusal::AlreadyExists)] {
+        write(&wide.join("keep.txt"), b"edited, and longer\n");
+        write(&wide.join("drop.txt"), b"edited\n");
+        if missing {
+            std::fs::remove_file(wide.join("keep.txt")).unwrap();
+        }
+        let mut expected = pool_entries(&pool_dir);
+        let pool = Dir::hooked(
+            &pool_dir,
+            once_at("usage", "", |writer| {
+                writer.put("wide/keep.txt", b"theirs\n");
+            }),
+        );
+        assert_eq!(
+            conflict(
+                &pool,
+                &fx,
+                Some("wide"),
+                FetchCommand::Checkout,
+                &["--", "."]
+            ),
+            ("/wide/keep.txt".to_owned(), why)
+        );
+        expected.insert("wide/keep.txt".to_owned(), Some(b"theirs\n".to_vec()));
+        assert_eq!(pool_entries(&pool_dir), expected);
+    }
+}
+
+/// Two edited files of 800 come back within the broker's default calls, and only they and the
+/// index are written. A submodule among them is left alone, with the work in it.
+#[test]
+fn a_restore_of_a_directory_writes_only_what_was_edited() {
+    let tmp = TempDir::new("many");
+    let app = tmp.0.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    ok(&app, &["init", "-q", "-b", "main"]);
+    for n in 0..800 {
+        let text = format!("// file {n}\n").repeat(n % 40 + 1);
+        write(
+            &app.join(format!("src/d{}/f{n}.rs", n % 20)),
+            text.as_bytes(),
+        );
+    }
+    let first = commit_all(&app, "many", 1_700_000_000);
+    let sub = format!("160000,{first},src/sub");
+    ok(&app, &["update-index", "--add", "--cacheinfo", &sub]);
+    let ident = ["-c", "user.name=A", "-c", "user.email=a@example.com"];
+    ok(&app, &[&ident[..], &["commit", "-q", "-m", "sub"]].concat());
+    ok(&app, &["repack", "-adq"]);
+    write(&app.join("src/sub/work.txt"), b"mine\n");
+    let clean = state(&app);
+    let edited = ["src/d3/f3.rs", "src/d7/f47.rs"];
+    for args in [["HEAD", "--", "src/"], ["HEAD", "--", "."]] {
+        write(&app.join(edited[0]), b"edited\n");
+        let text = std::fs::read_to_string(app.join(edited[1])).unwrap();
+        write(
+            &app.join(edited[1]),
+            text.replace("file", "FILE").as_bytes(),
+        );
+        let (pool, log) = recording(&tmp.0);
+        let outcome = start(
+            &pool,
+            "http://127.0.0.1:1",
+            Some("app"),
+            FetchCommand::Checkout,
+            &args,
+        );
+        let out = succeeded(&outcome);
+        let ended = pool.finish(true).unwrap();
+        assert!(out.starts_with("Updated 2 files "), "{out}");
+        println!(
+            "{} workspace calls, {} bytes read",
+            ended.operations, outcome.stats.read_bytes
+        );
+        assert_eq!(u64::from(outcome.stats.calls), ended.operations);
+        assert!(ended.operations < 4_096, "{}", ended.operations);
+        let wrote =
+            [edited[0], edited[1], ".git/index"].map(|path| ("write", format!("app/{path}")));
+        assert_eq!(queued(&log), BTreeSet::from(wrote));
+        assert_eq!(state(&app), clean);
+    }
 }
