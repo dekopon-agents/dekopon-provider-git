@@ -11,6 +11,7 @@
 - `git log` takes `--decorate`, `--all`, and `--date=short`, `iso` or `iso-strict`.
 
 - `git checkout -- PATH...` brings files back as they were last staged. `.` and `./FILE` work as a PATH.
+- `git clone --branch NAME`, or `-b NAME`, clones that branch or tag in the same three requests. A NAME the remote doesn't have is refused with native git's message, exit 128, and nothing is written.
 
 ### Changed
 

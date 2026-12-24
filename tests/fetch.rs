@@ -736,6 +736,180 @@ fn a_non_bare_clone_checks_out_head_and_reads_through_git_read() {
     assert_eq!(read.stdout, native(&theirs, &["log", "--format=%H %s"]).0);
 }
 
+/// The fixture with branches and tags for `clone --branch`. `v1` is a tag that begins another
+/// tag's name, `both` a branch and a tag on different commits, and `file` a tag on a blob.
+fn named_fixture() -> Fixture {
+    let fx = fixture();
+    let srv = fx.tmp.0.join("srv/acme/app.git");
+    ok(&srv, &["branch", "topic/one", &fx.r3]);
+    ok(&srv, &["branch", "both", &fx.head]);
+    ok(&srv, &["tag", "both", &fx.r3]);
+    ok(&srv, &["tag", "light", &fx.head]);
+    ok(&srv, &["tag", "v1.2", &fx.base]);
+    ok(&srv, &["tag", "file", &format!("{}:README.md", fx.head)]);
+    for (tag, target) in [("v1", fx.head.as_str()), ("nested", "v1")] {
+        ok(
+            &srv,
+            &[
+                "-c",
+                "user.name=A",
+                "-c",
+                "user.email=a@example.com",
+                "tag",
+                "-a",
+                "-m",
+                tag,
+                tag,
+                target,
+            ],
+        );
+    }
+    fx
+}
+
+const CLONE_REQUESTS: [&str; 3] = ["GET refs", "POST git-upload-pack", "POST git-upload-pack"];
+
+#[test]
+fn clone_branch_leaves_what_native_git_leaves() {
+    let fx = named_fixture();
+    let pool_dir = fx.dir("pool");
+    let pool = Dir::new(&pool_dir);
+    let native_dir = fx.dir("native");
+    let url = fx.url();
+    let names = ["main", "topic/one", "both", "light", "v1", "nested"];
+    for (n, name) in names.into_iter().enumerate() {
+        for (bare, depth) in [(false, "1"), (false, "2"), (true, "1"), (true, "2")] {
+            let at = format!("{n}-{bare}-{depth}");
+            let mut args = vec!["--depth", depth, "--single-branch", "--branch", name];
+            if bare {
+                args.push("--bare");
+            }
+            args.extend([url.as_str(), at.as_str()]);
+            fx.take_requests();
+            let out = succeeded(&run(&pool, &fx, None, FetchCommand::Clone, &args));
+            assert_eq!(fx.take_requests(), CLONE_REQUESTS, "{args:?}");
+            assert!(out.contains("in 3 requests"), "{out}");
+            let argv = [&["clone", "-q", "--no-tags"][..], &args].concat();
+            ok(&native_dir, &argv);
+            let (ours, theirs) = (pool_dir.join(&at), native_dir.join(&at));
+            // Native git's pack also holds tags that none of its refs name.
+            let reached = ok(&theirs, &["rev-list", "--objects", "--all"]);
+            let reached: BTreeSet<&str> = reached.lines().map(|line| &line[..40]).collect();
+            let held = objects(&ours);
+            let held: BTreeSet<&str> = held.iter().map(|line| &line[..40]).collect();
+            assert_eq!(held, reached, "{args:?}");
+            assert_eq!(refs(&ours), refs(&theirs), "{args:?}");
+            let gitdir = |repo: &Path| repo.join(if bare { "" } else { ".git" });
+            let head = |repo: &Path| std::fs::read_to_string(gitdir(repo).join("HEAD")).unwrap();
+            assert_eq!(head(&ours), head(&theirs), "{args:?}");
+            assert_eq!(
+                shallow(&gitdir(&ours)),
+                shallow(&gitdir(&theirs)),
+                "{args:?}"
+            );
+            if !bare {
+                assert_eq!(files(&ours, &[".git"]), files(&theirs, &[".git"]));
+                assert_eq!(ok(&ours, &["status", "--porcelain"]), "", "{args:?}");
+            }
+        }
+    }
+
+    // The clone of an annotated tag sends the tag's own id as a have on its next fetch.
+    let of_tag = format!("{}-false-1", names.iter().position(|n| *n == "v1").unwrap());
+    succeeded(&run(
+        &pool,
+        &fx,
+        Some(&of_tag),
+        FetchCommand::Fetch,
+        &["origin", "topic/one"],
+    ));
+    let of_tag = pool_dir.join(of_tag);
+    assert_eq!(ok(&of_tag, &["rev-parse", "origin/topic/one"]), fx.r3);
+    ok(&of_tag, &["fsck", "--strict"]);
+}
+
+#[test]
+fn clone_takes_the_branch_as_native_git_spells_it() {
+    let fx = named_fixture();
+    let pool_dir = fx.dir("pool");
+    let pool = Dir::new(&pool_dir);
+    for (n, flags) in [
+        &["--branch", "topic/one"][..],
+        &["--branch=topic/one"],
+        &["-b", "topic/one"],
+        &["-btopic/one"],
+        &["-b", "light", "--branch=nope", "-b", "topic/one"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = n.to_string();
+        let args = [flags, &["acme/app", at.as_str()]].concat();
+        succeeded(&run(&pool, &fx, None, FetchCommand::Clone, &args));
+        let head = std::fs::read_to_string(pool_dir.join(&at).join(".git/HEAD")).unwrap();
+        assert_eq!(head, "ref: refs/heads/topic/one\n", "{flags:?}");
+    }
+    fx.take_requests();
+    for flag in ["--branch", "-b"] {
+        let args = ["acme/app", "app", flag];
+        let (status, message) = failed(&run(&pool, &fx, None, FetchCommand::Clone, &args));
+        assert_eq!(status, 2, "{message}");
+        assert_eq!(message, format!("error: option `{flag}' requires a value"));
+    }
+    let args = ["--filter=blob:none", "acme/app", "app"];
+    let (status, message) = failed(&run(&pool, &fx, None, FetchCommand::Clone, &args));
+    assert_eq!(status, 129);
+    assert!(
+        message.ends_with("it takes --depth N, --branch NAME and --bare"),
+        "{message}"
+    );
+    assert!(fx.take_requests().is_empty(), "refused before any request");
+}
+
+#[test]
+fn clone_of_a_branch_the_server_lacks_is_native_gits_refusal_and_writes_nothing() {
+    let fx = named_fixture();
+    let pool_dir = fx.dir("pool");
+    let pool = Dir::new(&pool_dir);
+    write(&pool_dir.join("notes.txt"), b"mine\n");
+    std::fs::create_dir_all(pool_dir.join("app")).unwrap();
+    let before = pool_entries(&pool_dir);
+    let native_dir = fx.dir("native");
+    let url = fx.url();
+    for bare in [&[][..], &["--bare"]] {
+        for name in [
+            "nope",
+            "topic",
+            "v1.",
+            "HEAD",
+            "heads/both",
+            "refs/heads/both",
+            "refs/tags/v1",
+            "",
+            "a b",
+        ] {
+            let args = [bare, &["--branch", name, &url, "app"]].concat();
+            fx.take_requests();
+            let (status, message) = failed(&run(&pool, &fx, None, FetchCommand::Clone, &args));
+            assert_eq!(fx.take_requests(), CLONE_REQUESTS[..2], "{name:?}");
+            let (_, stderr, theirs) = native(&native_dir, &[&["clone", "-q"][..], &args].concat());
+            let stderr = String::from_utf8(stderr).unwrap();
+            assert_eq!((status, i32::from(status)), (128, theirs));
+            assert_eq!(message, stderr.trim_end(), "{name:?}");
+            assert_eq!(pool_entries(&pool_dir), before, "{name:?}");
+        }
+        // The server has this tag, but no commit is behind it.
+        let args = [bare, &["--branch", "file", &url, "app"]].concat();
+        let (status, message) = failed(&run(&pool, &fx, None, FetchCommand::Clone, &args));
+        assert_eq!(status, 128);
+        assert_eq!(
+            message,
+            "fatal: could not parse refs/tags/file: it doesn't stand for a commit"
+        );
+        assert_eq!(pool_entries(&pool_dir), before);
+    }
+}
+
 #[test]
 fn the_fetch_that_show_names_brings_the_patch() {
     let fx = fixture();
