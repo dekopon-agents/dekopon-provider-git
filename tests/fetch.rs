@@ -757,6 +757,13 @@ fn the_fetch_that_show_names_brings_the_patch() {
     let show = || {
         let got = git(&pool, Some("app.git"), &["show", &fx.head]);
         assert!(got.error.is_none(), "{:?}", got.error);
+        // Each command is its own call, and the pool counts one call at a time.
+        let ended = pool.finish(true).expect("the read ends");
+        assert_eq!(
+            (u64::from(got.stats.calls), 0),
+            (ended.operations, ended.write_bytes),
+            "a read counts its budget as the broker does, and writes nothing"
+        );
         String::from_utf8(got.stdout).unwrap()
     };
     let before = show();
