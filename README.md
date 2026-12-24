@@ -124,7 +124,7 @@ How the budget is spent:
 
 `command` is `clone`, `fetch`, `checkout` or `worktree`; `repository` and `args` are as for `git.read`.
 
-- **`clone [--depth N] [--bare] REPO DIR`**. REPO is `OWNER/REPO` or the origin's URL of it (`https://github.com/OWNER/REPO[.git]`). DIR is a new directory under the `-C` directory. A non-bare clone checks out the remote's `HEAD` into DIR, with the repository in `DIR/.git`.
+- **`clone [--depth N] [--branch NAME] [--bare] REPO DIR`**. REPO is `OWNER/REPO` or the origin's URL of it (`https://github.com/OWNER/REPO[.git]`). DIR is a new directory under the `-C` directory. A non-bare clone checks out the remote's `HEAD` into DIR, with the repository in `DIR/.git`. `--branch NAME` (or `-b NAME`) starts from that branch or tag instead: `HEAD` is on the branch, or detached at the tag's commit. A branch wins over a tag of the same name, and a NAME the remote doesn't have is refused with exit 128 and nothing written.
 - **`fetch [--depth N | --deepen N] [origin] REV...`**. REV is a full SHA or a ref such as `pull/1062/head`, `main` or `refs/tags/v1`. The repository's `remote.origin.url` must be on the origin.
 - **`checkout REV`** in a working tree checks out the whole revision and moves `HEAD`.
 - **`checkout [REV] -- PATH...`** brings the named files back: as `REV` has them, or without `REV` as they were last staged. An edited, emptied or deleted file is written again, and what was in it is lost. `HEAD` and every file that isn't named are left alone, as native git does. A PATH is as for `diff`, so `.`, `./FILE` and `DIR/` work. `Updated N files` counts the files written; one that already has its bytes isn't.
@@ -197,7 +197,7 @@ Two sets of limits apply. The broker's are set once for every capability of ever
 ### Differences from native git
 
 - `fetch` takes the remote name `origin` or nothing; every other word is a REV. There are no other remotes and no refspecs.
-- `clone` takes `--depth` and `--bare` only; `fetch` takes `--depth` and `--deepen`; `checkout` takes no options, and needs the `--` before a PATH when no REV is given; `worktree` runs only `add`, with `--no-checkout`. Anything else exits 129.
+- `clone` takes `--depth`, `--branch` and `--bare` only; `fetch` takes `--depth` and `--deepen`; `checkout` takes no options, and needs the `--` before a PATH when no REV is given; `worktree` runs only `add`, with `--no-checkout`. Anything else exits 129.
 - `checkout` of a branch name switches to it only when a local branch exists, and checks out that branch's commit even when a tag has the same name, as native git does; otherwise `HEAD` is detached at the revision. No branches are created.
 - Packs are written as received, plus the delta bases a thin pack names, as `git index-pack --fix-thin` does; no objects are unpacked loose.
 

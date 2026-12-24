@@ -280,6 +280,16 @@ enum Source {
     Index,
 }
 
+/// The remote ref a clone starts from, with its name after `refs/heads/` or `refs/tags/`.
+enum Start {
+    /// The remote's HEAD, and the branch it is on, if any.
+    Head(Option<String>),
+    /// The branch `--branch` named.
+    Branch(String),
+    /// The tag `--branch` named.
+    Tag(String),
+}
+
 /// The HEAD a full checkout writes, over the one it read.
 struct Head<F> {
     path: String,
@@ -389,19 +399,64 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         )))
     }
 
+    /// The object a clone fetches and the ref it stands for: the remote's HEAD, or the branch or
+    /// tag `--branch` named. A branch wins over a tag of the same name.
+    fn start(remote: &Remote<'_, T>, named: Option<String>) -> Result<(ObjectId, Start), GitError> {
+        let mut prefixes = vec!["HEAD".to_owned()];
+        if let Some(name) = &named {
+            prefixes.extend(["heads", "tags"].map(|kind| format!("refs/{kind}/{name}")));
+        }
+        let found = remote.ls_refs(&prefixes)?;
+        // A prefix also matches longer names, so only the exact one counts.
+        let find = |full: &str| found.iter().find(|found| found.name == full);
+        if let Some(name) = named {
+            return if let Some(branch) = find(&format!("refs/heads/{name}")) {
+                Ok((branch.id, Start::Branch(name)))
+            } else if let Some(tag) = find(&format!("refs/tags/{name}")) {
+                Ok((tag.id, Start::Tag(name)))
+            } else {
+                Err(GitError::fatal(format!(
+                    "Remote branch {name} not found in upstream origin"
+                )))
+            };
+        }
+        let head = find("HEAD").ok_or_else(|| GitError::fatal("You appear to have cloned an empty repository; this provider clones a repository with a HEAD"))?;
+        let branch = head
+            .symref_target
+            .as_deref()
+            .and_then(|target| target.strip_prefix("refs/heads/"))
+            .filter(|branch| refname_ok(&format!("refs/heads/{branch}")))
+            .map(str::to_owned);
+        Ok((head.id, Start::Head(branch)))
+    }
+
     fn clone(&mut self, args: &[String]) -> Result<(), GitError> {
         let (depth, rest) = depth_option(args, false)?;
         let mut bare = false;
+        let mut named = None;
         let mut positional = Vec::new();
         let mut dashdash = false;
-        for arg in rest {
+        let mut rest = rest.into_iter();
+        while let Some(arg) = rest.next() {
             match arg.as_str() {
                 "--bare" if !dashdash => bare = true,
+                "--branch" | "-b" if !dashdash => {
+                    named =
+                        Some(rest.next().ok_or_else(|| {
+                            usage(format!("error: option `{arg}' requires a value"))
+                        })?);
+                }
+                option if !dashdash && option.starts_with("--branch=") => {
+                    named = option.strip_prefix("--branch=").map(str::to_owned);
+                }
+                option if !dashdash && option.starts_with("-b") => {
+                    named = option.strip_prefix("-b").map(str::to_owned);
+                }
                 "--" if !dashdash => dashdash = true,
                 "-q" | "--quiet" | "--no-tags" | "--single-branch" if !dashdash => {}
                 option if option.starts_with('-') && !dashdash => {
                     return Err(GitError::unsupported(format!(
-                        "error: git clone: '{option}' is not supported by this provider; it takes --depth N and --bare"
+                        "error: git clone: '{option}' is not supported by this provider; it takes --depth N, --branch NAME and --bare"
                     )));
                 }
                 _ => positional.push(arg),
@@ -431,26 +486,16 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         let remote = Remote::new(self.transport, url(self.base, &path)?);
         let fetched = (|| {
             remote.discover()?;
-            let head = remote
-                .ls_refs(&["HEAD".to_owned()])?
-                .into_iter()
-                .find(|found| found.name == "HEAD")
-                .ok_or_else(|| GitError::fatal("You appear to have cloned an empty repository; this provider clones a repository with a HEAD"))?;
-            let branch = head
-                .symref_target
-                .as_deref()
-                .and_then(|target| target.strip_prefix("refs/heads/"))
-                .filter(|branch| refname_ok(&format!("refs/heads/{branch}")))
-                .map(str::to_owned);
+            let (id, start) = Self::start(&remote, named)?;
             let fetched = remote.fetch(&Want {
-                wants: vec![head.id],
+                wants: vec![id],
                 depth,
                 ..Want::default()
             })?;
-            Ok::<_, GitError>((head.id, branch, fetched))
+            Ok::<_, GitError>((id, start, fetched))
         })();
         self.note(&remote);
-        let (head, branch, fetched) = fetched?;
+        let (id, start, fetched) = fetched?;
         let wire = fetched.pack.len();
         let (pack_bytes, indexed) = pack::index(fetched.pack, &mut |_| Ok(None))?;
         self.out.push_str(&format!(
@@ -470,27 +515,43 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         }
         let gitdir = self.io.at(&gitdir_path);
         repo::init(&gitdir, bare, &url(self.base, &path)?)?;
-        match &branch {
-            Some(branch) => repo::write_symref(&gitdir, "HEAD", &format!("refs/heads/{branch}"))?,
-            None => gitdir.write_file("HEAD", format!("{head}\n").as_bytes())?,
-        }
         self.write_pack(&gitdir, &pack_bytes, &indexed)?;
         repo::update_shallow(&gitdir, &[], &fetched.shallow, &fetched.unshallow)?;
-        if let Some(branch) = &branch {
-            repo::write_ref(&gitdir, &format!("refs/heads/{branch}"), &head)?;
-            if !bare {
-                repo::write_ref(&gitdir, &format!("refs/remotes/origin/{branch}"), &head)?;
-                repo::write_symref(
-                    &gitdir,
-                    "refs/remotes/origin/HEAD",
-                    &format!("refs/remotes/origin/{branch}"),
-                )?;
+        // HEAD isn't written yet, and nothing here reads it through `odb`.
+        let mut odb = Odb::with_head(self.io.at(&gitdir_path), Vec::new());
+        let (head, branch) = match &start {
+            Start::Head(branch) => (id, branch.as_deref()),
+            Start::Branch(branch) => (id, Some(branch.as_str())),
+            Start::Tag(tag) => {
+                let name = format!("refs/tags/{tag}");
+                repo::write_ref(&gitdir, &name, &id)?;
+                let commit = odb.peel(id, Kind::Commit)?.ok_or_else(|| {
+                    GitError::fatal(format!(
+                        "could not parse {name}: it doesn't stand for a commit"
+                    ))
+                })?;
+                (commit, None)
             }
+        };
+        match branch {
+            Some(branch) => {
+                let local = format!("refs/heads/{branch}");
+                repo::write_symref(&gitdir, "HEAD", &local)?;
+                repo::write_ref(&gitdir, &local, &id)?;
+                if !bare {
+                    let tracking = format!("refs/remotes/origin/{branch}");
+                    repo::write_ref(&gitdir, &tracking, &id)?;
+                    // As native git, which leaves it out when `--branch` names the branch.
+                    if matches!(start, Start::Head(_)) {
+                        repo::write_symref(&gitdir, "refs/remotes/origin/HEAD", &tracking)?;
+                    }
+                }
+            }
+            None => gitdir.write_file("HEAD", format!("{head}\n").as_bytes())?,
         }
         let written = if bare {
             Written::default()
         } else {
-            let mut odb = Odb::open(gitdir, &gitdir_path)?;
             self.check_out(
                 &mut odb,
                 &target,

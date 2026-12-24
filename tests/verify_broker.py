@@ -738,6 +738,52 @@ def verify_fetch(scratch):
         temporary.cleanup()
 
 
+def verify_clone_branch(scratch):
+    """`clone --branch` through the broker, against native git's `--depth 1 --single-branch`."""
+    root, served, base, head, after = fetch_fixture(scratch / "named")
+    # Each name has a commit of its own: native git also brings any other tag on the commit it fetches.
+    git_out(served, "branch", "release/1.x", f"{base}~1")
+    git_out(served, "branch", "both", f"{base}~2")
+    git_out(served, "tag", "both", f"{base}~3")
+    git_out(served, "tag", "light", head)
+    git_out(served, "-c", "user.name=A", "-c", "user.email=a@example.com", "tag", "-a", "-m", "v1", "v1", after)
+    origin = Origin(root)
+    url = f"http://{origin.authority}/acme/app.git"
+    temporary, home = home_dir()
+    try:
+        broker = fetch_broker(home, origin.authority)
+        try:
+            for name in ["main", "release/1.x", "both", "light", "v1"]:
+                for bare in [[], ["--bare"]]:
+                    at = "-".join([name.replace("/", "-"), *bare])
+                    argv = ["clone", "--depth", "1", "--single-branch", *bare, "--branch", name]
+                    origin.requests.clear()
+                    fetch_ok(broker, [*argv, "acme/app", at])
+                    assert [(method, path) for method, path, _, _ in origin.requests] == [
+                        ("GET", "/acme/app.git/info/refs"), ("POST", "/acme/app.git/git-upload-pack"),
+                        ("POST", "/acme/app.git/git-upload-pack")], origin.requests
+                    theirs = scratch / "named-native" / at
+                    subprocess.run(["git", *argv, "-q", url, str(theirs)], check=True, env=GIT_ENV, capture_output=True)
+                    ours = unpool(pool_tree(home), at, scratch / "named-pool" / at)
+                    gitdir = "." if bare else ".git"
+                    for file in ["HEAD", "shallow"]:
+                        assert (ours / gitdir / file).read_bytes() == (theirs / gitdir / file).read_bytes(), (at, file)
+                    assert git_out(ours, "for-each-ref") == git_out(theirs, "for-each-ref"), at
+                    if not bare:
+                        assert files(ours) == files(theirs), at
+            print("clone --branch of a branch, a lightweight and an annotated tag, and a branch that shares its name "
+                  "with a tag: files, HEAD and refs equal native git's, in 3 requests each")
+            before = pool_state(home)
+            status, message = refused(broker, ["clone", "--branch", "nope", "acme/app", "missing"])
+            assert (status, message) == (128, "fatal: Remote branch nope not found in upstream origin\n"), message
+            nothing_left(home, before, "a clone of a branch the server lacks")
+        finally:
+            broker.stop()
+    finally:
+        origin.stop()
+        temporary.cleanup()
+
+
 def review_fixture(scratch):
     """A served repository the size of a large project's pull request: about 885 files and 21 MB
     of text at base and head, 12 files changed and 2 added and 1 removed by the head, and 5 more
@@ -1209,6 +1255,7 @@ def main():
             broker.stop()
 
         verify_fetch(scratch)
+        verify_clone_branch(scratch)
         verify_review(scratch)
         if GITHUB:
             verify_github(scratch)
