@@ -103,6 +103,12 @@ fn hash_runs_with_no_storage_host() {
         .call("git.hash", json!({}))
         .expect("git.hash runs without stdin");
     assert_eq!(empty.stdout, b"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\n");
+    let empty_pipe = Harness::<GitProvider>::get(component())
+        .stdin(Vec::new())
+        .call("git.hash", json!({}))
+        .expect("git.hash runs over an empty pipe");
+    assert_eq!(empty_pipe.status, 0, "{}", empty_pipe.stderr);
+    assert_eq!(empty_pipe.stdout, empty.stdout);
     let closed = Harness::<GitProvider>::get(component())
         .call("git.hash", json!({"path": "x"}))
         .expect("schema refusal is a guest exit");

@@ -50,7 +50,7 @@ Output matches native git byte for byte, and so does the exit status. Git config
   `-U0` trims the two files' common tail before diffing, as native git does at zero context, so hunk positions and `--numstat` counts match it there too.
 
   A PATH is a file or directory relative to the repository root. A directory selects everything under it, with or without its trailing `/`. A partial name (`crates/app` for `crates/app-server/`) selects nothing, and a pathspec that selects nothing prints nothing and exits 0. An empty PATH exits 128, as in native git. A path without `--` before it exits 128, as native git does in a bare repository ("ambiguous argument … Use '--' to separate paths from revisions").
-- **`hash-object --stdin`** hashes piped stdin, or the empty blob when nothing is piped.
+- **`hash-object --stdin`** hashes piped stdin. A pipe that is there and empty gives the empty blob's id. With no pipe it is a usage error (exit 2). The shell hands no pipe to a command inside braces, a function or an `if`, so put `git` right after the pipe.
 
 Exit statuses:
 
@@ -126,7 +126,8 @@ How the budget is spent:
 
 - **`clone [--depth N] [--bare] REPO DIR`**. REPO is `OWNER/REPO` or the origin's URL of it (`https://github.com/OWNER/REPO[.git]`). DIR is a new directory under the `-C` directory. A non-bare clone checks out the remote's `HEAD` into DIR, with the repository in `DIR/.git`.
 - **`fetch [--depth N | --deepen N] [origin] REV...`**. REV is a full SHA or a ref such as `pull/1062/head`, `main` or `refs/tags/v1`. The repository's `remote.origin.url` must be on the origin.
-- **`checkout REV [-- PATH...]`** in a working tree. With paths, only those files are checked out and `HEAD` is left alone, as native git does.
+- **`checkout REV`** in a working tree checks out the whole revision and moves `HEAD`.
+- **`checkout [REV] -- PATH...`** brings the named files back: as `REV` has them, or without `REV` as they were last staged. An edited, emptied or deleted file is written again, and what was in it is lost. `HEAD` and every file that isn't named are left alone, as native git does. A PATH is as for `diff`, so `.`, `./FILE` and `DIR/` work. `Updated N files` counts the files written; one that already has its bytes isn't.
 - **`worktree add [--no-checkout] PATH REV`** adds a working tree at PATH, relative to the `-C` directory and inside the workspace, with a detached `HEAD`. For part of a large tree, use `--no-checkout`, then `checkout REV -- PATH...` in it.
 
 The repository and the trees these leave are native git's; their progress text is the provider's own and states the depth fetched, the objects and pack bytes received and the requests made.
@@ -140,7 +141,7 @@ The repository and the trees these leave are native git's; their progress text i
 - **Refs are kept.** A fetch by SHA keeps it as `refs/fetched/SHA`; `refs/heads/X` lands as `refs/remotes/origin/X`, `refs/tags/X` as itself, any other `refs/Y` as `refs/remotes/origin/Y`. Every ref is sent as a have on the next fetch, so the server sends only what is new. Refspecs with `:` or `+` are refused (129), and tags are not followed.
 - **What the server sends is checked.** Ref names must be valid git ref names, `shallow` lines must be object ids, and the pack is verified end to end before anything is written; it is stored under its own checksum. A tree entry named `.`, `..`, `.git` or holding `/` or NUL is refused before the checkout writes anything.
 - **Working trees** have no mode bits and no symlinks: an executable is a plain file, and a symlink is a file holding its target, as git writes it under `core.symlinks=false`. The config says so (`core.filemode=false`, `core.symlinks=false`), so native git reads them as clean. The index carries sizes but no timestamps, so native `git status` refreshes it once.
-- **Local changes.** A checkout that would overwrite a modified tracked file, or an untracked one, is refused with native git's message, exit 1, and writes nothing. A full checkout is also refused when it would replace or remove a staged change, an index entry that differs from `HEAD`. Where the new revision leaves that path as `HEAD` has it, native git keeps the staged change; this provider refuses. A path-limited checkout replaces what it names, as native git's does. An unmerged index is refused for every checkout with native git's `error: you need to resolve your current index first`, exit 1, and so is a split index (`core.splitIndex`), which this provider doesn't read, exit 128; both write nothing. Submodules are not checked out: a submodule's path is an empty directory, and a checkout that would remove it or put a file there is refused the same way when anything else is there.
+- **Local changes.** A checkout without paths that would overwrite a modified tracked file is refused with native git's message, exit 1, and writes nothing. So is any checkout that would overwrite an untracked file. A full checkout is also refused when it would replace or remove a staged change, an index entry that differs from `HEAD`. Where the new revision leaves that path as `HEAD` has it, native git keeps the staged change; this provider refuses. A checkout with paths replaces what it names, edited or staged, as native git's does. Where a directory or an untracked file stands in the place of a named file, it is refused; native git deletes them. An unmerged index is refused for every checkout with native git's `error: you need to resolve your current index first`, exit 1, and so is a split index (`core.splitIndex`), which this provider doesn't read, exit 128; both write nothing. Submodules are not checked out: a submodule's path is an empty directory, and a checkout that would remove it or put a file there is refused the same way when anything else is there.
 
 ### Quota: refuse, never evict
 
@@ -155,7 +156,7 @@ Every write goes through the workspace's staged files, which reserve quota as th
 `clone`, `checkout` and `worktree add` queue their changes with the broker, which applies all of them when the call succeeds, or none. A call that fails, or that the broker kills (out of fuel or budget, or the broker itself stopped), leaves the workspace as it was. There is nothing to remove before trying again, and its quota comes back when the call ends, or when the broker next starts.
 
 - **`clone` and `worktree add`** build in directories only the call sees: DIR, with any missing parents, and a new worktree's entry under `worktrees/`. Each appears whole. DIR must be missing or an empty directory when the call starts, and again when it lands.
-- **`checkout REV`** replaces or removes a file only while it is the very file the checkout read, and writes a new file only where nothing is. The index and `HEAD` are held to the same condition. It writes only the paths whose blob changed. A directory it empties goes too, unless another writer has put something in it.
+- **`checkout REV`** replaces or removes a file only while it is the very file the checkout read, and writes a new file only where nothing is. The index and `HEAD` are held to the same condition. It writes only the paths whose blob changed; `checkout [REV] -- PATH...` also writes a named file that is missing or whose bytes differ. A directory it empties goes too, unless another writer has put something in it.
 
 Like native git's work tree, the workspace has no lock against other writers. If one changes a path the call depends on, nobody's work is lost, but the queue has these limits:
 
@@ -188,6 +189,7 @@ Two sets of limits apply. The broker's are set once for every capability of ever
 
 - **At the broker's defaults** a clone or fetch of a pack under 4 MiB works, but a large project's tree does not check out. A `worktree add` of a review-sized tree (885 files, 21 MB) takes about 590 workspace calls, 23.7 MB of reads and 21.6 MB of writes, past the 16 MiB read and write budgets. A `clone` of it takes about 580 calls and 32.1 MB of writes, its 10.5 MB pack included. The broker refuses the call with its own `storage-quota` rejection, which names only the class of failure, not the limit or the provider's message, and nothing is left at DIR.
 - **To check out such trees**, raise the three per-invocation budgets, for example to the provider's 262,144,000 bytes and 400,000 calls, and `hostLimits.maxHttpResponseBytes` with the capability's `http.maxResponseBytes` above the largest pack. This raises them for every capability. `git.read` keeps its own 16 MiB and 4,096 calls (see [Limits](#limits)), so a read is bounded the same either way.
+- **A checkout with paths** takes three workspace calls for each named file it leaves as it is, and reads the file: 2,449 calls for a directory of 800 files with two edited. At the broker's defaults, naming more than about 1,300 files, or 16 MiB of them, is refused with nothing written; name fewer.
 - **The pool's limits** are the ones the provider names when it refuses: limit, used, cap and requested, as in [Quota](#quota-refuse-never-evict).
 - A broker below the provider's own limits refuses first. A provider limit refuses with exit 128 and names itself; a broker budget refuses as above.
 - **Path names must be UTF-8**, because the workspace's file names are. A `clone`, `checkout` or `worktree add` whose tree holds a name that is not, even outside the paths a path-limited checkout names, is refused with exit 128, naming the path in git's quoting, before it writes anything. Native git would check it out.
@@ -195,7 +197,7 @@ Two sets of limits apply. The broker's are set once for every capability of ever
 ### Differences from native git
 
 - `fetch` takes the remote name `origin` or nothing; every other word is a REV. There are no other remotes and no refspecs.
-- `clone` takes `--depth` and `--bare` only; `fetch` takes `--depth` and `--deepen`; `checkout` takes no options; `worktree` runs only `add`, with `--no-checkout`. Anything else exits 129.
+- `clone` takes `--depth` and `--bare` only; `fetch` takes `--depth` and `--deepen`; `checkout` takes no options, and needs the `--` before a PATH when no REV is given; `worktree` runs only `add`, with `--no-checkout`. Anything else exits 129.
 - `checkout` of a branch name switches to it only when a local branch exists, and checks out that branch's commit even when a tag has the same name, as native git does; otherwise `HEAD` is detached at the revision. No branches are created.
 - Packs are written as received, plus the delta bases a thin pack names, as `git index-pack --fix-thin` does; no objects are unpacked loose.
 

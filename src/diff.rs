@@ -145,7 +145,7 @@ impl Pathspec {
         path.len() > dir.len() && path.starts_with(dir) && path[dir.len()] == b'/'
     }
 
-    fn file(&self, path: &[u8]) -> bool {
+    pub(crate) fn file(&self, path: &[u8]) -> bool {
         self.everything()
             || self.items.iter().any(|(item, dir_only)| {
                 (!dir_only && path == item.as_slice()) || Self::under(path, item)
