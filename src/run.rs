@@ -1,8 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use gix_hash::ObjectId;
 use gix_object::Kind;
 
+use crate::diff::{self, Options, Pathspec, Renames};
 use crate::error::GitError;
 use crate::format::{self, DateStyle, Field, Pretty};
 use crate::odb::{Commit, Odb};
@@ -14,18 +16,23 @@ pub const OUTPUT_CAP: usize = 8 * 1024 * 1024;
 // Held until the command finishes so a refusal writes nothing.
 pub(crate) struct Out {
     pub(crate) bytes: Vec<u8>,
+    hint: &'static str,
 }
 
 impl Out {
-    pub(crate) const fn new() -> Self {
-        Self { bytes: Vec::new() }
+    pub(crate) const fn new(hint: &'static str) -> Self {
+        Self {
+            bytes: Vec::new(),
+            hint,
+        }
     }
 
     pub(crate) fn put(&mut self, bytes: &[u8]) -> Result<(), GitError> {
         if self.bytes.len() + bytes.len() > OUTPUT_CAP {
             return Err(GitError::limit(format!(
-                "the output would pass the {OUTPUT_CAP}-byte ({} MiB) output limit; nothing was written. Narrow it, for example with -- PATH",
-                OUTPUT_CAP / 1024 / 1024
+                "the output would pass the {OUTPUT_CAP}-byte ({} MiB) output limit; nothing was written{}",
+                OUTPUT_CAP / 1024 / 1024,
+                self.hint
             )));
         }
         self.bytes.extend_from_slice(bytes);
@@ -184,79 +191,181 @@ fn shortened<P: Pool>(
     }
 }
 
+const SHOW_TAKES: &str = "; git show COMMIT prints the message and the patch, and takes --no-renames. For names or counts use git diff --name-status COMMIT~1 COMMIT, or --numstat";
+
+enum Shown<'s> {
+    Blob(Rc<Vec<u8>>),
+    Tree(&'s str, ObjectId),
+    Commit(ObjectId, Commit),
+}
+
+/// What a commit's patch is taken against.
+enum Against {
+    Tree(Option<ObjectId>),
+    /// Native git prints a combined diff here; this provider prints no patch.
+    Merge,
+    /// The parent is past the end of a shallow clone. Native git takes the commit for a root and
+    /// prints its whole tree as added.
+    NotFetched,
+}
+
+impl Against {
+    fn of<P: Pool>(odb: &mut Odb<'_, P>, commit: &Commit) -> Result<Self, GitError> {
+        Ok(match commit.parents.as_slice() {
+            [] if commit.cut => Self::NotFetched,
+            [] => Self::Tree(None),
+            [parent] => {
+                let parent = odb
+                    .commit(parent)?
+                    .ok_or_else(|| GitError::fatal(format!("bad object {parent}")))?;
+                Self::Tree(Some(parent.tree))
+            }
+            _ => Self::Merge,
+        })
+    }
+}
+
 pub(crate) fn show<P: Pool>(
     odb: &mut Odb<'_, P>,
     args: &[String],
     out: &mut Out,
 ) -> Result<(), GitError> {
     let mut specs = Vec::new();
+    let mut renames = Renames::Find;
     for arg in args {
         match arg.as_str() {
             "--no-color" | "--no-ext-diff" | "--no-textconv" => {}
+            "--no-renames" => renames = Renames::Skip,
             "--" => {
                 return Err(refuse(
                     "show",
                     arg,
-                    "; show takes no pathspec. Use git show REV:PATH, or git diff BASE HEAD -- PATH",
+                    "; show takes no pathspec. Use git diff COMMIT~1 COMMIT -- PATH for one path of a commit, or git show REV:PATH for a file",
                 ));
             }
-            _ if arg.starts_with('-') => {
-                return Err(refuse("show", arg, "; it prints REV:PATH objects only"));
-            }
+            _ if arg.starts_with('-') => return Err(refuse("show", arg, SHOW_TAKES)),
             _ => specs.push(arg.as_str()),
         }
     }
     if specs.is_empty() {
-        return Err(refuse(
-            "show",
-            "show",
-            " without REV:PATH: showing a commit is not supported. Use git show REV:PATH, or git diff BASE HEAD",
-        ));
+        specs.push("HEAD");
     }
     let mut objects = Vec::with_capacity(specs.len());
-    for spec in &specs {
+    for spec in specs {
         if shorthand_base(spec).is_some() {
-            return Err(refuse("show", spec, SHORTHAND));
+            return Err(refuse(
+                "show",
+                spec,
+                "; REV^@, REV^! and REV^-N are not expanded. Name the commit, as git show REV",
+            ));
         }
-        let id = odb.resolve(spec)?.map_err(|miss| miss.error(spec))?;
-        let object = odb.object(&id)?;
-        match object.kind {
-            Kind::Blob | Kind::Tree => objects.push((spec, id, object)),
-            Kind::Commit | Kind::Tag => {
+        let id = match odb.resolve(spec)? {
+            Ok(id) => id,
+            Err(Miss::Unknown) if odb.range(spec, false)?.is_some() => {
                 return Err(refuse(
                     "show",
                     spec,
-                    ": showing a commit or tag is not supported. Use git show REV:PATH, or git diff BASE HEAD",
+                    "; show takes commits, not a range. List them with git log A..B, then show each",
                 ));
             }
-        }
+            Err(miss) => return Err(miss.error(spec)),
+        };
+        let object = odb.object(&id)?;
+        objects.push(match object.kind {
+            Kind::Blob => Shown::Blob(object.data),
+            Kind::Tree => Shown::Tree(spec, id),
+            Kind::Commit => {
+                let commit = odb
+                    .commit(&id)?
+                    .ok_or_else(|| GitError::fatal(format!("bad object {id}")))?;
+                Shown::Commit(id, commit)
+            }
+            Kind::Tag => {
+                return Err(refuse(
+                    "show",
+                    spec,
+                    &format!(
+                        ": showing an annotated tag is not supported. Use git show '{spec}^{{commit}}' for the commit it names"
+                    ),
+                ));
+            }
+        });
     }
     let mut shown_one = false;
-    for (spec, id, object) in objects {
-        if object.kind == Kind::Blob {
-            out.put(&object.data)?;
-            continue;
-        }
-        if shown_one {
-            out.put(b"\n")?;
-        }
-        out.put(format!("tree {spec}\n\n").as_bytes())?;
-        for (name, mode, _) in odb.tree(&id)? {
-            out.put(&name)?;
-            out.put(if mode & 0o170_000 == 0o040_000 {
-                b"/\n"
-            } else {
-                b"\n"
-            })?;
+    let mut commits = HashSet::new();
+    for object in objects {
+        match object {
+            Shown::Blob(data) => {
+                out.put(&data)?;
+                continue;
+            }
+            Shown::Tree(spec, id) => {
+                if shown_one {
+                    out.put(b"\n")?;
+                }
+                out.put(format!("tree {spec}\n\n").as_bytes())?;
+                for (name, mode, _) in odb.tree(&id)? {
+                    out.put(&name)?;
+                    out.put(if mode & 0o170_000 == 0o040_000 {
+                        b"/\n"
+                    } else {
+                        b"\n"
+                    })?;
+                }
+            }
+            Shown::Commit(id, commit) => {
+                if !commits.insert(id) {
+                    continue;
+                }
+                if shown_one {
+                    out.put(b"\n")?;
+                }
+                show_commit(odb, id, &commit, renames, out)?;
+            }
         }
         shown_one = true;
     }
     Ok(())
 }
 
+fn show_commit<P: Pool>(
+    odb: &mut Odb<'_, P>,
+    id: ObjectId,
+    commit: &Commit,
+    renames: Renames,
+    out: &mut Out,
+) -> Result<(), GitError> {
+    let mut text = Vec::new();
+    render(odb, id, commit, &Pretty::Medium, false, &mut text)?;
+    out.put(&text)?;
+    match Against::of(odb, commit)? {
+        Against::Tree(parent) => {
+            let everything = Pathspec::default();
+            let changes = diff::changes(odb, parent, Some(commit.tree), &everything, renames)?;
+            if changes.is_empty() {
+                return Ok(());
+            }
+            out.put(b"\n")?;
+            diff::print(odb, &changes, &Options::new(renames), out)
+        }
+        // Native git ends a merge's message with this blank line, conflicts or none.
+        Against::Merge => out.put(b"\n"),
+        Against::NotFetched => out.put(
+            format!(
+                "\nThis clone is shallow and does not hold this commit's parent, so there is no patch to show. Run git fetch --deepen 1 origin {id}, then show it again.\n"
+            )
+            .as_bytes(),
+        ),
+    }
+}
+
 const SEEN: u8 = 1;
 const UNINTERESTING: u8 = 2;
 const ADDED: u8 = 4;
+/// Named on the command line as where to stop, as BASE in `BASE..HEAD`.
+const BOTTOM: u8 = 8;
+/// Nothing the paths name changed here, so `log -- PATH` leaves the commit out.
+const SAME: u8 = 16;
 const SLOP: u32 = 5;
 
 struct Walk<'o, 'a, P: Pool> {
@@ -264,6 +373,8 @@ struct Walk<'o, 'a, P: Pool> {
     flags: HashMap<ObjectId, u8>,
     commits: HashMap<ObjectId, Commit>,
     first_parent: bool,
+    /// `None` without a `-- PATH`: every commit is listed and every parent followed.
+    paths: Option<Pathspec>,
 }
 
 impl<P: Pool> Walk<'_, '_, P> {
@@ -315,11 +426,67 @@ impl<P: Pool> Walk<'_, '_, P> {
         }
     }
 
+    /// Native git's default history simplification for `-- PATH`: marks a commit that changed
+    /// none of the paths, and follows a merge only to the first parent it takes them all from.
+    fn simplify(&mut self, id: ObjectId) -> Result<(), GitError> {
+        let (Some(paths), Some(commit)) = (&self.paths, self.commits.get(&id)) else {
+            return Ok(());
+        };
+        let (tree, parents) = (commit.tree, commit.parents.clone());
+        if parents.is_empty() {
+            if !diff::differs(self.odb, None, tree, paths)? {
+                self.set(id, SAME);
+            }
+            return Ok(());
+        }
+        // Whether a parent is in the walk or bounds it, as opposed to lying past its end.
+        let (mut any_relevant, mut relevant_change, mut other_change) = (false, false, false);
+        for (nth, parent) in parents.into_iter().enumerate() {
+            let relevant = self.flag(&parent) & (UNINTERESTING | BOTTOM) != UNINTERESTING;
+            any_relevant |= relevant;
+            if nth == 1 && self.first_parent {
+                break;
+            }
+            let Some(old) = self.parse(parent)?.map(|commit| commit.tree) else {
+                return Err(GitError::fatal(format!(
+                    "cannot simplify commit {id} (because of {parent})"
+                )));
+            };
+            let Some(paths) = &self.paths else {
+                return Ok(());
+            };
+            if diff::differs(self.odb, Some(old), tree, paths)? {
+                if relevant {
+                    relevant_change = true;
+                } else {
+                    other_change = true;
+                }
+            } else if relevant {
+                if let Some(commit) = self.commits.get_mut(&id) {
+                    commit.parents = vec![parent];
+                }
+                self.set(id, SAME);
+                return Ok(());
+            }
+        }
+        if !(if any_relevant {
+            relevant_change
+        } else {
+            other_change
+        }) {
+            self.set(id, SAME);
+        }
+        Ok(())
+    }
+
     fn process_parents(&mut self, id: ObjectId, list: &mut Vec<ObjectId>) -> Result<(), GitError> {
         if self.flag(&id) & ADDED != 0 {
             return Ok(());
         }
         self.set(id, ADDED);
+        if self.flag(&id) & UNINTERESTING == 0 {
+            self.simplify(id)?;
+        }
         let parents = self
             .commits
             .get(&id)
@@ -413,17 +580,14 @@ pub(crate) fn log<P: Pool>(
         abbrev_commit: false,
     };
     let mut revs: Vec<&str> = Vec::new();
+    let mut paths = None;
     let mut at = 0;
     while at < args.len() {
         let arg = args[at].as_str();
         at += 1;
         if arg == "--" {
             if at < args.len() {
-                return Err(refuse(
-                    "log",
-                    &args[at],
-                    "; log takes no pathspec. Use git diff BASE HEAD -- PATH for one path's changes",
-                ));
+                paths = Some(Pathspec::parse("log", &args[at..])?);
             }
             break;
         }
@@ -480,6 +644,7 @@ pub(crate) fn log<P: Pool>(
         flags: HashMap::new(),
         commits: HashMap::new(),
         first_parent: options.first_parent,
+        paths,
     };
     let mut start: Vec<(ObjectId, bool)> = Vec::new();
     if revs.is_empty() {
@@ -536,7 +701,7 @@ pub(crate) fn log<P: Pool>(
             return Err(GitError::fatal(format!("bad object {id}")));
         }
         if !positive {
-            walk.set(id, UNINTERESTING);
+            walk.set(id, UNINTERESTING | BOTTOM);
             walk.mark_parents_uninteresting(id);
             limited = true;
         }
@@ -547,7 +712,7 @@ pub(crate) fn log<P: Pool>(
     }
     list.sort_by_key(|id| std::cmp::Reverse(walk.date(id)));
     let wanted = |walk: &Walk<'_, '_, P>, id: &ObjectId| {
-        if walk.flag(id) & UNINTERESTING != 0 {
+        if walk.flag(id) & (UNINTERESTING | SAME) != 0 {
             return false;
         }
         let parents = walk
@@ -602,7 +767,14 @@ pub(crate) fn log<P: Pool>(
             .get(id)
             .cloned()
             .expect("shown commits are parsed");
-        render(walk.odb, *id, &commit, &options, &mut text)?;
+        render(
+            walk.odb,
+            *id,
+            &commit,
+            &options.pretty,
+            options.abbrev_commit,
+            &mut text,
+        )?;
         if options.pretty.terminates() {
             text.push(b'\n');
         }
@@ -616,7 +788,8 @@ fn render<P: Pool>(
     odb: &mut Odb<'_, P>,
     id: ObjectId,
     commit: &Commit,
-    options: &LogOptions,
+    pretty: &Pretty,
+    abbrev_commit: bool,
     text: &mut Vec<u8>,
 ) -> Result<(), GitError> {
     let fields = format::fields(&commit.raw);
@@ -624,12 +797,12 @@ fn render<P: Pool>(
         let len = odb.default_abbrev()?;
         odb.abbrev(id, len)
     };
-    let id_text = if options.abbrev_commit {
+    let id_text = if abbrev_commit {
         abbrev(odb, &id)?
     } else {
         id.to_hex().to_string()
     };
-    let (indent_expand, stop_at_blank) = match &options.pretty {
+    let (indent_expand, stop_at_blank) = match pretty {
         Pretty::User { format, .. } => {
             return user_format(odb, id, commit, &fields, format, text);
         }
@@ -654,7 +827,7 @@ fn render<P: Pool>(
         }
         text.push(b'\n');
     }
-    let fuller = matches!(options.pretty, Pretty::Fuller);
+    let fuller = matches!(pretty, Pretty::Fuller);
     let user = |what: &str, line: &[u8], dated: bool, text: &mut Vec<u8>| {
         let ident = format::ident(line);
         text.extend_from_slice(what.as_bytes());
@@ -676,9 +849,9 @@ fn render<P: Pool>(
             );
         }
     };
-    let medium = matches!(options.pretty, Pretty::Medium);
+    let medium = matches!(pretty, Pretty::Medium);
     user("Author", fields.author, medium || fuller, text);
-    if matches!(options.pretty, Pretty::Full | Pretty::Fuller) {
+    if matches!(pretty, Pretty::Full | Pretty::Fuller) {
         user("Commit", fields.committer, fuller, text);
     }
     text.push(b'\n');

@@ -15,6 +15,7 @@ mod pack;
 mod pkt;
 mod pool;
 mod remote;
+mod rename;
 mod repo;
 mod revs;
 mod run;
@@ -68,7 +69,7 @@ fn github() -> Base {
 impl Provider for GitProvider {
     const ID: &'static str = "git";
     const COMMAND_WORDS: &'static [&'static str] = &["git"];
-    const DESCRIPTION: &'static str = "git in the conversation's workspace: rev-parse, log, show REV:PATH and diff read a repository; clone, fetch, checkout and worktree add bring one in from the owner's origin, shallow by default; hash-object --stdin";
+    const DESCRIPTION: &'static str = "git in the conversation's workspace: rev-parse, log [-- PATH], show COMMIT or REV:PATH, and diff read a repository; clone, fetch, checkout and worktree add bring one in from the owner's origin, shallow by default; hash-object --stdin";
     type Args = commands::Git;
     type Capabilities = (Read, Hash, Fetch);
 
@@ -80,7 +81,7 @@ impl Provider for GitProvider {
 impl Capability for Read {
     type Provider = GitProvider;
     const NAME: &'static str = "read";
-    const DESCRIPTION: &'static str = "Run git rev-parse, log, show REV:PATH or diff on a bare repository in the workspace, read-only, within the per-call workspace read budget";
+    const DESCRIPTION: &'static str = "Run git rev-parse, log [-- PATH], show COMMIT or REV:PATH, or diff on a bare repository in the workspace, read-only, within the per-call workspace read budget";
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = ReadInput;
@@ -201,7 +202,12 @@ pub fn read<P: Pool>(pool: &P, input: &ReadInput) -> Outcome {
         Ok(gitdir) => gitdir,
         Err(error) => return failed(error),
     };
-    let io = pool::Io::new(pool, String::new());
+    let hint = input.command.narrower();
+    let limits = pool::Limits {
+        hint,
+        ..pool::READ_LIMITS
+    };
+    let io = pool::Io::with_limits(pool, String::new(), limits);
     let opened = match layout::discover(&io, &gitdir) {
         Ok(Some(location)) if location.gitdir != location.common => io
             .at(&location.gitdir)
@@ -211,7 +217,7 @@ pub fn read<P: Pool>(pool: &P, input: &ReadInput) -> Outcome {
         Ok(None) => odb::Odb::open(io.at(&gitdir), shown),
         Err(error) => Err(error),
     };
-    let mut out = run::Out::new();
+    let mut out = run::Out::new(hint);
     let (result, stats) = match opened {
         Err(error) => (Err(error), Stats::default()),
         Ok(mut odb) => {

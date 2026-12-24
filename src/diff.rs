@@ -10,28 +10,58 @@ use crate::error::GitError;
 use crate::format::is_space;
 use crate::odb::Odb;
 use crate::pool::Pool;
+use crate::rename;
 use crate::revs::shorthand_base;
 use crate::run::{Out, SHORTHAND};
 
-const MODE_TYPE: u32 = 0o170_000;
+pub(crate) const MODE_TYPE: u32 = 0o170_000;
 const MODE_TREE: u32 = 0o040_000;
+pub(crate) const MODE_REGULAR: u32 = 0o100_000;
 const MODE_GITLINK: u32 = 0o160_000;
 const FUNCNAME_CAP: usize = 80;
 const BINARY_PROBE: usize = 8_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Side {
-    mode: u32,
-    id: ObjectId,
+pub(crate) struct Side {
+    pub(crate) mode: u32,
+    pub(crate) id: ObjectId,
 }
 
-struct Change {
-    path: Vec<u8>,
-    old: Option<Side>,
-    new: Option<Side>,
+pub(crate) struct Change {
+    pub(crate) path: Vec<u8>,
+    pub(crate) old: Option<Side>,
+    pub(crate) new: Option<Side>,
+    pub(crate) renamed: Option<Renamed>,
 }
 
-struct Options {
+/// Where a renamed file was, and how alike the two are.
+pub(crate) struct Renamed {
+    pub(crate) from: Vec<u8>,
+    pub(crate) percent: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Renames {
+    Find,
+    Skip,
+}
+
+impl Renames {
+    /// A read limit met while renames are looked for names the way around it.
+    fn noted<T>(self, read: Result<T, GitError>) -> Result<T, GitError> {
+        match self {
+            Self::Skip => read,
+            Self::Find => read.map_err(|error| {
+                error.at_limit(
+                    "Finding renames reads every added and deleted file; --no-renames skips that.",
+                )
+            }),
+        }
+    }
+}
+
+pub(crate) struct Options {
+    renames: Renames,
     name_only: bool,
     name_status: bool,
     numstat: bool,
@@ -40,12 +70,28 @@ struct Options {
     full_index: bool,
 }
 
-struct Pathspec {
+impl Options {
+    /// What a bare `git diff` or `git show` prints: the patch.
+    pub(crate) const fn new(renames: Renames) -> Self {
+        Self {
+            renames,
+            name_only: false,
+            name_status: false,
+            numstat: false,
+            patch: false,
+            context: 3,
+            full_index: false,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Pathspec {
     items: Vec<(Vec<u8>, bool)>,
 }
 
 impl Pathspec {
-    fn parse(args: &[String]) -> Result<Self, GitError> {
+    pub(crate) fn parse(command: &str, args: &[String]) -> Result<Self, GitError> {
         let mut items = Vec::with_capacity(args.len());
         for arg in args {
             if arg.is_empty() {
@@ -55,12 +101,12 @@ impl Pathspec {
             }
             if arg.starts_with(':') {
                 return Err(GitError::unsupported(format!(
-                    "error: git diff: pathspec magic '{arg}' is not supported by this provider; name files and directories relative to the repository root"
+                    "error: git {command}: pathspec magic '{arg}' is not supported by this provider; name files and directories relative to the repository root"
                 )));
             }
             if arg.contains(['*', '?', '[', '\\']) {
                 return Err(GitError::unsupported(format!(
-                    "error: git diff: glob pathspec '{arg}' is not supported by this provider; name files and directories relative to the repository root"
+                    "error: git {command}: glob pathspec '{arg}' is not supported by this provider; name files and directories relative to the repository root"
                 )));
             }
             let outside = || GitError::fatal(format!("{arg}: '{arg}' is outside repository"));
@@ -188,14 +234,7 @@ pub(crate) fn diff<P: Pool>(
     args: &[String],
     out: &mut Out,
 ) -> Result<(), GitError> {
-    let mut options = Options {
-        name_only: false,
-        name_status: false,
-        numstat: false,
-        patch: false,
-        context: 3,
-        full_index: false,
-    };
+    let mut options = Options::new(Renames::Find);
     let mut revs: Vec<&str> = Vec::new();
     let mut paths: &[String] = &[];
     let mut refused: Option<GitError> = None;
@@ -241,7 +280,12 @@ pub(crate) fn diff<P: Pool>(
             "--name-status" => options.name_status = true,
             "--numstat" => options.numstat = true,
             "--full-index" => options.full_index = true,
-            "--no-ext-diff" | "--no-textconv" | "--no-color" | "--no-renames" => {}
+            "--no-renames" => options.renames = Renames::Skip,
+            "--no-ext-diff" | "--no-textconv" | "--no-color" => {}
+            _ if arg.starts_with("-M") || arg.starts_with("--find-renames") => refuse_once(refuse(
+                arg,
+                "; renames are already found, at 50% alike or more. --no-renames turns that off",
+            )),
             "--stat" => refuse_once(refuse(
                 arg,
                 " (it is a documented difference); use --numstat for per-file counts",
@@ -252,7 +296,7 @@ pub(crate) fn diff<P: Pool>(
             )),
             _ => refuse_once(refuse(
                 arg,
-                "; it takes --name-only, --name-status, --numstat, -U<n>, --full-index and the no-op --no-ext-diff, --no-textconv, --no-color and --no-renames",
+                "; it takes --name-only, --name-status, --numstat, -U<n>, --full-index, --no-renames and the no-op --no-ext-diff, --no-textconv and --no-color",
             )),
         }
     }
@@ -312,32 +356,76 @@ pub(crate) fn diff<P: Pool>(
             ));
         }
     };
-    let pathspec = Pathspec::parse(paths)?;
+    let pathspec = Pathspec::parse("diff", paths)?;
     let old_tree = tree_of(odb, old)?;
     let new_tree = tree_of(odb, new)?;
-    let mut changes = Vec::new();
-    let mut base = Vec::new();
-    walk(
+    let changes = changes(
         odb,
         Some(old_tree),
         Some(new_tree),
-        &mut base,
         &pathspec,
-        &mut changes,
+        options.renames,
     )?;
     if changes.is_empty() {
         return Ok(());
     }
+    print(odb, &changes, &options, out)
+}
+
+/// The files that differ between two trees, in tree order; `None` is the empty tree.
+pub(crate) fn changes<P: Pool>(
+    odb: &mut Odb<'_, P>,
+    old: Option<ObjectId>,
+    new: Option<ObjectId>,
+    pathspec: &Pathspec,
+    renames: Renames,
+) -> Result<Vec<Change>, GitError> {
+    let mut changes = Vec::new();
+    let mut base = Vec::new();
+    walk(odb, old, new, &mut base, pathspec, usize::MAX, &mut changes)?;
+    match renames {
+        Renames::Skip => Ok(changes),
+        Renames::Find => renames.noted(rename::find(odb, changes)),
+    }
+}
+
+/// Whether two trees differ in what `pathspec` names; reading stops at the first difference.
+pub(crate) fn differs<P: Pool>(
+    odb: &mut Odb<'_, P>,
+    old: Option<ObjectId>,
+    new: ObjectId,
+    pathspec: &Pathspec,
+) -> Result<bool, GitError> {
+    let mut changes = Vec::new();
+    if old != Some(new) {
+        let mut base = Vec::new();
+        walk(odb, old, Some(new), &mut base, pathspec, 1, &mut changes)?;
+    }
+    Ok(!changes.is_empty())
+}
+
+pub(crate) fn print<P: Pool>(
+    odb: &mut Odb<'_, P>,
+    changes: &[Change],
+    options: &Options,
+    out: &mut Out,
+) -> Result<(), GitError> {
     if options.name_only || options.name_status {
-        for change in &changes {
+        for change in changes {
             if options.name_status {
-                let status = match (change.old, change.new) {
-                    (None, _) => "A",
-                    (_, None) => "D",
-                    (Some(old), Some(new)) if (old.mode ^ new.mode) & MODE_TYPE != 0 => "T",
-                    _ => "M",
-                };
-                out.put(format!("{status}\t").as_bytes())?;
+                if let Some(Renamed { from, percent }) = &change.renamed {
+                    out.put(format!("R{percent:03}\t").as_bytes())?;
+                    out.put(&quote(from))?;
+                    out.put(b"\t")?;
+                } else {
+                    let status = match (change.old, change.new) {
+                        (None, _) => "A",
+                        (_, None) => "D",
+                        (Some(old), Some(new)) if (old.mode ^ new.mode) & MODE_TYPE != 0 => "T",
+                        _ => "M",
+                    };
+                    out.put(format!("{status}\t").as_bytes())?;
+                }
             }
             out.put(&quote(&change.path))?;
             out.put(b"\n")?;
@@ -346,16 +434,19 @@ pub(crate) fn diff<P: Pool>(
     }
     let patch = options.patch || !options.numstat;
     if options.numstat {
-        for change in &changes {
-            let old = content(odb, change.old)?;
-            let new = content(odb, change.new)?;
+        for change in changes {
+            let old = options.renames.noted(content(odb, change.old))?;
+            let new = options.renames.noted(content(odb, change.new))?;
             if is_binary(&old) || is_binary(&new) {
                 out.put(b"-\t-\t")?;
             } else {
                 let (added, deleted) = counts(&old, &new, options.context);
                 out.put(format!("{added}\t{deleted}\t").as_bytes())?;
             }
-            out.put(&quote(&change.path))?;
+            out.put(&match &change.renamed {
+                Some(Renamed { from, .. }) => both_names(from, &change.path),
+                None => quote(&change.path),
+            })?;
             out.put(b"\n")?;
         }
         if patch {
@@ -368,13 +459,20 @@ pub(crate) fn diff<P: Pool>(
         } else {
             odb.default_abbrev()?
         };
-        for change in &changes {
+        for change in changes {
             match (change.old, change.new) {
                 (Some(old), Some(new)) if (old.mode ^ new.mode) & MODE_TYPE != 0 => {
-                    file_patch(odb, &change.path, Some(old), None, abbrev, &options, out)?;
-                    file_patch(odb, &change.path, None, Some(new), abbrev, &options, out)?;
+                    for (old, new) in [(Some(old), None), (None, Some(new))] {
+                        let half = Change {
+                            path: change.path.clone(),
+                            old,
+                            new,
+                            renamed: None,
+                        };
+                        file_patch(odb, &half, abbrev, options, out)?;
+                    }
                 }
-                (old, new) => file_patch(odb, &change.path, old, new, abbrev, &options, out)?,
+                _ => file_patch(odb, change, abbrev, options, out)?,
             }
         }
     }
@@ -418,6 +516,7 @@ fn walk<P: Pool>(
     new: Option<ObjectId>,
     base: &mut Vec<u8>,
     pathspec: &Pathspec,
+    limit: usize,
     changes: &mut Vec<Change>,
 ) -> Result<(), GitError> {
     let old_entries = match old {
@@ -429,7 +528,7 @@ fn walk<P: Pool>(
         None => Vec::new(),
     };
     let (mut i, mut j) = (0, 0);
-    while i < old_entries.len() || j < new_entries.len() {
+    while changes.len() < limit && (i < old_entries.len() || j < new_entries.len()) {
         let order = match (old_entries.get(i), new_entries.get(j)) {
             (Some(a), Some(b)) => tree_order(a, b),
             (Some(_), None) => Ordering::Less,
@@ -458,7 +557,15 @@ fn walk<P: Pool>(
             let same = matches!((a, b), (Some(a), Some(b)) if a.2 == b.2);
             if !same && pathspec.dir(base) {
                 base.push(b'/');
-                walk(odb, a.map(|e| e.2), b.map(|e| e.2), base, pathspec, changes)?;
+                walk(
+                    odb,
+                    a.map(|e| e.2),
+                    b.map(|e| e.2),
+                    base,
+                    pathspec,
+                    limit,
+                    changes,
+                )?;
             }
         } else {
             let side = |entry: Option<&(Vec<u8>, u32, ObjectId)>| {
@@ -473,6 +580,7 @@ fn walk<P: Pool>(
                     path: base.clone(),
                     old,
                     new,
+                    renamed: None,
                 });
             }
         }
@@ -491,7 +599,7 @@ fn content<P: Pool>(odb: &mut Odb<'_, P>, side: Option<Side>) -> Result<Rc<Vec<u
     }
 }
 
-fn is_binary(data: &[u8]) -> bool {
+pub(crate) fn is_binary(data: &[u8]) -> bool {
     data[..data.len().min(BINARY_PROBE)].contains(&0)
 }
 
@@ -580,16 +688,62 @@ fn quote_two(prefix: &[u8], name: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A rename as `--numstat` names it, `dir/{old => new}/file`: the directories the two paths
+/// share at either end are written once.
+fn both_names(from: &[u8], to: &[u8]) -> Vec<u8> {
+    if needs_quote(from) || needs_quote(to) {
+        return [&quote(from), &b" => "[..], &quote(to)].concat();
+    }
+    let alike = from.iter().zip(to).take_while(|(a, b)| a == b).count();
+    let prefix = from[..alike]
+        .iter()
+        .rposition(|&byte| byte == b'/')
+        .map_or(0, |at| at + 1);
+    // The suffix may start at the slash the prefix ends with, as in `dir/{ => sub}/file`.
+    let floor = prefix.saturating_sub(1);
+    let alike = from[floor..]
+        .iter()
+        .rev()
+        .zip(to[floor..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix = from[from.len() - alike..]
+        .iter()
+        .position(|&byte| byte == b'/')
+        .map_or(0, |at| alike - at);
+    let middle = |path: &[u8]| path[prefix..(path.len() - suffix).max(prefix)].to_vec();
+    let (old, new) = (middle(from), middle(to));
+    if prefix + suffix == 0 {
+        return [&old, &b" => "[..], &new].concat();
+    }
+    [
+        &from[..prefix],
+        b"{",
+        &old,
+        b" => ",
+        &new,
+        b"}",
+        &from[from.len() - suffix..],
+    ]
+    .concat()
+}
+
 fn file_patch<P: Pool>(
     odb: &mut Odb<'_, P>,
-    path: &[u8],
-    old: Option<Side>,
-    new: Option<Side>,
+    change: &Change,
     abbrev: usize,
     options: &Options,
     out: &mut Out,
 ) -> Result<(), GitError> {
-    let a_one = quote_two(b"a/", path);
+    let Change {
+        path,
+        old,
+        new,
+        renamed,
+    } = change;
+    let (old, new) = (*old, *new);
+    let from = renamed.as_ref().map_or(path, |renamed| &renamed.from);
+    let a_one = quote_two(b"a/", from);
     let b_two = quote_two(b"b/", path);
     let mut header = Vec::new();
     header.extend_from_slice(b"diff --git ");
@@ -618,18 +772,27 @@ fn file_patch<P: Pool>(
         }
         _ => {}
     }
-    if old_id != new_id {
-        let short = |odb: &mut Odb<'_, P>, id: &ObjectId| odb.abbrev(id, abbrev);
-        let from = short(odb, &old_id)?;
-        let to = short(odb, &new_id)?;
-        header.extend_from_slice(format!("index {from}..{to}").as_bytes());
-        let old_mode = old.map_or(0, |side| side.mode);
-        let new_mode = new.map_or(0, |side| side.mode);
-        if old_mode == new_mode {
-            header.extend_from_slice(format!(" {old_mode:06o}").as_bytes());
-        }
+    if let Some(Renamed { from, percent }) = renamed {
+        header.extend_from_slice(format!("similarity index {percent}%\nrename from ").as_bytes());
+        header.extend_from_slice(&quote(from));
+        header.extend_from_slice(b"\nrename to ");
+        header.extend_from_slice(&quote(path));
         header.push(b'\n');
+        must_show = true;
     }
+    if old_id == new_id {
+        // The same bytes: a mode change or a pure rename, with nothing to read.
+        return if must_show { out.put(&header) } else { Ok(()) };
+    }
+    let old_short = odb.abbrev(&old_id, abbrev)?;
+    let new_short = odb.abbrev(&new_id, abbrev)?;
+    header.extend_from_slice(format!("index {old_short}..{new_short}").as_bytes());
+    let old_mode = old.map_or(0, |side| side.mode);
+    let new_mode = new.map_or(0, |side| side.mode);
+    if old_mode == new_mode {
+        header.extend_from_slice(format!(" {old_mode:06o}").as_bytes());
+    }
+    header.push(b'\n');
     let label = |side: Option<Side>, label: &[u8]| -> Vec<u8> {
         if side.is_some() {
             label.to_vec()
@@ -639,15 +802,9 @@ fn file_patch<P: Pool>(
     };
     let old_label = label(old, &a_one);
     let new_label = label(new, &b_two);
-    let old_data = content(odb, old)?;
-    let new_data = content(odb, new)?;
+    let old_data = options.renames.noted(content(odb, old))?;
+    let new_data = options.renames.noted(content(odb, new))?;
     if is_binary(&old_data) || is_binary(&new_data) {
-        if old_id == new_id {
-            if must_show {
-                out.put(&header)?;
-            }
-            return Ok(());
-        }
         out.put(&header)?;
         out.put(b"Binary files ")?;
         out.put(&old_label)?;

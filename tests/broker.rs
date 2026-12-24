@@ -178,6 +178,9 @@ fn other_git_commands_are_refused_by_name() {
         CommandRunOutcome::Rendered { status, stdout, .. } => {
             assert_eq!(status, 0);
             assert!(stdout.contains("hash-object --stdin"));
+            for line in ["show COMMIT", "log [RANGE] -- PATH...", "--no-renames"] {
+                assert!(stdout.contains(line), "{line}: {stdout}");
+            }
         }
         other => panic!("{other:?}"),
     }

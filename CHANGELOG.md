@@ -2,8 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- `git show COMMIT` prints a commit's header, message and patch. On a shallow clone's oldest commit it names the `git fetch --deepen` that brings the patch.
+- `git log [RANGE] -- PATH...` lists the commits that changed the paths.
+
 ### Changed
 
+- `git diff` finds renames, as native git does by default. `--no-renames` prints a deletion and an addition, as before.
 - `clone`, `worktree add` and `checkout` apply whole when the call succeeds, or not at all. A new clone or worktree is built out of sight and appears whole; `DIR.incomplete` is gone.
 - A checkout is refused, with the path named, when another writer changes a file, the index or `HEAD` that it read, and `clone` and `worktree add` when something appears at DIR. Before, a checkout replaced such a file.
 - Of two `worktree add` calls at once with the same base name, the second to finish is refused. Before, it took the next name.
