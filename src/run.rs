@@ -191,7 +191,86 @@ fn shortened<P: Pool>(
     }
 }
 
-const SHOW_TAKES: &str = "; git show COMMIT prints the message and the patch, and takes --no-renames. For names or counts use git diff --name-status COMMIT~1 COMMIT, or --numstat";
+const SHOW_TAKES: &str = "; git show COMMIT prints the message and the patch, and takes --stat, -p, -s, --oneline, --format=, --date= and --no-renames. For names or exact counts use git diff --name-status COMMIT~1 COMMIT, or --numstat";
+const SHOW_STAT: &str = "; use --stat for native git's summary at 80 columns, or git diff --numstat COMMIT~1 COMMIT for exact per-file counts";
+const LOG_TAKES: &str = "; it takes -n N, --skip=, --oneline, --format=, --date=, --decorate, --all, --first-parent, --merges, --no-merges, --reverse and --abbrev-commit. For a commit's patch or size use git show COMMIT, or git show --stat COMMIT";
+
+/// How `log` and `show` print a commit's header and message.
+struct Look {
+    pretty: Pretty,
+    abbrev_commit: bool,
+    date: DateStyle,
+}
+
+impl Look {
+    const fn new() -> Self {
+        Self {
+            pretty: Pretty::Medium,
+            abbrev_commit: false,
+            date: DateStyle::Normal,
+        }
+    }
+
+    /// Takes `arg` if it is one of the options `log` and `show` share.
+    fn takes(&mut self, command: &str, arg: &str) -> Result<bool, GitError> {
+        match arg {
+            "--oneline" => {
+                self.pretty = Pretty::Oneline;
+                self.abbrev_commit = true;
+            }
+            "--abbrev-commit" => self.abbrev_commit = true,
+            "--no-abbrev-commit" => self.abbrev_commit = false,
+            "--pretty" => self.pretty = Pretty::Medium,
+            "--no-color"
+            | "--no-show-signature"
+            | "--no-mailmap"
+            | "--no-use-mailmap"
+            | "--no-notes" => {}
+            _ => {
+                if let Some(value) = arg
+                    .strip_prefix("--pretty=")
+                    .or_else(|| arg.strip_prefix("--format="))
+                {
+                    self.pretty = Pretty::parse(value)?;
+                    self.pretty.check()?;
+                } else if arg == "--date" || arg.starts_with("--date=") {
+                    self.date = arg
+                        .strip_prefix("--date=")
+                        .and_then(format::date_style)
+                        .ok_or_else(|| {
+                            refuse(
+                                command,
+                                arg,
+                                "; it takes --date=short, --date=iso and --date=iso-strict",
+                            )
+                        })?;
+                } else {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// The end of a message's last line, where the format leaves it to the command.
+    const fn end(&self) -> &'static [u8] {
+        if self.pretty.terminates() && !self.pretty.is_empty() {
+            b"\n"
+        } else {
+            b""
+        }
+    }
+
+    /// What native git puts between a message and the changes under it.
+    const fn before_changes(&self, options: &Options) -> &'static [u8] {
+        match self.pretty {
+            Pretty::Oneline => b"",
+            _ if self.pretty.is_empty() => b"",
+            _ if options.stat && options.patch => b"---\n",
+            _ => b"\n",
+        }
+    }
+}
 
 enum Shown<'s> {
     Blob(Rc<Vec<u8>>),
@@ -202,8 +281,9 @@ enum Shown<'s> {
 /// What a commit's patch is taken against.
 enum Against {
     Tree(Option<ObjectId>),
-    /// Native git prints a combined diff here; this provider prints no patch.
-    Merge,
+    /// A merge, with its first parent, which `--stat` compares it with. Native git's patch here
+    /// is a combined diff; this provider prints none.
+    Merge(ObjectId),
     /// The parent is past the end of a shallow clone. Native git takes the commit for a root and
     /// prints its whole tree as added.
     NotFetched,
@@ -214,15 +294,16 @@ impl Against {
         Ok(match commit.parents.as_slice() {
             [] if commit.cut => Self::NotFetched,
             [] => Self::Tree(None),
-            [parent] => {
-                let parent = odb
-                    .commit(parent)?
-                    .ok_or_else(|| GitError::fatal(format!("bad object {parent}")))?;
-                Self::Tree(Some(parent.tree))
-            }
-            _ => Self::Merge,
+            [parent] => Self::Tree(Some(tree_of(odb, parent)?)),
+            [first, ..] => Self::Merge(*first),
         })
     }
+}
+
+fn tree_of<P: Pool>(odb: &mut Odb<'_, P>, commit: &ObjectId) -> Result<ObjectId, GitError> {
+    odb.commit(commit)?
+        .map(|commit| commit.tree)
+        .ok_or_else(|| GitError::fatal(format!("bad object {commit}")))
 }
 
 pub(crate) fn show<P: Pool>(
@@ -231,11 +312,17 @@ pub(crate) fn show<P: Pool>(
     out: &mut Out,
 ) -> Result<(), GitError> {
     let mut specs = Vec::new();
+    let mut look = Look::new();
     let mut renames = Renames::Find;
+    // `None` after `-s`: the message alone, until a later option asks for more.
+    let mut changes = Some(Options::new(renames));
     for arg in args {
         match arg.as_str() {
-            "--no-color" | "--no-ext-diff" | "--no-textconv" => {}
+            "--no-ext-diff" | "--no-textconv" | "--no-decorate" => {}
             "--no-renames" => renames = Renames::Skip,
+            "-s" | "--no-patch" => changes = None,
+            "--stat" => changes.get_or_insert(Options::new(renames)).stat = true,
+            "-p" | "-u" | "--patch" => changes.get_or_insert(Options::new(renames)).patch = true,
             "--" => {
                 return Err(refuse(
                     "show",
@@ -243,9 +330,14 @@ pub(crate) fn show<P: Pool>(
                     "; show takes no pathspec. Use git diff COMMIT~1 COMMIT -- PATH for one path of a commit, or git show REV:PATH for a file",
                 ));
             }
+            _ if look.takes("show", arg)? => {}
+            _ if diff::is_stat_form(arg) => return Err(refuse("show", arg, SHOW_STAT)),
             _ if arg.starts_with('-') => return Err(refuse("show", arg, SHOW_TAKES)),
             _ => specs.push(arg.as_str()),
         }
+    }
+    if let Some(options) = &mut changes {
+        options.renames = renames;
     }
     if specs.is_empty() {
         specs.push("HEAD");
@@ -317,10 +409,10 @@ pub(crate) fn show<P: Pool>(
                 if !commits.insert(id) {
                     continue;
                 }
-                if shown_one {
+                if shown_one && !look.pretty.terminates() {
                     out.put(b"\n")?;
                 }
-                show_commit(odb, id, &commit, renames, out)?;
+                show_commit(odb, id, &commit, &look, changes.as_ref(), out)?;
             }
         }
         shown_one = true;
@@ -332,31 +424,92 @@ fn show_commit<P: Pool>(
     odb: &mut Odb<'_, P>,
     id: ObjectId,
     commit: &Commit,
-    renames: Renames,
+    look: &Look,
+    options: Option<&Options>,
     out: &mut Out,
 ) -> Result<(), GitError> {
     let mut text = Vec::new();
-    render(odb, id, commit, &Pretty::Medium, false, &mut text)?;
+    render(odb, id, commit, look, "", &mut text)?;
+    text.extend_from_slice(look.end());
     out.put(&text)?;
-    match Against::of(odb, commit)? {
-        Against::Tree(parent) => {
-            let everything = Pathspec::default();
-            let changes = diff::changes(odb, parent, Some(commit.tree), &everything, renames)?;
-            if changes.is_empty() {
+    let Some(options) = options else {
+        return Ok(());
+    };
+    let (parent, options) = match Against::of(odb, commit)? {
+        Against::Tree(parent) => (parent, *options),
+        Against::Merge(first) => {
+            // Native git ends a merge's message with this blank line, changes or none.
+            if !look.pretty.is_empty() {
+                out.put(b"\n")?;
+            }
+            if !options.stat {
                 return Ok(());
             }
-            out.put(b"\n")?;
-            diff::print(odb, &changes, &Options::new(renames), out)
+            let mut stat = *options;
+            stat.patch = false;
+            (Some(tree_of(odb, &first)?), stat)
         }
-        // Native git ends a merge's message with this blank line, conflicts or none.
-        Against::Merge => out.put(b"\n"),
-        Against::NotFetched => out.put(
-            format!(
-                "\nThis clone is shallow and does not hold this commit's parent, so there is no patch to show. Run git fetch --deepen 1 origin {id}, then show it again.\n"
-            )
-            .as_bytes(),
-        ),
+        Against::NotFetched => {
+            out.put(look.before_changes(&Options::new(options.renames)))?;
+            return out.put(
+                format!(
+                    "This clone is shallow and does not hold this commit's parent, so there is no patch to show. Run git fetch --deepen 1 origin {id}, then show it again.\n"
+                )
+                .as_bytes(),
+            );
+        }
+    };
+    let everything = Pathspec::default();
+    let changes = diff::changes(odb, parent, Some(commit.tree), &everything, options.renames)?;
+    if changes.is_empty() {
+        return Ok(());
     }
+    if commit.parents.len() < 2 {
+        out.put(look.before_changes(&options))?;
+    }
+    diff::print(odb, &changes, &options, out)
+}
+
+/// The names `--decorate` prints beside each commit, as native git orders them: the end of a
+/// shallow clone, `HEAD` and its branch, then tags, `refs/stash`, remote branches and branches,
+/// each from the last name to the first.
+fn decorations<P: Pool>(odb: &mut Odb<'_, P>) -> Result<HashMap<ObjectId, Vec<String>>, GitError> {
+    let mut names: HashMap<ObjectId, Vec<String>> = HashMap::new();
+    for id in odb.shallow_ids()? {
+        names.entry(id).or_default().push("grafted".to_owned());
+    }
+    let refs = odb.refs()?;
+    let branch = odb.head_branch();
+    if let Ok(id) = odb.revision("HEAD")? {
+        let on = branch
+            .as_deref()
+            .and_then(|name| name.strip_prefix("refs/heads/"));
+        names
+            .entry(id)
+            .or_default()
+            .push(on.map_or_else(|| "HEAD".to_owned(), |on| format!("HEAD -> {on}")));
+    }
+    for (name, id) in refs.into_iter().rev() {
+        let (id, shown) = if let Some(tag) = name.strip_prefix("refs/tags/") {
+            let Some(commit) = odb.peel(id, Kind::Commit)? else {
+                continue;
+            };
+            (commit, format!("tag: {tag}"))
+        } else if branch.as_deref() == Some(&name) {
+            continue;
+        } else if let Some(short) = name
+            .strip_prefix("refs/heads/")
+            .or_else(|| name.strip_prefix("refs/remotes/"))
+        {
+            (id, short.to_owned())
+        } else if name == "refs/stash" {
+            (id, name)
+        } else {
+            continue;
+        };
+        names.entry(id).or_default().push(shown);
+    }
+    Ok(names)
 }
 
 const SEEN: u8 = 1;
@@ -561,8 +714,8 @@ struct LogOptions {
     first_parent: bool,
     merges: Option<bool>,
     reverse: bool,
-    pretty: Pretty,
-    abbrev_commit: bool,
+    decorate: bool,
+    look: Look,
 }
 
 pub(crate) fn log<P: Pool>(
@@ -576,8 +729,8 @@ pub(crate) fn log<P: Pool>(
         first_parent: false,
         merges: None,
         reverse: false,
-        pretty: Pretty::Medium,
-        abbrev_commit: false,
+        decorate: false,
+        look: Look::new(),
     };
     let mut revs: Vec<&str> = Vec::new();
     let mut paths = None;
@@ -591,7 +744,7 @@ pub(crate) fn log<P: Pool>(
             }
             break;
         }
-        if !arg.starts_with('-') || arg == "-" {
+        if !arg.starts_with('-') || arg == "-" || arg == "--all" {
             revs.push(arg);
             continue;
         }
@@ -609,36 +762,27 @@ pub(crate) fn log<P: Pool>(
             "--no-merges" => options.merges = Some(false),
             "--merges" => options.merges = Some(true),
             "--reverse" => options.reverse = true,
-            "--oneline" => {
-                options.pretty = Pretty::Oneline;
-                options.abbrev_commit = true;
-            }
-            "--abbrev-commit" => options.abbrev_commit = true,
-            "--no-abbrev-commit" => options.abbrev_commit = false,
-            "--pretty" => options.pretty = Pretty::Medium,
-            "--no-color"
-            | "--no-decorate"
-            | "--no-show-signature"
-            | "--no-mailmap"
-            | "--no-use-mailmap"
-            | "--no-notes" => {}
+            "--decorate" => options.decorate = true,
+            "--no-decorate" => options.decorate = false,
+            _ if options.look.takes("log", arg)? => {}
             _ => {
-                if let Some(value) = arg
-                    .strip_prefix("--pretty=")
-                    .or_else(|| arg.strip_prefix("--format="))
-                {
-                    options.pretty = Pretty::parse(value)?;
-                } else if let Some(value) = arg.strip_prefix("--skip=") {
+                if let Some(value) = arg.strip_prefix("--skip=") {
                     options.skip = value
                         .parse()
                         .map_err(|_| GitError::fatal(format!("'{value}': not an integer")))?;
                 } else {
-                    return Err(refuse("log", arg, ""));
+                    let hint = if diff::is_stat_form(arg) {
+                        "; use git show --stat COMMIT, or git diff --stat BASE HEAD"
+                    } else if arg.starts_with("--decorate=") {
+                        "; use --decorate or --no-decorate"
+                    } else {
+                        LOG_TAKES
+                    };
+                    return Err(refuse("log", arg, hint));
                 }
             }
         }
     }
-    options.pretty.check()?;
     let mut walk = Walk {
         odb,
         flags: HashMap::new(),
@@ -652,6 +796,13 @@ pub(crate) fn log<P: Pool>(
     }
     let dashdash = args.iter().any(|arg| arg == "--");
     for arg in &revs {
+        if *arg == "--all" {
+            let tips = every_tip(walk.odb).map_err(|error| {
+                error.at_limit("--all reads every ref; name the branches you want instead.")
+            })?;
+            start.extend(tips.into_iter().map(|id| (id, true)));
+            continue;
+        }
         if let Some(range) = walk.odb.range(arg, dashdash)? {
             if range.symmetric {
                 return Err(refuse(
@@ -757,9 +908,17 @@ pub(crate) fn log<P: Pool>(
     if options.reverse {
         shown.reverse();
     }
+    let names = if options.decorate {
+        decorations(walk.odb).map_err(|error| {
+            error.at_limit("--decorate reads every ref; leave it out to skip that.")
+        })?
+    } else {
+        HashMap::new()
+    };
+    let look = &options.look;
     let mut text = Vec::new();
     for (index, id) in shown.iter().enumerate() {
-        if index > 0 && !options.pretty.terminates() {
+        if index > 0 && !look.pretty.terminates() {
             text.push(b'\n');
         }
         let commit = walk
@@ -767,29 +926,38 @@ pub(crate) fn log<P: Pool>(
             .get(id)
             .cloned()
             .expect("shown commits are parsed");
-        render(
-            walk.odb,
-            *id,
-            &commit,
-            &options.pretty,
-            options.abbrev_commit,
-            &mut text,
-        )?;
-        if options.pretty.terminates() {
-            text.push(b'\n');
-        }
+        let decoration = names
+            .get(id)
+            .map_or_else(String::new, |names| format!(" ({})", names.join(", ")));
+        render(walk.odb, *id, &commit, look, &decoration, &mut text)?;
+        text.extend_from_slice(look.end());
         out.put(&text)?;
         text.clear();
     }
     Ok(())
 }
 
+/// The commit each ref points at, by name, then `HEAD`'s. A ref to a tree or blob has none.
+fn every_tip<P: Pool>(odb: &mut Odb<'_, P>) -> Result<Vec<ObjectId>, GitError> {
+    let mut tips = Vec::new();
+    for (name, id) in odb.refs()? {
+        if odb.find(&id)?.is_none() {
+            return Err(GitError::fatal(format!("bad object {name}")));
+        }
+        tips.extend(odb.peel(id, Kind::Commit)?);
+    }
+    if let Ok(id) = odb.revision("HEAD")? {
+        tips.push(id);
+    }
+    Ok(tips)
+}
+
 fn render<P: Pool>(
     odb: &mut Odb<'_, P>,
     id: ObjectId,
     commit: &Commit,
-    pretty: &Pretty,
-    abbrev_commit: bool,
+    look: &Look,
+    decoration: &str,
     text: &mut Vec<u8>,
 ) -> Result<(), GitError> {
     let fields = format::fields(&commit.raw);
@@ -797,18 +965,22 @@ fn render<P: Pool>(
         let len = odb.default_abbrev()?;
         odb.abbrev(id, len)
     };
-    let id_text = if abbrev_commit {
+    let Look {
+        pretty,
+        abbrev_commit,
+        date,
+    } = look;
+    let id_text = if *abbrev_commit {
         abbrev(odb, &id)?
     } else {
         id.to_hex().to_string()
     };
     let (indent_expand, stop_at_blank) = match pretty {
         Pretty::User { format, .. } => {
-            return user_format(odb, id, commit, &fields, format, text);
+            return user_format(odb, id, commit, &fields, (format, *date), text);
         }
         Pretty::Oneline => {
-            text.extend_from_slice(id_text.as_bytes());
-            text.push(b' ');
+            text.extend_from_slice(format!("{id_text}{decoration} ").as_bytes());
             let start = text.len();
             format::subject(format::skip_blank_lines(fields.message), b" ", text);
             format::rtrim(text, start);
@@ -817,7 +989,7 @@ fn render<P: Pool>(
         Pretty::Short => (false, true),
         Pretty::Medium | Pretty::Full | Pretty::Fuller => (true, false),
     };
-    text.extend_from_slice(format!("commit {id_text}\n").as_bytes());
+    text.extend_from_slice(format!("commit {id_text}{decoration}\n").as_bytes());
     let start = text.len();
     if commit.parents.len() > 1 {
         text.extend_from_slice(b"Merge:");
@@ -841,12 +1013,10 @@ fn render<P: Pool>(
         text.extend_from_slice(b">\n");
         if dated && fuller {
             text.extend_from_slice(
-                format!("{what}Date: {}\n", format::date(&ident, DateStyle::Normal)).as_bytes(),
+                format!("{what}Date: {}\n", format::date(&ident, *date)).as_bytes(),
             );
         } else if dated {
-            text.extend_from_slice(
-                format!("Date:   {}\n", format::date(&ident, DateStyle::Normal)).as_bytes(),
-            );
+            text.extend_from_slice(format!("Date:   {}\n", format::date(&ident, *date)).as_bytes());
         }
     };
     let medium = matches!(pretty, Pretty::Medium);
@@ -871,7 +1041,7 @@ fn user_format<P: Pool>(
     id: ObjectId,
     commit: &Commit,
     fields: &format::Fields<'_>,
-    format: &[u8],
+    (format, date): (&[u8], DateStyle),
     text: &mut Vec<u8>,
 ) -> Result<(), GitError> {
     let mut at = 0;
@@ -922,7 +1092,9 @@ fn user_format<P: Pool>(
                     Field::Name(_) => text.extend_from_slice(ident.name),
                     Field::Email(_) => text.extend_from_slice(ident.email),
                     Field::Date(_, style) => {
-                        text.extend_from_slice(format::date(&ident, style).as_bytes());
+                        text.extend_from_slice(
+                            format::date(&ident, style.unwrap_or(date)).as_bytes(),
+                        );
                     }
                     _ => unreachable!("matched above"),
                 }

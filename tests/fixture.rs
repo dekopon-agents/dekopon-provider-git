@@ -44,6 +44,7 @@ fn native_git() -> Command {
         .env("HOME", tmp())
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
+        .env_remove("COLUMNS")
         .env("LC_ALL", "C")
         .stdin(Stdio::null());
     command
@@ -294,7 +295,7 @@ fn show_trees_and_errors_match_native() {
         "git diff COMMIT~1 COMMIT -- PATH",
     );
     refused(repo, &["show", "HEAD~1..HEAD"], 129, "git log A..B");
-    for option in ["--stat", "--name-only", "-p", "--oneline"] {
+    for option in ["--name-only", "--numstat", "-U1", "--decorate"] {
         refused(
             repo,
             &["show", option, HEAD],
@@ -302,6 +303,12 @@ fn show_trees_and_errors_match_native() {
             "git diff --name-status COMMIT~1 COMMIT",
         );
     }
+    for option in ["--stat=40", "--stat-width=40", "--shortstat"] {
+        let got = refused(repo, &["show", option, HEAD], 129, "use --stat for");
+        assert!(message(&got).contains("git diff --numstat COMMIT~1 COMMIT"));
+    }
+    refused(repo, &["show", "--format=%ar"], 129, "%ar");
+    refused(repo, &["show", "--date=relative"], 129, "--date=iso-strict");
 }
 
 fn study(extra: &[&str]) -> Vec<String> {
@@ -385,7 +392,15 @@ fn log_matches_native() {
     }
     refused(repo, &["log", &format!("{BASE}...{HEAD}")], 129, "...");
     refused(repo, &["log", "--", "*.rs"], 129, "git log: glob");
-    refused(repo, &["log", "--stat"], 129, "--stat");
+    refused(repo, &["log", "--stat"], 129, "git show --stat COMMIT");
+    refused(repo, &["log", "--graph"], 129, "it takes -n N");
+    refused(repo, &["log", "--decorate=full"], 129, "use --decorate or");
+    for date in ["--date=relative", "--date=iso8601", "--date=", "--date"] {
+        let got = refused(repo, &["log", date], 129, date);
+        for style in ["--date=short", "--date=iso ", "--date=iso-strict"] {
+            assert!(message(&got).contains(style), "{}", message(&got));
+        }
+    }
     refused(repo, &["log", "--format=%ar"], 129, "%ar");
     refused(repo, &["log", "--no-pager"], 129, "--no-pager");
     refused(
@@ -456,6 +471,16 @@ fn diff_flags_match_native() {
         vec!["--numstat", "--name-only"],
         vec!["--name-status", "-U0"],
         vec!["--name-only", "--name-status"],
+        vec!["--stat"],
+        vec!["--stat", "-p"],
+        vec!["-u", "--stat"],
+        vec!["--patch"],
+        vec!["-p", "--numstat"],
+        vec!["--numstat", "--stat"],
+        vec!["--stat", "--numstat", "-p"],
+        vec!["--stat", "-U0"],
+        vec!["--stat", "--name-only"],
+        vec!["--name-status", "--stat", "-p"],
     ] {
         let flags: Vec<&str> = flags.into_iter().collect();
         for spec in [&[][..], &["--", path][..], &["--", dir][..]] {
@@ -488,8 +513,19 @@ fn diff_refusals_name_the_form() {
     same(repo, &["diff"]);
     same(repo, &["diff", BASE, HEAD, "--", "/abs"]);
     same(repo, &["diff", BASE, HEAD, "--", "../x"]);
-    refused(repo, &["diff", "--stat", BASE, HEAD], 129, "--stat");
-    refused(repo, &["diff", "--stat", BASE, HEAD], 129, "--numstat");
+    for form in [
+        "--stat=40",
+        "--stat-width=40",
+        "--stat-count=1",
+        "--shortstat",
+        "--compact-summary",
+        "--summary",
+        "--dirstat",
+    ] {
+        let got = refused(repo, &["diff", form, BASE, HEAD], 129, form);
+        assert!(message(&got).contains("use --stat for native git's summary at 80 columns"));
+        assert!(message(&got).contains("--numstat"));
+    }
     refused(repo, &["diff", BASE, HEAD, "--", "*.rs"], 129, "*.rs");
     refused(
         repo,
@@ -511,9 +547,6 @@ fn diff_refusals_name_the_form() {
     refused(repo, &["diff", "--bogus", BASE, HEAD], 129, "--bogus");
     refused(repo, &["diff", "-z", BASE, HEAD], 129, "-z");
     for flag in [
-        "-p",
-        "-u",
-        "--patch",
         "--color",
         "--color=never",
         "--no-pager",
@@ -535,6 +568,7 @@ fn diff_refusals_name_the_form() {
     same(repo, &["diff", BASE, HEAD, "--", "crates", ""]);
     // `diff A...B` diffs the merge base against B, as native git does.
     same(repo, &["diff", &format!("{BASE}...{HEAD}")]);
+    same(repo, &["diff", "--stat", &format!("{BASE}...{HEAD}")]);
     refused(
         repo,
         &["diff", "HEAD~2", "HEAD~1", "HEAD"],
@@ -1024,6 +1058,8 @@ fn synthetic_diffs_match_native() {
         vec!["-U1"],
         vec!["-U10"],
         vec!["--numstat", "-U2"],
+        vec!["--stat"],
+        vec!["--stat", "-p"],
     ] {
         let mut args = vec!["diff"];
         args.extend(&flags);
@@ -1273,6 +1309,8 @@ fn a_generated_history_matches_native() {
             same(repo, &["show", id]);
             same(repo, &["show", "--no-renames", id]);
         }
+        same(repo, &["show", "--stat", id]);
+        same(repo, &["show", "--stat", "--no-renames", "--oneline", id]);
         if parents > 0 {
             let parent = format!("{id}~1");
             for flags in [
@@ -1280,6 +1318,7 @@ fn a_generated_history_matches_native() {
                 &["--name-status"],
                 &["--numstat"],
                 &["--name-only"],
+                &["--stat"],
             ] {
                 let mut args = vec!["diff"];
                 args.extend(flags);
@@ -1445,6 +1484,11 @@ fn show_of_empty_and_merge_commits_matches_native() {
     let native = String::from_utf8(native(repo, &["show", &merge]).stdout).unwrap();
     let got = String::from_utf8(run(repo, &["show", &merge]).stdout).unwrap();
     assert_eq!(native.split_once("diff --cc").unwrap().0, got);
+    same(repo, &["show", "--stat", &merge]);
+    same(repo, &["show", "--stat", "--oneline", &merge, &ours]);
+    // With `-p` as well, the stat stands alone.
+    let stat = run(repo, &["show", "--stat", &merge]).stdout;
+    assert_eq!(run(repo, &["show", "-p", "--stat", &merge]).stdout, stat);
 }
 
 #[test]
@@ -1456,7 +1500,7 @@ fn renames_match_native() {
         for (old, new) in [(old, new), (new, old)] {
             same(repo, &["diff", old, new]);
             same(repo, &["diff", "--no-renames", old, new]);
-            for flag in ["--name-status", "--name-only", "--numstat"] {
+            for flag in ["--name-status", "--name-only", "--numstat", "--stat"] {
                 same(repo, &["diff", flag, old, new]);
             }
         }
@@ -1487,6 +1531,335 @@ fn renames_match_native() {
         ],
     );
     assert_eq!(got.stdout, b"A\tsrc/b.rs\n");
+}
+
+/// Two commits whose files differ by every size, name length and kind that `--stat` lays out
+/// in its own way.
+fn sized() -> &'static PathBuf {
+    static REPO: OnceLock<PathBuf> = OnceLock::new();
+    REPO.get_or_init(|| {
+        let repo = bare("sized.git");
+        let lines = |count: usize, text: &str| format!("{text}\n").repeat(count).into_bytes();
+        let mut old: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut new: Vec<(String, Vec<u8>)> = Vec::new();
+        for (name, before, after) in [
+            ("ten", 0, 10),
+            ("one-each", 1, 1),
+            ("big", 900, 1200),
+            ("lopsided", 1, 700),
+            ("only-gone", 45, 0),
+        ] {
+            old.push((name.to_owned(), lines(before, "old")));
+            new.push((name.to_owned(), lines(after, "new")));
+        }
+        // Names of 30 to 90 bytes, the longer ones with a directory where the cut may land.
+        for len in 30..=90_usize {
+            let name = match len % 3 {
+                0 => format!("len/{}", "n".repeat(len - 4)),
+                1 => format!("len/{}/{}", "d".repeat(len - 14), "n".repeat(9)),
+                _ => format!("len/{}/{}", "d".repeat(9), "n".repeat(len - 14)),
+            };
+            assert_eq!(name.len(), len);
+            old.push((name.clone(), lines(len % 7, "old")));
+            new.push((name, lines(len * len % 131 + 1, "new")));
+        }
+        old.push(("binary/changed".to_owned(), b"\0 23456789".to_vec()));
+        new.push((
+            "binary/changed".to_owned(),
+            b"\0 234567890123456789".to_vec(),
+        ));
+        old.push(("binary/gone".to_owned(), [0; 123_456].to_vec()));
+        new.push(("binary/new".to_owned(), vec![0, 1, 2]));
+        old.push(("binary/grown".to_owned(), vec![0; 9]));
+        new.push(("binary/grown".to_owned(), vec![0; 100_000]));
+        old.push(("binary/moved-from".to_owned(), b"\0 moved".to_vec()));
+        new.push(("binary/moved-to".to_owned(), b"\0 moved".to_vec()));
+        old.push(("binary/became-text".to_owned(), b"\0".to_vec()));
+        new.push(("binary/became-text".to_owned(), b"text\n".to_vec()));
+        new.push(("empty/new".to_owned(), Vec::new()));
+        old.push(("empty/changed".to_owned(), Vec::new()));
+        new.push(("empty/changed".to_owned(), lines(3, "new")));
+        let deep = "a/long/way/down/the/tree/of/a/large/project/src";
+        old.push((format!("{deep}/old/name.rs"), lines(30, "moved")));
+        new.push((format!("{deep}/new/name.rs"), lines(30, "moved")));
+        old.push((format!("{deep}/caf\u{e9}/quoted.rs"), lines(2, "old")));
+        new.push((format!("{deep}/caf\u{e9}/quoted.rs"), lines(2, "new")));
+        let when = "1700000000 +0000";
+        let mut parent: Option<String> = None;
+        for files in [&old, &new] {
+            let entries: Vec<Entry<'_>> =
+                files.iter().map(|(name, data)| file(name, data)).collect();
+            let root = tree(&repo, &entries, "");
+            let parents: Vec<&str> = parent.iter().map(String::as_str).collect();
+            parent = Some(commit(&repo, &root, &parents, "Sizes\n", when));
+        }
+        set_ref(&repo, "refs/heads/main", &parent.unwrap());
+        repo
+    })
+}
+
+#[test]
+fn stat_matches_native_at_every_size_and_name_length() {
+    let repo = sized();
+    let stat = |old: &str, new: &str, paths: &[&str]| {
+        let mut args = vec!["diff", "--stat", old, new, "--"];
+        args.extend(paths);
+        String::from_utf8(same(repo, &args).stdout).unwrap()
+    };
+    let names = native(repo, &["ls-tree", "-r", "--name-only", "-z", "main"]).stdout;
+    let names = String::from_utf8(names).unwrap();
+    let (mut cut, mut names_seen) = (0, 0);
+    for name in names.split_terminator('\0') {
+        names_seen += 1;
+        cut += usize::from(stat("main~1", "main", &[name]).contains(" ..."));
+        stat("main", "main~1", &[name]);
+        // Beside a change too big for the bar, and beside a binary file.
+        stat("main~1", "main", &[name, "big"]);
+        stat("main~1", "main", &[name, "binary/changed"]);
+        stat("main~1", "main", &[name, "binary/gone", "ten"]);
+    }
+    assert!(cut > 5 && cut < names_seen - 20, "{cut} of {names_seen}");
+    for (old, new) in [("main~1", "main"), ("main", "main~1")] {
+        for paths in [
+            &[][..],
+            &["binary"],
+            &["empty"],
+            &["a"],
+            &["ten", "one-each"],
+        ] {
+            stat(old, new, paths);
+        }
+        same(repo, &["diff", "--stat", "--no-renames", old, new]);
+        same(repo, &["diff", "--stat", "-p", old, new]);
+    }
+    let binary = stat("main~1", "main", &["binary"]);
+    assert!(binary.contains("| Bin 10 -> 20 bytes\n"), "{binary}");
+    assert!(binary.contains("{moved-from => moved-to} | Bin\n"));
+    let empty = stat("main~1", "main", &["empty/new"]);
+    assert!(empty.ends_with("1 file changed, 0 insertions(+), 0 deletions(-)\n"));
+    assert!(stat("main~1", "main", &["a"]).contains("{old => new}/name.rs"));
+    assert_eq!(stat("main", "main", &[]), "");
+}
+
+#[test]
+fn show_prints_what_its_options_ask_for_as_native() {
+    // A root, two sides, a merge of both, one that keeps its first parent whole, and a commit with
+    // no changes. Native git's combined diff of either merge is empty, so `-p` matches too.
+    let repo = &bare("shown.git");
+    let when = "1700000000 +0000";
+    let root = tree(repo, &[file("f", b"f\n")], "");
+    let left = tree(repo, &[file("f", b"f\n"), file("dir/left", b"l\n")], "");
+    let right = tree(repo, &[file("f", b"changed\n")], "");
+    let both = tree(
+        repo,
+        &[file("f", b"changed\n"), file("dir/left", b"l\n")],
+        "",
+    );
+    let root = &commit(repo, &root, &[], "Root\n\nWith a body.\n", when);
+    let ours = &commit(repo, &left, &[root], "Ours\n", when);
+    let theirs = &commit(repo, &right, &[root], "Theirs\n", when);
+    let merge = &commit(repo, &both, &[ours, theirs], "Merge\n", when);
+    let kept = &commit(repo, &left, &[ours, theirs], "Keep ours\n", when);
+    let idle = &commit(repo, &both, &[merge], "Nothing\n", when);
+    let [root, ours, theirs, merge, kept, idle] =
+        [root, ours, theirs, merge, kept, idle].map(String::as_str);
+    set_ref(repo, "refs/heads/main", idle);
+    let formats = [
+        &[][..],
+        &["--oneline"],
+        &["--format="],
+        &["--format=%h"],
+        &["--format=%b"],
+        &["--pretty=format:%h"],
+        &["--pretty=format:"],
+        &["--pretty=tformat:"],
+        &["--pretty=short", "--abbrev-commit"],
+        &["--pretty=fuller", "--date=short"],
+        &["--date=iso"],
+        &["--date=iso-strict", "--format=%ad %cd %ai"],
+        &["--no-decorate", "--no-notes", "--pretty"],
+    ];
+    for format in formats {
+        for flags in [
+            &[][..],
+            &["--stat"],
+            &["-p"],
+            &["-u"],
+            &["--patch"],
+            &["--stat", "-p"],
+            &["-s"],
+            &["--no-patch"],
+            &["-s", "--stat"],
+            &["--stat", "-s"],
+            &["--stat", "-s", "-p"],
+            &["-p", "-s", "--stat", "--no-renames"],
+        ] {
+            for specs in [
+                &[ours][..],
+                &[merge],
+                &[root, merge, idle, kept, theirs, root],
+                &[ours, "main:", "main:f", merge, "main:dir"],
+            ] {
+                let mut args = vec!["show"];
+                args.extend(flags);
+                args.extend(format);
+                args.extend(specs);
+                same(repo, &args);
+            }
+        }
+    }
+    let got = same(repo, &["show", "-s", "--format=%h", ours]);
+    assert_eq!(got.stdout, format!("{}\n", &ours[..7]).as_bytes());
+    let got = same(repo, &["show", "--stat", "--format=", merge]);
+    assert_eq!(
+        String::from_utf8(got.stdout).unwrap(),
+        " f | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n"
+    );
+}
+
+/// The moves history with a ref of every kind, some of them packed.
+fn decorated() -> PathBuf {
+    let (origin, commits) = moves();
+    let repo = tmp().join("fixture/decorated.git");
+    let _ = std::fs::remove_dir_all(&repo);
+    let cloned = native_git()
+        .args(["clone", "-q", "--bare"])
+        .arg(origin)
+        .arg(&repo)
+        .status()
+        .unwrap();
+    assert!(cloned.success());
+    let (tip, older) = (commits[9].as_str(), commits[4].as_str());
+    let who = [
+        ("GIT_COMMITTER_NAME", "Cy Committer"),
+        ("GIT_COMMITTER_EMAIL", "cy@example.com"),
+        ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+    ];
+    for (name, target) in [
+        ("v1", tip),
+        ("nested", "v1"),
+        ("v0", older),
+        ("words", "main~1:keep"),
+    ] {
+        piped(
+            &repo,
+            &[
+                "-c",
+                "advice.nestedTag=false",
+                "tag",
+                "-a",
+                name,
+                "-m",
+                "x",
+                target,
+            ],
+            b"",
+            &who,
+        );
+    }
+    // A commit that only a ref outside branches and tags reaches.
+    let root = tree(&repo, &[file("f", b"f\n")], "");
+    let apart = commit(&repo, &root, &[older], "Apart\n", "1700000005 +0000");
+    for (name, id) in [
+        ("refs/tags/light", tip),
+        ("refs/heads/alike", tip),
+        ("refs/heads/topic/deep", older),
+        ("refs/remotes/origin/main", tip),
+        ("refs/remotes/origin/topic", older),
+        ("refs/stash", older),
+        ("refs/notes/commits", older),
+        ("refs/pull/7/head", tip),
+        (&format!("refs/fetched/{apart}"), &apart),
+    ] {
+        piped(&repo, &["update-ref", name, id], b"", &[]);
+    }
+    piped(&repo, &["pack-refs", "--all"], b"", &[]);
+    write(
+        &repo.join("refs/remotes/origin/HEAD"),
+        b"ref: refs/remotes/origin/main\n",
+    );
+    set_ref(&repo, "refs/heads/loose", tip);
+    repo
+}
+
+#[test]
+fn log_decorates_and_starts_from_every_ref_as_native() {
+    let repo = &decorated();
+    let decorated = |args: &[&str]| String::from_utf8(same(repo, args).stdout).unwrap();
+    let head = decorated(&["log", "--oneline", "--decorate", "-1"]);
+    assert!(
+        head.contains(
+            " (HEAD -> main, tag: v1, tag: nested, tag: light, origin/main, origin/HEAD, loose, alike) "
+        ),
+        "{head}"
+    );
+    let every = [
+        &["--decorate"][..],
+        &["--all"],
+        &["--date=short"],
+        &["--date=iso"],
+        &["--date=iso-strict"],
+        &["--decorate", "--all", "--date=short"],
+        &["--no-decorate", "--decorate"],
+        &["--decorate", "--no-decorate"],
+        &["--all", "-n", "3"],
+        &["--all", "--reverse", "--skip=1"],
+        &["main~8", "--all", "--no-merges"],
+        &["--all", "^main~3"],
+        &["--all", "--decorate", "--", "keep"],
+    ];
+    let formats = [
+        &[][..],
+        &["--oneline"],
+        &["--pretty=short"],
+        &["--pretty=fuller"],
+        &["--abbrev-commit"],
+        &["--format=%h %ad %cd %ai %as"],
+        &["--format="],
+        &["--pretty=format:"],
+    ];
+    let matrix = |repo: &Path| {
+        for flags in every {
+            for format in formats {
+                let mut args = vec!["log"];
+                args.extend(format);
+                args.extend(flags);
+                same(repo, &args);
+            }
+        }
+    };
+    matrix(repo);
+    assert!(decorated(&["log", "--all", "--format=%s"]).contains("Apart\n"));
+    assert!(!decorated(&["log", "--format=%s"]).contains("Apart\n"));
+
+    // A detached HEAD, alone on its commit, is one more place to start.
+    let root = tree(repo, &[file("f", b"detached\n")], "");
+    let detached = commit(repo, &root, &["main"], "Detached\n", "1700000100 +0000");
+    write(&repo.join("HEAD"), format!("{detached}\n").as_bytes());
+    matrix(repo);
+    assert!(decorated(&["log", "--all", "--decorate", "--oneline"]).contains(" (HEAD) Detached"));
+
+    set_ref(repo, "refs/heads/broken", &"1".repeat(40));
+    same(repo, &["log", "--all"]);
+    same(repo, &["log", "--decorate"]);
+
+    let empty = &bare("empty.git");
+    same(empty, &["log", "--all"]);
+    same(empty, &["log", "--decorate"]);
+}
+
+#[test]
+fn past_the_call_limit_a_log_of_every_ref_says_how_to_read_fewer() {
+    let repo = &bare("many-refs.git");
+    let root = tree(repo, &[file("f", b"f\n")], "");
+    let id = commit(repo, &root, &[], "One\n", "1700000000 +0000");
+    for at in 0..4_200 {
+        set_ref(repo, &format!("refs/heads/b{at}"), &id);
+    }
+    set_ref(repo, "refs/heads/main", &id);
+    refused(repo, &["log", "--all"], 128, "name the branches you want");
+    refused(repo, &["log", "--decorate"], 128, "leave it out");
+    same(repo, &["log"]);
 }
 
 #[test]
@@ -1616,6 +1989,33 @@ fn a_shallow_clones_oldest_commit_says_to_deepen() {
             )
         );
     }
+    let hint = format!(
+        "This clone is shallow and does not hold this commit's parent, so there is no patch to show. Run git fetch --deepen 1 origin {oldest}, then show it again.\n"
+    );
+    let shown = |args: &[&str]| String::from_utf8(run(&repo, args).stdout).unwrap();
+    let message = String::from_utf8(message).unwrap();
+    assert_eq!(
+        shown(&["show", "--stat", "main~1"]),
+        format!("{message}\n{hint}")
+    );
+    assert_eq!(shown(&["show", "--format=", "--stat", "main~1"]), hint);
+    assert_eq!(
+        shown(&["show", "--oneline", "main~1"]),
+        format!("{} mode and quoted name\n{hint}", &oldest[..7])
+    );
+    let got = same(&repo, &["show", "-s", "main~1"]);
+    assert_eq!(got.stdout, message.as_bytes());
+    same(&repo, &["show", "--stat", newest]);
+
+    // Native git marks where the history was cut, and starts `--all` at a fetched commit.
+    set_ref(&repo, &format!("refs/fetched/{oldest}"), oldest);
+    let got = same(&repo, &["log", "--oneline", "--decorate"]);
+    assert!(String::from_utf8_lossy(&got.stdout).contains(" (grafted) mode and quoted"));
+    set_ref(&repo, "refs/tags/cut", oldest);
+    set_ref(&repo, "refs/heads/main", oldest);
+    let got = same(&repo, &["log", "--decorate", "--all"]);
+    assert!(String::from_utf8_lossy(&got.stdout).contains(" (grafted, HEAD -> main, tag: cut)"));
+    set_ref(&repo, "refs/heads/main", newest);
     // The oldest commit is listed for a path it only holds, as native git lists it.
     let got = same(&repo, &["log", "--format=%H", "--", "keep"]);
     assert_eq!(got.stdout, format!("{newest}\n{oldest}\n").as_bytes());

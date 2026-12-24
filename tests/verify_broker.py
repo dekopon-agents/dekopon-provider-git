@@ -86,7 +86,7 @@ READ_GRANT = {"constraints": {"storage": {
     "interface": "workspace", "access": "read-only", "scope": "shared-conversation",
 }}}
 GIT_ENV = {
-    **{key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+    **{key: value for key, value in os.environ.items() if not key.startswith("GIT_") and key != "COLUMNS"},
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_CONFIG_GLOBAL": os.devnull,
     "LC_ALL": "C",
@@ -1127,9 +1127,13 @@ def main():
                 ["rev-parse", "HEAD~1x"],
                 ["diff", BASE, HEAD, "--", ""],
                 ["log", "--oneline", "-n", "3", HEAD],
+                ["log", "--oneline", "--decorate", "--all", "--date=short", "-n", "3"],
+                ["diff", "--stat", BASE, HEAD],
+                ["show", "--stat", HEAD],
+                ["show", "-s", HEAD],
             ]:
                 check(broker, source, at, argv)
-            stdout, response, _ = broker.run(["-C", at, "diff", "--stat", BASE, HEAD])
+            stdout, response, _ = broker.run(["-C", at, "diff", "--stat=40", BASE, HEAD])
             result = invoked(response)["result"]
             assert (stdout, status_of(result)) == (b"", 129), response
             assert "--numstat" in result["detail"]["message"], response

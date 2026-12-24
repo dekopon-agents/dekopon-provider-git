@@ -25,13 +25,22 @@ Output matches native git byte for byte, and so does the exit status. Git config
   - `--verify`, `--short[=N]`.
 - **`log [OPTIONS] [REV | ^REV | A..B]... [-- PATH...]`** walks commits as git's default date-ordered walk does.
   - Formats: `--oneline`, `--pretty=`/`--format=` with `oneline`, `short`, `medium` (the default), `full`, `fuller`, or a `format:`/`tformat:` string.
+  - `--date=short`, `iso` or `iso-strict` sets the style of every date it prints, `%ad` and `%cd` included.
   - Placeholders: `%H %h %T %t %P %p %an %ae %ad %at %ai %aI %as`, the same for the committer (`%c…`), `%s %b %B %n %% %xNN`.
   - Options: `-n N`, `-N`, `--max-count`, `--skip`, `--first-parent`, `--merges`, `--no-merges`, `--reverse`, `--abbrev-commit`.
+  - `--decorate` prints the names of the branches and tags at each commit, and `grafted` where a shallow clone ends. `--all` starts from every ref and `HEAD`.
   - With `-- PATH...` it lists the commits that changed those paths, with git's default history simplification. A PATH is as for `diff`. The list stops where a file was moved to its name: `git show` of that commit names the old one.
   - On a shallow clone the oldest commit is listed for every path it holds, as native git does; fetch more history first, as `git fetch --deepen 50 origin SHA`.
-- **`show [--no-renames] [COMMIT | REV:PATH]...`** prints a commit's header, message and patch against its first parent, or against the empty tree for a root commit. `REV:PATH` prints a blob, or a tree's listing. Several objects are printed in order; without one, it shows `HEAD`. A merge prints no patch.
+- **`show [OPTIONS] [COMMIT | REV:PATH]...`** prints a commit's header, message and patch against its first parent, or against the empty tree for a root commit. `REV:PATH` prints a blob, or a tree's listing. Several objects are printed in order; without one, it shows `HEAD`. A merge prints no patch. OPTIONS are:
+  - `--stat`, the size of the change per file; for a merge, against its first parent;
+  - `-p` (`-u`, `--patch`), the patch, as without options; with `--stat` it prints both;
+  - `-s` (`--no-patch`), only the header and message. It drops a `--stat` or `-p` before it, and one after it applies again;
+  - `--oneline`, `--pretty=`/`--format=`, `--abbrev-commit` and `--date=`, as for `log`;
+  - `--no-renames`.
 - **`diff [FLAGS] BASE HEAD [-- PATH...]`**, also written `BASE..HEAD` or `^BASE HEAD`, compares the two revisions' trees. FLAGS are:
+  - `--stat`, native git's summary as it prints it to a pipe, 80 columns wide;
   - `--name-only`, `--name-status`, `--numstat`;
+  - `-p` (`-u`, `--patch`), the patch, which with `--stat` or `--numstat` prints below it;
   - `-U<n>`/`--unified=<n>`, with a number (both print the patch), and `--full-index`;
   - `--no-renames`;
   - the no-ops `--no-ext-diff`, `--no-textconv`, `--no-color`.
@@ -56,22 +65,23 @@ Exit statuses:
 
 Native git accepts each of these. This provider refuses it with exit 129 and a message naming the form:
 
-- `diff --stat` and the other stat forms (`--numstat` gives per-file counts);
+- `--stat=WIDTH` and the other stat forms, among them `--shortstat` and `--compact-summary` (`--stat` is 80 columns wide, and `diff --numstat` gives exact per-file counts), and `log --stat`;
 - glob pathspecs (`*`, `?`, `[`, `\`) and pathspec magic (a leading `:`);
-- every other diff option, among them `-p`, `-u`, `--patch`, `--color`, a `--no-pager` after the command word (also refused by `log` and `show`, as native git refuses it there), `-U` or `--unified` without a number, `-M`/`--find-renames` (renames are already found), `-z`, `--exit-code` and `--word-diff`;
+- every other diff option, among them `--color`, a `--no-pager` after the command word (also refused by `log` and `show`, as native git refuses it there), `-U` or `--unified` without a number, `-M`/`--find-renames` (renames are already found), `-z`, `--exit-code` and `--word-diff`;
 - `diff` of two blobs (`diff REV:PATH REV:PATH`); use `diff BASE HEAD -- PATH`;
 - `REV^@`, `REV^!` and `REV^-N` in `log`, `show` and `diff`, and `REV^!` and `REV^-N` in `rev-parse`. Name the revisions instead, as `BASE..HEAD`;
 - `A...B` in `rev-parse` and `log`. `diff A...B` diffs the merge base against `B`, as native git does; with no merge base, as over a shallow fetch, it fails with native's `no merge base` (exit 128), and with several it is refused;
 - three or more revisions to `diff`;
 - a pathspec on `show`. Use `diff COMMIT~1 COMMIT -- PATH`;
-- `show` of an annotated tag (use `show 'TAG^{commit}'`) or a range, and its other options, among them `--stat`, `--name-only` and `-p`. Use `diff --name-status COMMIT~1 COMMIT`;
+- `show` of an annotated tag (use `show 'TAG^{commit}'`) or a range, and its other options, among them `--name-only` and `--numstat`. Use `diff --name-status COMMIT~1 COMMIT`;
 - `rev-parse` options other than `--verify` and `--short`;
-- `log` options other than those above, `--date`, and the placeholders `%ar`, `%d`, `%C(…)`, `%G?` and the like.
+- `log` options other than those above, `--decorate=` with a value, `--date` styles other than the three, and the placeholders `%ar`, `%d`, `%C(…)`, `%G?` and the like.
 
 Other differences:
 
-- `show` of a merge prints the header and message only. Native git adds a combined diff where the merge differs from every parent.
-- `show` of a shallow clone's oldest commit prints the header, the message and a line that says to run `git fetch --deepen 1 origin COMMIT`. Native git prints the commit's whole tree as added.
+- `show` of a merge prints the header and message, and with `--stat` the stat. Native git adds a combined diff where the merge differs from every parent.
+- `show` of a shallow clone's oldest commit prints the header, the message and, without `-s`, a line that says to run `git fetch --deepen 1 origin COMMIT`. Native git prints the commit's whole tree as added.
+- `log --all` in a linked worktree does not start from another worktree's detached `HEAD`, as native git does.
 - `log -- PATH` never follows a rename (`--follow`), and copies are never looked for.
 - Past the rename limit native git also warns on stderr; this provider doesn't.
 - `.gitattributes`, `.mailmap` and configuration are never read. Binary detection is git's default: a NUL in the first 8000 bytes.
@@ -95,8 +105,9 @@ How the budget is spent:
 - Every call reads each `.idx` file whole, about 28 bytes per object. That is 660 KB for dekopon's 23,000 objects. A repository past roughly 500,000 objects spends the whole budget on its indexes.
 - Pack entries are read by exact extent. Read-ahead grows only while reads run in sequence, as in a commit walk.
 - Finding renames reads every added and deleted file, even for `--name-only`. A refusal there names `--no-renames`, which skips it.
+- `--decorate` and `--all` read every ref and what it points at. Past a limit, leave `--decorate` out, or name the branches instead of `--all`.
 - `log -- PATH` reads the trees on the way to PATH for each commit it walks. Past a limit, use `-n N` or a range.
-- `--numstat` together with a patch reads each changed blob larger than the 1 MiB object cache twice.
+- `--stat` or `--numstat` together with a patch reads each changed blob larger than the 1 MiB object cache twice.
 - The provider's limits are the broker's defaults. If an operator lowers `maxReadBytesPerInvocation` or `maxHostCallsPerInvocation`, the host refuses first and the call fails as a host error, without the provider's message.
 - Reading needs no bound on pack size: one 46.6 MB pack reads within the budget, as four 16 MiB packs do. Writing packs into the pool is bounded by the broker's `maxFileBytes` (16 MiB by default), so stage them with `git clone --bare URL app.git && git -C app.git repack -adq --max-pack-size=16m`.
 - On dekopon's own history, the reads for each commit diff were:

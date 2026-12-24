@@ -6,6 +6,9 @@
 
 - `git show COMMIT` prints a commit's header, message and patch. On a shallow clone's oldest commit it names the `git fetch --deepen` that brings the patch.
 - `git log [RANGE] -- PATH...` lists the commits that changed the paths.
+- `git diff --stat` and `git show --stat` print native git's summary, 80 columns wide. `--stat=WIDTH` and the other stat forms are still refused.
+- `git show` takes `-s`, `--oneline`, `--format=` and `--date=`, and `git show` and `git diff` take `-p`.
+- `git log` takes `--decorate`, `--all`, and `--date=short`, `iso` or `iso-strict`.
 
 ### Changed
 
