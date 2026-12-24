@@ -19,6 +19,7 @@ import http.server
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import socketserver
@@ -567,7 +568,7 @@ def secret_map(home, authority, repositories, injections):
     private(home / "secrets.yaml")
 
 
-def fetch_broker(home, authority, repositories=("acme/app",), injections=3, limits=None, credential=True):
+def fetch_broker(home, authority, repositories=("acme/app",), injections=3, limits=None, credential=True, fuel=None):
     """A broker granting all three capabilities, git.fetch with HTTP to `authority` and, with
     `credential`, the test credential bound as httpBasic for `repositories`."""
     loopback = authority.startswith("127.0.0.1")
@@ -576,7 +577,7 @@ def fetch_broker(home, authority, repositories=("acme/app",), injections=3, limi
     # A pack arrives as one response; the host's 4 MiB default ceiling on every capability's
     # responses is raised for it, as an operator raises it for every provider.
     extra = {"providerSettings": {"git": {"baseUrl": f"{'http' if loopback else 'https'}://{authority}"}},
-             "hostLimits": {"maxHttpResponseBytes": 64 * MIB}}
+             "hostLimits": {"maxHttpResponseBytes": 64 * MIB, **({"fuel": fuel} if fuel else {})}}
     if credential:
         secret_map(home, authority, repositories, injections)
         extra["secretMapPath"] = "secrets.yaml"
@@ -722,7 +723,8 @@ def verify_fetch(scratch):
         finally:
             broker.stop()
         entries = pool_entries(tree)
-        few = {**FETCH_LIMITS, "fs": {"perPool": {"maxFiles": entries + 3}}}
+        # Room for the worktree's own files and not for its tree.
+        few = {**FETCH_LIMITS, "fs": {"perPool": {"maxFiles": entries + 8}}}
         broker = fetch_broker(home, origin.authority, limits=few)
         try:
             status, message = refused(broker, ["-C", "app.git", "worktree", "add", "../again", head])
@@ -808,26 +810,135 @@ def no_credential(home, basic):
     assert b"x-access-token" not in everything
 
 
-def left_behind(tree, name, index, count, scratch):
-    """What a checkout the broker stopped part-way left: at `name`, nothing or its git metadata with no
-    worktree file and no index; and in `name.incomplete`, where it was built, part of the tree at most
-    and never its index, so native git does not take it for a checkout."""
-    placed = tree / encode(name)
-    assert not files(placed) and not (placed / ".git" / "index").exists(), name
-    at_name = "git metadata only" if placed.exists() else "absent"
-    partial = f"{name}.incomplete"
-    root = tree / encode(partial)
-    written = [path for path in root.rglob("*") if path.is_file() and path.name != ".git"] if root.exists() else []
-    assert len(written) < count and not tree.joinpath(*map(encode, index.split("/"))).exists(), (name, index)
-    line = (f"  '{name}': {at_name}; '{partial}': {len(written)} of {count} files and no index in the pool"
-            if root.exists() else f"  '{name}': {at_name}; '{partial}': absent from the pool")
-    if written:
-        copy = unpool(tree, ".", scratch / f"refused-{name}")
-        status = subprocess.run(["git", "-C", str(copy / partial), "status", "--porcelain"], capture_output=True,
-                                env=GIT_ENV)
-        assert status.stdout, (name, status)
-        line += f"; native git status lists {len(status.stdout.splitlines())} paths as not checked out"
-    print(line)
+def pool_state(home):
+    """Everything in the pool, by path: a file's bytes, or None for a directory."""
+    tree = pool_tree(home)
+    return {str(path.relative_to(tree)): path.read_bytes() if path.is_file() else None for path in tree.rglob("*")}
+
+
+def staged(home):
+    """What the broker holds that no call sees yet: staged files and private directories."""
+    return [path for stage in (home / "storage" / "workspace" / "pools").glob("**/stage") for path in stage.rglob("*")]
+
+
+def nothing_left(home, before, label):
+    assert pool_state(home) == before, f"{label} changed the pool"
+    assert not staged(home), (label, staged(home))
+    print(f"  nothing is left of {label}: no pack, index or directory, in the pool or staged")
+
+
+class PackSeen(threading.Thread):
+    """Watches the broker's staging area for a clone's pack, and runs `act` when it is there."""
+
+    def __init__(self, home, act=None):
+        super().__init__(daemon=True)
+        self.home, self.act, self.seen, self.done = home, act, False, threading.Event()
+        self.start()
+
+    def run(self):
+        while not self.seen and not self.done.wait(0.002):
+            try:
+                self.seen = any(path.suffix == ".pack" for path in staged(self.home))
+            except OSError:
+                continue  # The clone finished under the walk.
+        if self.seen and self.act:
+            self.act()
+
+    def stop(self):
+        self.done.set()
+        self.join()
+        return self.seen
+
+
+def fuel_used(broker):
+    return int(re.findall(r"fuel\.consumed[\"=: ]+(\d+)", broker.log.read_text())[-1])
+
+
+def verify_killed(origin):
+    """A clone the broker kills after its pack is written leaves nothing: out of fuel, trapped at a
+    budget, and with the broker itself killed. The pool then has room for exactly one clone more, so
+    the next one into the same DIR succeeds only if the killed one's quota came back."""
+    temporary, home = home_dir()
+    clone = ["clone", "--depth", "1", "acme/review", "repo"]
+
+    def broker_with(limits=None, fuel=None):
+        return fetch_broker(home, origin.authority, repositories=("acme/review",), limits=limits, fuel=fuel)
+
+    try:
+        broker = broker_with()
+        try:
+            fetch_ok(broker, ["clone", "--bare", "--depth", "1", "acme/review", "repo.git"])
+            packed = fuel_used(broker)
+            fetch_ok(broker, ["-C", "repo.git", "worktree", "add", "../first", "HEAD"])
+            before, used = pool_state(home), pool_bytes(pool_tree(home))
+            fetch_ok(broker, clone)
+            fuel = (packed + fuel_used(broker)) // 2
+            room = pool_bytes(pool_tree(home)) + 64 * 1024
+            assert room - used > 20 * MIB, (room, used)
+        finally:
+            broker.stop()
+        shutil.rmtree(pool_tree(home) / "repo")
+        tight = {**FETCH_LIMITS, "fs": {"perPool": {"maxBytes": room, "maxFileBytes": 16 * MIB}}}
+        budget = {**tight, "maxWriteBytesPerInvocation": 16 * MIB}
+        for label, limits, given, error in [("a clone out of fuel", tight, fuel, None),
+                                            ("a clone trapped at its write budget", budget, None, "storage-quota")]:
+            broker = broker_with(limits, given)
+            try:
+                watch = PackSeen(home)
+                stdout, result, _ = fetched(broker, clone)
+                assert watch.stop(), f"{label} was killed before its pack was written"
+                assert result["outcome"] == "Failed" and error in (None, result["error"]), (stdout, result)
+                print(f"{label}: {result['outcome']}, {result['error']}")
+                nothing_left(home, before, label)
+            finally:
+                broker.stop()
+            broker = broker_with(tight)
+            try:
+                fetch_ok(broker, clone)
+            finally:
+                broker.stop()
+            shutil.rmtree(pool_tree(home) / "repo")
+
+        label = "a clone whose broker was killed"
+        broker = broker_with(tight)
+        watch = PackSeen(home, broker.process.kill)
+        try:
+            broker.run(clone)
+            raise AssertionError("the clone ended before its broker was killed")
+        except (OSError, AssertionError) as error:
+            assert watch.stop() and broker.process.wait(timeout=20) < 0, error
+        finally:
+            broker.stop()
+        assert pool_state(home) == before and staged(home), f"{label}: the pool changed, or nothing was staged"
+        broker = broker_with(tight)
+        try:
+            print(f"{label}, after the next start:")
+            nothing_left(home, before, label)
+            fetch_ok(broker, clone)
+            check(broker, unpool(pool_tree(home), "repo.git", home / "native.git"), "first", ["log", "--oneline", "-1"])
+            print("the next clone into the same directory succeeds each time, in a pool with room for one")
+        finally:
+            broker.stop()
+
+        shutil.rmtree(pool_tree(home) / "repo")
+        theirs = pool_tree(home) / "repo" / "notes.txt"
+
+        def write_theirs():
+            theirs.parent.mkdir()
+            theirs.write_bytes(b"theirs\n")
+
+        broker = broker_with()
+        try:
+            watch = PackSeen(home, write_theirs)
+            _, message = refused(broker, clone)
+            assert watch.stop() and "repo" in message, message
+            assert pool_state(home) == {**before, "repo": None, "repo/notes.txt": b"theirs\n"}
+            assert not staged(home), staged(home)
+            print(f"a file put in its directory while a clone ran is kept, and the clone is refused: {message}")
+        finally:
+            broker.stop()
+    finally:
+        temporary.cleanup()
 
 
 def verify_review(scratch):
@@ -852,16 +963,16 @@ def verify_review(scratch):
                 assert result["outcome"] == "Failed" and result["error"] == "storage-quota", (stdout, result)
                 print(f"clone --depth 1 acme/review repo at the defaults: {elapsed * 1000:.0f} ms, refused by "
                       f"the broker: {result['outcome']}, {result['error']}")
-                tree = pool_tree(home)
-                left_behind(tree, "repo", "repo.incomplete/.git/index", count, scratch)
+                nothing_left(home, {}, "the clone")
                 out, _ = fetch_ok(broker, ["clone", "--bare", "--depth", "1", "acme/review", "repo.git"])
                 print(f"clone --bare fits the defaults:\n  {out.strip()}")
                 fetch_ok(broker, ["-C", "repo.git", "fetch", "origin", base, head])
+                before = pool_state(home)
                 stdout, result, elapsed = fetched(broker, ["-C", "repo.git", "worktree", "add", "../base", base])
                 assert result["outcome"] == "Failed" and result["error"] == "storage-quota", (stdout, result)
                 print(f"worktree add ../base at the defaults: {elapsed * 1000:.0f} ms, refused by the broker: "
                       f"{result['outcome']}, {result['error']}")
-                left_behind(tree, "base", "repo.git/worktrees/base/index", count, scratch)
+                nothing_left(home, before, "the worktree")
                 no_credential(home, basic)
             finally:
                 broker.stop()
@@ -914,6 +1025,7 @@ def verify_review(scratch):
                 print(f"brokerd peak resident memory {broker.peak.peak_kib / 1024:.1f} MiB")
         finally:
             temporary.cleanup()
+        verify_killed(origin)
     finally:
         origin.stop()
 
