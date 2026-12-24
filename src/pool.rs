@@ -28,7 +28,7 @@ pub struct Limits {
     pub write_bytes: u64,
     pub calls: u32,
     pub object_bytes: u64,
-    hint: &'static str,
+    pub(crate) hint: &'static str,
 }
 
 pub const READ_LIMITS: Limits = Limits {
@@ -36,7 +36,7 @@ pub const READ_LIMITS: Limits = Limits {
     write_bytes: 0,
     calls: CALL_LIMIT,
     object_bytes: crate::odb::OBJECT_CAP,
-    hint: "; narrow it, for example with -- PATH",
+    hint: "",
 };
 
 pub const FETCH_LIMITS: Limits = Limits {
@@ -183,10 +183,6 @@ pub(crate) fn join(dir: &str, rel: &str) -> String {
 }
 
 impl<'a, P: Pool> Io<'a, P> {
-    pub(crate) fn new(pool: &'a P, gitdir: String) -> Self {
-        Self::with_limits(pool, gitdir, READ_LIMITS)
-    }
-
     pub(crate) fn with_limits(pool: &'a P, gitdir: String, limits: Limits) -> Self {
         Self {
             pool,

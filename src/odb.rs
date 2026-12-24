@@ -13,7 +13,7 @@ pub const OBJECT_CAP: u64 = 8 * 1024 * 1024;
 const AHEAD_MIN: u64 = 4 * 1024;
 const AHEAD_MAX: u64 = 64 * 1024;
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
-const CACHE_OBJECT_BYTES: usize = 1024 * 1024;
+pub(crate) const CACHE_OBJECT_BYTES: usize = 1024 * 1024;
 const MAX_CHAIN: usize = 10_000;
 const MAX_REF_DEPTH: u32 = 5;
 const MAX_BASE_DEPTH: u32 = 64;
@@ -41,6 +41,8 @@ const WINDOWS: usize = 4;
 pub(crate) struct Commit {
     pub(crate) tree: ObjectId,
     pub(crate) parents: Vec<ObjectId>,
+    /// The commit has parents, but the repository is shallow here and does not hold them.
+    pub(crate) cut: bool,
     pub(crate) time: i64,
     pub(crate) raw: Rc<Vec<u8>>,
 }
@@ -652,12 +654,14 @@ impl<'a, P: Pool> Odb<'a, P> {
         let tree = parsed.tree();
         let mut parents: Vec<ObjectId> = parsed.parents().collect();
         let time = signature_time(parsed.committer);
-        if !parents.is_empty() && self.shallow()?.contains(id) {
+        let cut = !parents.is_empty() && self.shallow()?.contains(id);
+        if cut {
             parents.clear();
         }
         Ok(Some(Commit {
             tree,
             parents,
+            cut,
             time,
             raw: Rc::clone(&object.data),
         }))

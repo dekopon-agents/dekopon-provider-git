@@ -711,6 +711,47 @@ fn a_non_bare_clone_checks_out_head_and_reads_through_git_read() {
 }
 
 #[test]
+fn the_fetch_that_show_names_brings_the_patch() {
+    let fx = fixture();
+    let pool = Dir::new(fx.dir("pool"));
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["--bare", "acme/app", "app.git"],
+    ));
+    succeeded(&run(
+        &pool,
+        &fx,
+        Some("app.git"),
+        FetchCommand::Fetch,
+        &["origin", &fx.head],
+    ));
+    let show = || {
+        let got = git(&pool, Some("app.git"), &["show", &fx.head]);
+        assert!(got.error.is_none(), "{:?}", got.error);
+        String::from_utf8(got.stdout).unwrap()
+    };
+    let before = show();
+    assert!(!before.contains("diff --git"), "{before}");
+    let (_, command) = before.split_once("Run git fetch ").unwrap();
+    let (command, _) = command.split_once(',').unwrap();
+    let words: Vec<&str> = command.split(' ').collect();
+    succeeded(&run(
+        &pool,
+        &fx,
+        Some("app.git"),
+        FetchCommand::Fetch,
+        &words,
+    ));
+    let theirs = fx.tmp.0.join("srv/acme/app.git");
+    let origin = String::from_utf8(native(&theirs, &["show", &fx.head]).0).unwrap();
+    assert!(origin.contains("diff --git"));
+    assert_eq!(show(), origin);
+}
+
+#[test]
 fn checkout_of_a_branch_name_checks_out_the_branch_when_a_tag_shares_its_name() {
     let fx = fixture();
     let pool_dir = fx.dir("pool");

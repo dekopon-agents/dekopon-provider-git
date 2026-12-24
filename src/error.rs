@@ -71,6 +71,16 @@ impl GitError {
         self
     }
 
+    /// Adds `note` to a refusal at a read or object limit, and to no other error.
+    #[must_use]
+    pub(crate) fn at_limit(self, note: &str) -> Self {
+        if self.code == READ_LIMIT {
+            self.context(note)
+        } else {
+            self
+        }
+    }
+
     pub(crate) fn ambiguous(arg: &str) -> Self {
         Self::fatal(format!(
             "ambiguous argument '{arg}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"

@@ -1,16 +1,16 @@
 {
   "apiVersion": "dekopon.dev/provider/v1alpha1",
   "id": "git",
-  "description": "git in the conversation's workspace: rev-parse, log, show REV:PATH and diff read a repository; clone, fetch, checkout and worktree add bring one in from the owner's origin, shallow by default; hash-object --stdin",
+  "description": "git in the conversation's workspace: rev-parse, log [-- PATH], show COMMIT or REV:PATH, and diff read a repository; clone, fetch, checkout and worktree add bring one in from the owner's origin, shallow by default; hash-object --stdin",
   "capabilities": [
     {
       "id": "git.read",
-      "description": "Run git rev-parse, log, show REV:PATH or diff on a bare repository in the workspace, read-only, within the per-call workspace read budget",
+      "description": "Run git rev-parse, log [-- PATH], show COMMIT or REV:PATH, or diff on a bare repository in the workspace, read-only, within the per-call workspace read budget",
       "effect": "read-only",
       "risk": "Low",
       "inputSchema": {
         "additionalProperties": false,
-        "description": "Run one read-only git command (rev-parse, log, show REV:PATH or diff) on a bare repository in the conversation's workspace. Nothing is written.",
+        "description": "Run one read-only git command (rev-parse, log, show or diff) on a bare repository in the conversation's workspace. Nothing is written.",
         "properties": {
           "args": {
             "default": [],

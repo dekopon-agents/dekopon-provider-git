@@ -281,10 +281,27 @@ fn show_trees_and_errors_match_native() {
     ] {
         same(repo, &args);
     }
-    refused(repo, &["show", HEAD], 129, HEAD);
-    refused(repo, &["show"], 129, "show");
-    refused(repo, &["show", "v0.0.976-base"], 129, "tag");
-    refused(repo, &["show", &http, "--", "x"], 129, "pathspec");
+    refused(
+        repo,
+        &["show", "v0.0.976-base"],
+        129,
+        "git show 'v0.0.976-base^{commit}'",
+    );
+    refused(
+        repo,
+        &["show", &http, "--", "x"],
+        129,
+        "git diff COMMIT~1 COMMIT -- PATH",
+    );
+    refused(repo, &["show", "HEAD~1..HEAD"], 129, "git log A..B");
+    for option in ["--stat", "--name-only", "-p", "--oneline"] {
+        refused(
+            repo,
+            &["show", option, HEAD],
+            129,
+            "git diff --name-status COMMIT~1 COMMIT",
+        );
+    }
 }
 
 fn study(extra: &[&str]) -> Vec<String> {
@@ -367,7 +384,7 @@ fn log_matches_native() {
         same(repo, &args);
     }
     refused(repo, &["log", &format!("{BASE}...{HEAD}")], 129, "...");
-    refused(repo, &["log", "--", "crates"], 129, "pathspec");
+    refused(repo, &["log", "--", "*.rs"], 129, "git log: glob");
     refused(repo, &["log", "--stat"], 129, "--stat");
     refused(repo, &["log", "--format=%ar"], 129, "%ar");
     refused(repo, &["log", "--no-pager"], 129, "--no-pager");
@@ -484,7 +501,7 @@ fn diff_refusals_name_the_form() {
     refused(repo, &["diff", BASE, HEAD, "--", "[a].rs"], 129, "glob");
     refused(repo, &["diff", BASE, HEAD, "--", ":!x"], 129, ":!x");
     refused(repo, &["diff", BASE, HEAD, "--", ":(glob)x"], 129, "magic");
-    refused(repo, &["diff", "-M", BASE, HEAD], 129, "-M");
+    refused(repo, &["diff", "-M", BASE, HEAD], 129, "--no-renames");
     refused(
         repo,
         &["diff", "--find-renames", BASE, HEAD],
@@ -1127,6 +1144,492 @@ fn synthetic_logs_and_shows_match_native() {
     }
 }
 
+/// A generated history: files moved, edited, split by name, duplicated and emptied, on two
+/// branches that merge now and then, with commit times that tie and run backwards.
+fn generated(seed: u64, commits: usize) -> (PathBuf, Vec<String>) {
+    use std::collections::BTreeMap;
+    const DIRS: [&str; 5] = ["", "src/", "src/deep/", "docs/", "src/deep/er/"];
+    const NAMES: [&str; 6] = ["mod.rs", "lib.rs", "a b.txt", "caf\u{e9}", "notes", "x"];
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut roll = move |sides: usize| -> usize {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state >> 33).unwrap() % sides
+    };
+    let mut fresh = 0;
+    let mut content = |roll: &mut dyn FnMut(usize) -> usize| -> Vec<u8> {
+        fresh += 1;
+        let end = ["\n", "\n", "\n", "\r\n"][roll(4)];
+        let mut bytes = Vec::new();
+        for line in 0..roll(24) {
+            let text = match roll(4) {
+                0 => "}".to_owned(),
+                1 => format!("shared line {line}"),
+                _ => format!("file {fresh} line {line} {}", "long ".repeat(roll(30))),
+            };
+            bytes.extend(text.bytes());
+            bytes.extend(end.bytes());
+        }
+        if roll(12) == 0 {
+            bytes.push(0);
+        }
+        bytes
+    };
+    type Files = BTreeMap<String, (&'static str, Vec<u8>)>;
+    let mut heads: [Files; 2] = [Files::new(), Files::new()];
+    let mut tips: [Option<usize>; 2] = [None, None];
+    let mut stream: Vec<u8> = Vec::new();
+    let mut when = 1_700_000_000;
+    for mark in 1..=commits {
+        let side = usize::from(mark > 3 && roll(3) == 0);
+        if tips[side].is_none() {
+            heads[side] = heads[0].clone();
+            tips[side] = tips[0];
+        }
+        let merged = tips[1 - side].filter(|other| Some(*other) != tips[side] && roll(5) == 0);
+        if merged.is_some() {
+            let other = heads[1 - side].clone();
+            let whole = roll(3);
+            for (path, file) in other {
+                if whole == 0 || roll(2) == 0 {
+                    heads[side].insert(path, file);
+                }
+            }
+        }
+        let files = &mut heads[side];
+        for _ in 0..(if merged.is_some() { roll(2) } else { roll(7) }) {
+            let picked =
+                (!files.is_empty()).then(|| files.keys().nth(roll(files.len())).unwrap().clone());
+            let place = format!("{}{}", DIRS[roll(5)], NAMES[roll(6)]);
+            match (roll(6), picked) {
+                (0 | 1, Some(from)) => {
+                    let (mode, mut bytes) = files.remove(&from).unwrap();
+                    for _ in 0..roll(4) {
+                        let at = roll(bytes.len() + 1);
+                        let end = (at + roll(200)).min(bytes.len());
+                        bytes.splice(at..end, b"an edited line\n".iter().copied());
+                    }
+                    files.insert(place, (mode, bytes));
+                }
+                (2, Some(from)) => {
+                    files.remove(&from);
+                }
+                (3, Some(from)) => {
+                    let twin = files[&from].clone();
+                    files.insert(place, twin);
+                }
+                (4, Some(from)) => {
+                    let (mode, bytes) = files.get_mut(&from).unwrap();
+                    *mode = ["100644", "100755"][roll(2)];
+                    bytes.extend(b"appended\n");
+                }
+                _ => {
+                    files.insert(place, ("100644", content(&mut roll)));
+                }
+            }
+        }
+        when += [0, 0, 60, 3600, -100][roll(5)];
+        stream.extend(
+            format!("commit refs/heads/side{side}\nmark :{mark}\ncommitter A <a@example.com> {when} +0000\ndata <<END\ncommit {mark}\nEND\n")
+                .bytes(),
+        );
+        if let Some(tip) = tips[side] {
+            stream.extend(format!("from :{tip}\n").bytes());
+        }
+        if let Some(other) = merged {
+            stream.extend(format!("merge :{other}\n").bytes());
+        }
+        stream.extend(b"deleteall\n");
+        for (path, (mode, bytes)) in files.iter() {
+            stream.extend(format!("M {mode} inline {path}\ndata {}\n", bytes.len()).bytes());
+            stream.extend(bytes);
+            stream.push(b'\n');
+        }
+        tips[side] = Some(mark);
+    }
+    let repo = bare(&format!("generated-{seed}.git"));
+    piped(&repo, &["fast-import", "--quiet"], &stream, &[]);
+    let list = native(&repo, &["rev-list", "--branches"]);
+    let ids: Vec<String> = String::from_utf8(list.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    set_ref(&repo, "refs/heads/main", &ids[0]);
+    (repo, ids)
+}
+
+#[test]
+fn a_generated_history_matches_native() {
+    let (repo, ids) = generated(20, 60);
+    let repo = &repo;
+    for id in &ids {
+        let parents = String::from_utf8(native(repo, &["log", "-1", "--format=%P", id]).stdout)
+            .unwrap()
+            .split_whitespace()
+            .count();
+        if parents < 2 {
+            same(repo, &["show", id]);
+            same(repo, &["show", "--no-renames", id]);
+        }
+        if parents > 0 {
+            let parent = format!("{id}~1");
+            for flags in [
+                &[][..],
+                &["--name-status"],
+                &["--numstat"],
+                &["--name-only"],
+            ] {
+                let mut args = vec!["diff"];
+                args.extend(flags);
+                args.extend([parent.as_str(), id]);
+                same(repo, &args);
+            }
+            same(repo, &["diff", "--name-status", &parent, id, "--", "src"]);
+        }
+    }
+    let (old, new) = (ids[ids.len() / 2].as_str(), ids[0].as_str());
+    let range = format!("{old}..{new}");
+    let exclude = format!("^{old}");
+    for paths in [
+        &["src/lib.rs"][..],
+        &["mod.rs"],
+        &["src"],
+        &["src/deep/"],
+        &["docs", "notes"],
+        &["src/lib.rs/"],
+        &["never"],
+        &["."],
+    ] {
+        for flags in [
+            &[][..],
+            &["-n", "2"],
+            &["--first-parent"],
+            &["--merges"],
+            &["--no-merges", "--skip=1"],
+            &["--reverse", "side0", "side1"],
+            &[&range],
+            &["--first-parent", &range],
+            &["side0", "side1", &exclude],
+            &["side0..side1"],
+            &["side1..side0"],
+        ] {
+            let mut args = vec!["log", "--format=%H %P"];
+            args.extend(flags);
+            args.push("--");
+            args.extend(paths);
+            same(repo, &args);
+        }
+    }
+}
+
+/// A repository of small commits: a file with three versions, then one commit for
+/// each way a file moves.
+fn moves() -> &'static (PathBuf, Vec<String>) {
+    static REPO: OnceLock<(PathBuf, Vec<String>)> = OnceLock::new();
+    REPO.get_or_init(|| {
+        let repo = bare("moves.git");
+        let lines = |from: usize, to: usize| -> Vec<u8> {
+            (from..to)
+                .flat_map(|line| format!("line number {line:03}\n").into_bytes())
+                .collect()
+        };
+        let (whole, edited, half, under) = (
+            lines(0, 40),
+            [lines(0, 30), lines(100, 110)].concat(),
+            [lines(0, 20), lines(100, 120)].concat(),
+            [lines(0, 19), lines(100, 121)].concat(),
+        );
+        let steps: Vec<(&str, Vec<Entry<'_>>)> = vec![
+            (
+                "root",
+                vec![file("src/a.rs", b"one\n"), file("keep", b"k\n")],
+            ),
+            (
+                "several files",
+                vec![
+                    file("src/a.rs", &whole),
+                    file("keep", b"kept\n"),
+                    file("new", b"n\n"),
+                ],
+            ),
+            (
+                "pure rename",
+                vec![file("src/b.rs", &whole), file("keep", b"kept\n")],
+            ),
+            (
+                "rename with edits",
+                vec![file("lib/deep/c.rs", &edited), file("keep", b"kept\n")],
+            ),
+            ("back", vec![file("a.rs", &whole), file("keep", b"kept\n")]),
+            (
+                "half alike",
+                vec![file("d.rs", &half), file("keep", b"kept\n")],
+            ),
+            (
+                "back again",
+                vec![file("a.rs", &whole), file("keep", b"kept\n")],
+            ),
+            (
+                "under half",
+                vec![file("e.rs", &under), file("keep", b"kept\n")],
+            ),
+            (
+                "mode and quoted name",
+                vec![
+                    entry("caf\u{e9}/e.rs", "100755", &under),
+                    entry("link", "120000", b"keep"),
+                    file("keep", b"kept\n"),
+                ],
+            ),
+            (
+                "link and binary",
+                vec![
+                    entry("moved link", "120000", b"keep"),
+                    file("caf\u{e9}/e.rs", b"\0binary"),
+                ],
+            ),
+        ];
+        let mut commits: Vec<String> = Vec::new();
+        for (message, entries) in &steps {
+            let root = tree(&repo, entries, "");
+            let parent: Vec<&str> = commits.last().map(String::as_str).into_iter().collect();
+            let when = format!("{} +0000", 1_700_000_000 + commits.len());
+            let id = commit(&repo, &root, &parent, &format!("{message}\n"), &when);
+            commits.push(id);
+        }
+        set_ref(&repo, "refs/heads/main", commits.last().unwrap());
+        (repo, commits)
+    })
+}
+
+#[test]
+fn show_of_a_commit_matches_native() {
+    let (repo, commits) = moves();
+    for id in commits {
+        let got = same(repo, &["show", id]);
+        assert!(!got.stdout.is_empty());
+        same(repo, &["show", "--no-renames", "--no-color", id]);
+    }
+    let text = |id: &str| String::from_utf8(same(repo, &["show", id]).stdout).unwrap();
+    assert_eq!(text(&commits[0]).matches("new file mode").count(), 2);
+    assert_eq!(text(&commits[1]).matches("diff --git").count(), 3);
+    for args in [
+        &["show"][..],
+        &["show", "main~3", "main", "main~3"],
+        &["show", "main:keep", "main~1", "main:", "main~2"],
+        &["show", &commits[2][..9]],
+    ] {
+        same(repo, args);
+    }
+}
+
+#[test]
+fn show_of_empty_and_merge_commits_matches_native() {
+    let (repo, first, second) = synthetic();
+    for spec in [first, second, "main^2", "main"] {
+        same(repo, &["show", spec]);
+    }
+    same(repo, &["show", "main", "main^2", "main~1"]);
+
+    // Both sides changed the file: native adds a combined diff, this provider stops before it.
+    let repo = &bare("conflict.git");
+    let trees = [&b"base\n"[..], b"ours\n", b"theirs\n", b"both\n"]
+        .map(|bytes| tree(repo, &[file("f", bytes)], ""));
+    let when = "1700000000 +0000";
+    let base = commit(repo, &trees[0], &[], "Base\n", when);
+    let ours = commit(repo, &trees[1], &[&base], "Ours\n", when);
+    let theirs = commit(repo, &trees[2], &[&base], "Theirs\n", when);
+    let merge = commit(repo, &trees[3], &[&ours, &theirs], "Merge\n", when);
+    let native = String::from_utf8(native(repo, &["show", &merge]).stdout).unwrap();
+    let got = String::from_utf8(run(repo, &["show", &merge]).stdout).unwrap();
+    assert_eq!(native.split_once("diff --cc").unwrap().0, got);
+}
+
+#[test]
+fn renames_match_native() {
+    let (repo, commits) = moves();
+    let show = |flag: &str, at: usize| {
+        let (old, new) = (&commits[at - 1], &commits[at]);
+        let mut text = String::new();
+        for (old, new) in [(old, new), (new, old)] {
+            same(repo, &["diff", old, new]);
+            same(repo, &["diff", "--no-renames", old, new]);
+            for flag in ["--name-status", "--name-only", "--numstat"] {
+                same(repo, &["diff", flag, old, new]);
+            }
+        }
+        let got = run(repo, &["diff", flag, old, new]);
+        text.push_str(&String::from_utf8(got.stdout).unwrap());
+        text
+    };
+    assert_eq!(
+        show("--name-status", 2),
+        "D\tnew\nR100\tsrc/a.rs\tsrc/b.rs\n"
+    );
+    assert!(show("--numstat", 2).contains("0\t0\tsrc/{a.rs => b.rs}\n"));
+    assert_eq!(show("--name-status", 3), "R075\tsrc/b.rs\tlib/deep/c.rs\n");
+    assert_eq!(show("--name-status", 5), "R050\ta.rs\td.rs\n");
+    assert_eq!(show("--name-status", 7), "D\ta.rs\nA\te.rs\n");
+    assert!(show("--name-status", 8).contains("R100\te.rs\t\"caf\\303\\251/e.rs\"\n"));
+    assert!(show("--name-status", 9).contains("R100\tlink\tmoved link\n"));
+    // A path-limited diff sees one side of the move, as native git's does.
+    let got = same(
+        repo,
+        &[
+            "diff",
+            "--name-status",
+            &commits[1],
+            &commits[2],
+            "--",
+            "src/b.rs",
+        ],
+    );
+    assert_eq!(got.stdout, b"A\tsrc/b.rs\n");
+}
+
+#[test]
+fn of_two_equally_alike_sources_the_one_native_picks_wins() {
+    let repo = bare("rename-ties.git");
+    let lines = |kept: usize, name: &str| -> Vec<u8> {
+        (0..40)
+            .map(|line| {
+                let owner = if line < kept { "same" } else { name };
+                format!("{owner:<8} {line:02}\n")
+            })
+            .collect::<String>()
+            .into_bytes()
+    };
+    let files = |names: &[(&str, usize)]| -> Vec<(String, Vec<u8>)> {
+        names
+            .iter()
+            .map(|(name, kept)| ((*name).to_owned(), lines(*kept, name)))
+            .collect()
+    };
+    let new = files(&[("z", 40)]);
+    // `a` to `d` fill git's four slots; `e` and `f` tie, and land where the worst of them were.
+    for (at, old) in [
+        files(&[("a", 8), ("b", 0), ("c", 8), ("d", 8), ("e", 24), ("f", 24)]),
+        files(&[("a", 8), ("b", 8), ("c", 8), ("d", 0), ("e", 24), ("f", 24)]),
+        files(&[("e", 24), ("f", 24)]),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let of = |files: &[(String, Vec<u8>)]| {
+            let entries: Vec<Entry<'_>> =
+                files.iter().map(|(name, data)| file(name, data)).collect();
+            tree(&repo, &entries, "")
+        };
+        let when = "1700000000 +0000";
+        let first = commit(&repo, &of(old), &[], "old\n", when);
+        let second = commit(&repo, &of(&new), &[&first], "new\n", when);
+        let got = same(&repo, &["diff", "--name-status", &first, &second]);
+        let text = String::from_utf8(got.stdout).unwrap();
+        let winner = if at < 2 { "f" } else { "e" };
+        assert!(
+            text.contains(&format!("R060\t{winner}\tz\n")),
+            "{at}: {text}"
+        );
+    }
+}
+
+#[test]
+fn past_the_rename_limit_only_identical_and_uniquely_named_files_pair() {
+    for (count, found) in [(1_000, 3), (1_001, 2)] {
+        let repo = bare(&format!("rename-limit-{count}.git"));
+        let (long, edited) = ("a longer line\n".repeat(9), "b line\n".repeat(9));
+        let mut stream = String::new();
+        for (side, pad) in [("old", ""), ("new", "far longer than the old files are\n")] {
+            stream.push_str(
+                "commit refs/heads/main\ncommitter A <a@example.com> 1700000000 +0000\ndata 2\nm\ndeleteall\n",
+            );
+            let mut put = |path: &str, text: &str| {
+                stream.push_str(&format!(
+                    "M 100644 inline {side}{path}\ndata {}\n{text}\n",
+                    text.len()
+                ));
+            };
+            for at in 1..count {
+                put(&format!("{at}/x"), &format!("{at}\n{pad}"));
+            }
+            put("same/x", &long);
+            put("named/only", &format!("{edited}{side}\n"));
+            put("alike/x", &format!("{long}{edited}{side}\n"));
+        }
+        piped(&repo, &["fast-import", "--quiet"], stream.as_bytes(), &[]);
+        let got = same(&repo, &["diff", "--name-status", "main~1", "main"]);
+        let text = String::from_utf8(got.stdout).unwrap();
+        let pairs = text.lines().filter(|line| line.starts_with('R')).count();
+        assert_eq!(pairs, found, "{count}");
+    }
+}
+
+#[test]
+fn log_of_a_path_matches_native() {
+    let (repo, _) = moves();
+    let listed = |path: &str| {
+        let got = same(repo, &["log", "--format=%s", "--", path]);
+        String::from_utf8(got.stdout).unwrap()
+    };
+    assert_eq!(listed("src/a.rs"), "pure rename\nseveral files\nroot\n");
+    assert_eq!(listed("never"), "");
+    for args in [
+        &["log", "--", "src/a.rs"][..],
+        &["log", "--oneline", "-n", "1", "--", "src"],
+        &["log", "--reverse", "--", "keep", "a.rs"],
+        &["log", "main~7..main", "--", "a.rs"],
+        &["log", "main~7", "--", "src/"],
+        &["log", "--"],
+        &["log", "--", ""],
+        &["log", "--", "../x"],
+        &["log", "src/a.rs"],
+    ] {
+        same(repo, args);
+    }
+}
+
+#[test]
+fn a_shallow_clones_oldest_commit_says_to_deepen() {
+    let (origin, commits) = moves();
+    let repo = tmp().join("fixture/shallow.git");
+    let _ = std::fs::remove_dir_all(&repo);
+    let cloned = native_git()
+        .args(["clone", "-q", "--bare", "--depth", "2"])
+        .arg(format!("file://{}", origin.display()))
+        .arg(&repo)
+        .status()
+        .unwrap();
+    assert!(cloned.success());
+    let (oldest, newest) = (&commits[commits.len() - 2], &commits[commits.len() - 1]);
+    same(&repo, &["show", newest]);
+    let message = native(&repo, &["log", "-1", oldest]).stdout;
+    for spec in [oldest.as_str(), &oldest[..8], "main~1"] {
+        let got = run(&repo, &["show", spec]);
+        assert_eq!(status(&got), 0);
+        let rest = got.stdout.strip_prefix(message.as_slice()).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(rest),
+            format!(
+                "\nThis clone is shallow and does not hold this commit's parent, so there is no patch to show. Run git fetch --deepen 1 origin {oldest}, then show it again.\n"
+            )
+        );
+    }
+    // The oldest commit is listed for a path it only holds, as native git lists it.
+    let got = same(&repo, &["log", "--format=%H", "--", "keep"]);
+    assert_eq!(got.stdout, format!("{newest}\n{oldest}\n").as_bytes());
+    same(&repo, &["show", "main~1:keep"]);
+
+    // A root commit has no parent to fetch, even when `shallow` lists it.
+    let root = bare("shallow-root.git");
+    let only = tree(&root, &[file("f", b"f\n")], "");
+    let only = commit(&root, &only, &[], "Root\n", "1700000000 +0000");
+    write(&root.join("shallow"), format!("{only}\n").as_bytes());
+    let got = same(&root, &["show", &only]);
+    assert!(String::from_utf8_lossy(&got.stdout).contains("new file mode"));
+}
+
 #[test]
 fn hash_matches_native() {
     for data in [&b""[..], b"hello\n", b"\0\x01\x02", X_RS_OLD] {
@@ -1197,6 +1700,77 @@ fn the_16_mib_read_limit_refuses_and_the_next_call_serves() {
         &["diff", "--numstat", "main~1", "main", "--", "one.bin"],
     );
     same(repo, &["log", "--format=%H %s"]);
+}
+
+fn repack(repo: &Path) {
+    let done = native_git()
+        .arg("-C")
+        .arg(repo)
+        .args(["-c", "pack.compression=9", "repack", "-adq"])
+        .status()
+        .unwrap();
+    assert!(done.success());
+}
+
+#[test]
+fn a_limit_met_while_finding_renames_names_no_renames() {
+    // Each file is over the object limit unread, and small in the pack.
+    let repo = &bare("big-moves.git");
+    let big = b"0123456789abcde\n".repeat(9 * 64 * 1024);
+    let bigger = [&big[..], b"more\n"].concat();
+    let when = "1700000000 +0000";
+    let mut parent: Vec<String> = Vec::new();
+    for entries in [
+        vec![file("old", &big), file("small", b"s\n")],
+        vec![file("new", &bigger), file("small", b"s\n")],
+        vec![file("new", &bigger), file("tiny", b"t\n")],
+        vec![file("far", &big)],
+    ] {
+        let root = tree(repo, &entries, "");
+        let parents: Vec<&str> = parent.iter().map(String::as_str).collect();
+        parent = vec![commit(repo, &root, &parents, "Step\n", when)];
+    }
+    set_ref(repo, "refs/heads/main", &parent[0]);
+    repack(repo);
+    let args = ["diff", "--name-status", "main~3", "main~2"];
+    let got = refused(repo, &args, 128, "object limit");
+    assert!(message(&got).contains("--no-renames skips that"));
+    same(
+        repo,
+        &["diff", "--no-renames", "--name-status", "main~3", "main~2"],
+    );
+    refused(repo, &["show", "main~2"], 128, "--no-renames");
+    // Sizes far apart settle it before the big file is read.
+    same(repo, &["diff", "--name-status", "main~2", "main~1"]);
+    let repo = heavy();
+    let got = refused(repo, &["show", "main"], 128, "16 MiB");
+    assert!(message(&got).contains("git diff COMMIT~1 COMMIT -- PATH"));
+}
+
+#[test]
+fn a_path_log_past_the_read_limit_says_to_walk_less() {
+    let repo = &bare("wide.git");
+    let id = |text: String| dekopon_git_provider::hash(text.as_bytes());
+    let unchanged: String = (1..20_000)
+        .map(|at| format!("100644 blob {}\tf{at:05}\n", id(at.to_string())))
+        .collect();
+    let mut parent: Option<String> = None;
+    for round in 0..40 {
+        let changed = id(format!("round {round}"));
+        let lines = format!("100644 blob {changed}\tf00000\n{unchanged}");
+        let root = piped(repo, &["mktree", "--missing"], lines.as_bytes(), &[]);
+        let parents: Vec<&str> = parent.iter().map(String::as_str).collect();
+        parent = Some(commit(repo, &root, &parents, "Step\n", "1700000000 +0000"));
+    }
+    set_ref(repo, "refs/heads/main", &parent.unwrap());
+    let args = ["log", "--format=%H", "--", "f00000"];
+    let got = refused(repo, &args, 128, "16 MiB");
+    assert!(message(&got).contains("-n N or a range as BASE..HEAD"));
+    same(repo, &["log", "--format=%H", "-n", "2", "--", "f00000"]);
+    same(
+        repo,
+        &["log", "--format=%H", "main~3..main", "--", "f00000"],
+    );
 }
 
 #[test]

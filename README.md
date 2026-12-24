@@ -2,7 +2,7 @@
 
 `git` for Dekopon agents. It needs a broker that serves `dekopon:storage` 0.2.0, as `dekopon-brokerd` 0.128.0 does. The provider has two Low-risk, read-only typed capabilities and one Medium-risk write capability:
 
-- **`git.read`** runs `git rev-parse`, `git log`, `git show REV:PATH` and `git diff` on a bare repository in the conversation's workspace. It reads the pool only through `dekopon:storage/workspace` (`open`, `stat`, `list`, `read-at`) and never writes. The broker must grant it the workspace, read-only.
+- **`git.read`** runs `git rev-parse`, `git log`, `git show` and `git diff` on a bare repository in the conversation's workspace. It reads the pool only through `dekopon:storage/workspace` (`open`, `stat`, `list`, `read-at`) and never writes. The broker must grant it the workspace, read-only.
 - **`git.hash`** runs `git hash-object --stdin`: it prints the blob id of piped stdin. It imports nothing beyond stdio and needs no storage grant.
 - **`git.fetch`** runs `git clone`, `git fetch`, `git checkout` and `git worktree add`. It is the only capability that imports HTTP, and the only one that writes the workspace. See [Fetching](#fetching).
 
@@ -23,15 +23,20 @@ Output matches native git byte for byte, and so does the exit status. Git config
   - suffixes: `~N`, `^N`, `^{commit|tree|blob|tag|object}`, `^{}`;
   - `REV:PATH`, `A..B`, `^REV`, `REV^@`;
   - `--verify`, `--short[=N]`.
-- **`log [OPTIONS] [REV | ^REV | A..B]...`** walks commits as git's default date-ordered walk does.
+- **`log [OPTIONS] [REV | ^REV | A..B]... [-- PATH...]`** walks commits as git's default date-ordered walk does.
   - Formats: `--oneline`, `--pretty=`/`--format=` with `oneline`, `short`, `medium` (the default), `full`, `fuller`, or a `format:`/`tformat:` string.
   - Placeholders: `%H %h %T %t %P %p %an %ae %ad %at %ai %aI %as`, the same for the committer (`%c…`), `%s %b %B %n %% %xNN`.
   - Options: `-n N`, `-N`, `--max-count`, `--skip`, `--first-parent`, `--merges`, `--no-merges`, `--reverse`, `--abbrev-commit`.
-- **`show REV:PATH...`** prints blobs, and tree listings for trees. Several objects are printed in order.
+  - With `-- PATH...` it lists the commits that changed those paths, with git's default history simplification. A PATH is as for `diff`. The list stops where a file was moved to its name: `git show` of that commit names the old one.
+  - On a shallow clone the oldest commit is listed for every path it holds, as native git does; fetch more history first, as `git fetch --deepen 50 origin SHA`.
+- **`show [--no-renames] [COMMIT | REV:PATH]...`** prints a commit's header, message and patch against its first parent, or against the empty tree for a root commit. `REV:PATH` prints a blob, or a tree's listing. Several objects are printed in order; without one, it shows `HEAD`. A merge prints no patch.
 - **`diff [FLAGS] BASE HEAD [-- PATH...]`**, also written `BASE..HEAD` or `^BASE HEAD`, compares the two revisions' trees. FLAGS are:
   - `--name-only`, `--name-status`, `--numstat`;
   - `-U<n>`/`--unified=<n>`, with a number (both print the patch), and `--full-index`;
-  - the no-ops `--no-ext-diff`, `--no-textconv`, `--no-color`, `--no-renames`.
+  - `--no-renames`;
+  - the no-ops `--no-ext-diff`, `--no-textconv`, `--no-color`.
+
+  `diff` and `show` find renames as native git does by default: at 50% alike or more, and past 1,000 × 1,000 files left to compare only identical files and files whose name is unique on both sides. A path-limited `diff` sees only the paths it names, so a file moved from outside them reads as added. `--no-renames` prints a deletion and an addition.
 
   `-U0` trims the two files' common tail before diffing, as native git does at zero context, so hunk positions and `--numstat` counts match it there too.
 
@@ -53,19 +58,22 @@ Native git accepts each of these. This provider refuses it with exit 129 and a m
 
 - `diff --stat` and the other stat forms (`--numstat` gives per-file counts);
 - glob pathspecs (`*`, `?`, `[`, `\`) and pathspec magic (a leading `:`);
-- every other diff option, among them `-p`, `-u`, `--patch`, `--color`, a `--no-pager` after the command word (also refused by `log` and `show`, as native git refuses it there), `-U` or `--unified` without a number, `-M`/`--find-renames`, `-z`, `--exit-code` and `--word-diff`;
+- every other diff option, among them `-p`, `-u`, `--patch`, `--color`, a `--no-pager` after the command word (also refused by `log` and `show`, as native git refuses it there), `-U` or `--unified` without a number, `-M`/`--find-renames` (renames are already found), `-z`, `--exit-code` and `--word-diff`;
 - `diff` of two blobs (`diff REV:PATH REV:PATH`); use `diff BASE HEAD -- PATH`;
 - `REV^@`, `REV^!` and `REV^-N` in `log`, `show` and `diff`, and `REV^!` and `REV^-N` in `rev-parse`. Name the revisions instead, as `BASE..HEAD`;
 - `A...B` in `rev-parse` and `log`. `diff A...B` diffs the merge base against `B`, as native git does; with no merge base, as over a shallow fetch, it fails with native's `no merge base` (exit 128), and with several it is refused;
 - three or more revisions to `diff`;
-- a pathspec on `log` or `show`;
-- `show` of a commit or tag (`show REV`). Use `show REV:PATH`, or `diff BASE HEAD -- PATH` for a commit's changes;
+- a pathspec on `show`. Use `diff COMMIT~1 COMMIT -- PATH`;
+- `show` of an annotated tag (use `show 'TAG^{commit}'`) or a range, and its other options, among them `--stat`, `--name-only` and `-p`. Use `diff --name-status COMMIT~1 COMMIT`;
 - `rev-parse` options other than `--verify` and `--short`;
 - `log` options other than those above, `--date`, and the placeholders `%ar`, `%d`, `%C(…)`, `%G?` and the like.
 
 Other differences:
 
-- Rename detection never runs. Native `git diff` detects renames by default, so the output is native git's under `--no-renames`.
+- `show` of a merge prints the header and message only. Native git adds a combined diff where the merge differs from every parent.
+- `show` of a shallow clone's oldest commit prints the header, the message and a line that says to run `git fetch --deepen 1 origin COMMIT`. Native git prints the commit's whole tree as added.
+- `log -- PATH` never follows a rename (`--follow`), and copies are never looked for.
+- Past the rename limit native git also warns on stderr; this provider doesn't.
 - `.gitattributes`, `.mailmap` and configuration are never read. Binary detection is git's default: a NUL in the first 8000 bytes.
 - Reflog (`@{…}`), `:/text`, `^{/text}`, index (`:path`) and `describe` names do not resolve.
 - The repository is bare, a non-bare clone's `.git`, or a working tree whose `.git` file points at its repository (`worktree add`), without alternates. Loose objects, several packs, packed refs and `shallow` are read.
@@ -86,6 +94,8 @@ How the budget is spent:
 
 - Every call reads each `.idx` file whole, about 28 bytes per object. That is 660 KB for dekopon's 23,000 objects. A repository past roughly 500,000 objects spends the whole budget on its indexes.
 - Pack entries are read by exact extent. Read-ahead grows only while reads run in sequence, as in a commit walk.
+- Finding renames reads every added and deleted file, even for `--name-only`. A refusal there names `--no-renames`, which skips it.
+- `log -- PATH` reads the trees on the way to PATH for each commit it walks. Past a limit, use `-n N` or a range.
 - `--numstat` together with a patch reads each changed blob larger than the 1 MiB object cache twice.
 - The provider's limits are the broker's defaults. If an operator lowers `maxReadBytesPerInvocation` or `maxHostCallsPerInvocation`, the host refuses first and the call fails as a host error, without the provider's message.
 - Reading needs no bound on pack size: one 46.6 MB pack reads within the budget, as four 16 MiB packs do. Writing packs into the pool is bounded by the broker's `maxFileBytes` (16 MiB by default), so stage them with `git clone --bare URL app.git && git -C app.git repack -adq --max-pack-size=16m`.

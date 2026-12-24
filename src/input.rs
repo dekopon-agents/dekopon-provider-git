@@ -21,12 +21,22 @@ impl ReadCommand {
             _ => return None,
         })
     }
+
+    /// The way on from a refusal at a limit.
+    pub(crate) const fn narrower(self) -> &'static str {
+        match self {
+            Self::RevParse => "",
+            Self::Log => "; walk fewer commits, with -n N or a range as BASE..HEAD",
+            Self::Show => "; for part of a commit, use git diff COMMIT~1 COMMIT -- PATH",
+            Self::Diff => "; narrow it, for example with -- PATH",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 #[schemars(
-    description = "Run one read-only git command (rev-parse, log, show REV:PATH or diff) on a bare repository in the conversation's workspace. Nothing is written."
+    description = "Run one read-only git command (rev-parse, log, show or diff) on a bare repository in the conversation's workspace. Nothing is written."
 )]
 pub struct ReadInput {
     /// The bare repository's directory in the workspace, relative to its root, as `git -C` takes it; the workspace root when absent. No leading `/` and no `..`.
