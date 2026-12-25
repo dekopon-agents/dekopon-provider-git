@@ -78,7 +78,7 @@ fn the_manifest_names_two_read_only_capabilities_and_a_write_one_with_closed_inp
     assert_eq!(read["required"], json!(["command"]));
     assert_eq!(
         read["properties"]["command"]["enum"],
-        json!(["rev-parse", "log", "show", "diff"])
+        json!(["rev-parse", "log", "show", "diff", "status"])
     );
     assert_eq!(read["properties"]["args"]["maxItems"], 256);
     let hash = &manifest.capabilities[1].input_schema;

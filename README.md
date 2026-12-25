@@ -2,17 +2,17 @@
 
 `git` for Dekopon agents. It needs a broker that serves `dekopon:storage` 0.2.0, as `dekopon-brokerd` 0.128.0 does. The provider has two Low-risk, read-only typed capabilities and one Medium-risk write capability:
 
-- **`git.read`** runs `git rev-parse`, `git log`, `git show` and `git diff` on a bare repository in the conversation's workspace. It reads the pool only through `dekopon:storage/workspace` (`open`, `stat`, `list`, `read-at`) and never writes. The broker must grant it the workspace, read-only.
+- **`git.read`** runs `git rev-parse`, `git log`, `git show`, `git diff` and `git status` on a repository or checkout in the conversation's workspace. It reads the pool only through `dekopon:storage/workspace` (`open`, `stat`, `list`, `read-at`) and never writes. The broker must grant it the workspace, read-only.
 - **`git.hash`** runs `git hash-object --stdin`: it prints the blob id of piped stdin. It imports nothing beyond stdio and needs no storage grant.
 - **`git.fetch`** runs `git clone`, `git fetch`, `git checkout` and `git worktree add`. It is the only capability that imports HTTP, and the only one that writes the workspace. See [Fetching](#fetching).
 
-The agent types git as usual: `git -C repos/app.git diff main topic -- src/`. `-C PATH` (repeatable, each relative to the last) and `--git-dir PATH` name the repository's directory in the workspace. Without either, the repository is the workspace root. A repository path is relative, with no leading `/` and no `..`. Each `-C` and `--git-dir` value is checked before they are joined; one that breaks the rule is a usage error (exit 2).
+The agent types git as usual: `git -C repos/app.git diff main topic -- src/`. `-C PATH` (repeatable, each relative to the last) and `--git-dir PATH` name the repository's directory in the workspace. Without either, the repository is the workspace root. A leading `/` names the workspace root too, so `-C /repos/app.git` is `-C repos/app.git`, and `-C a -C /b` is `-C b`. `..` is refused: each `-C` and `--git-dir` value is checked before they are joined, and one that has it is a usage error (exit 2).
 
 ```json
 {"repository":"repos/app.git","command":"diff","args":["main","topic","--","src/"]}
 ```
 
-`command` is `rev-parse`, `log`, `show` or `diff`, and `args` are the command's arguments as git takes them, at most 256. `git.hash` takes `{}`.
+`command` is `rev-parse`, `log`, `show`, `diff` or `status`, and `args` are the command's arguments as git takes them, at most 256. `git.hash` takes `{}`.
 
 ## What runs
 
@@ -41,6 +41,7 @@ Output matches native git byte for byte, and so does the exit status. Git config
   - `--stat`, native git's summary as it prints it to a pipe, 80 columns wide;
   - `--name-only`, `--name-status`, `--numstat`;
   - `-p` (`-u`, `--patch`), the patch, which with `--stat` or `--numstat` prints below it;
+  - `--check`, the whitespace errors and leftover conflict markers in the added lines, and nothing else. It exits 2 when there are any, with one line on stderr that native git doesn't print;
   - `-U<n>`/`--unified=<n>`, with a number (both print the patch), and `--full-index`;
   - `--no-renames`;
   - the no-ops `--no-ext-diff`, `--no-textconv`, `--no-color`.
@@ -50,6 +51,11 @@ Output matches native git byte for byte, and so does the exit status. Git config
   `-U0` trims the two files' common tail before diffing, as native git does at zero context, so hunk positions and `--numstat` counts match it there too.
 
   A PATH is a file or directory relative to the repository root. A directory selects everything under it, with or without its trailing `/`. A partial name (`crates/app` for `crates/app-server/`) selects nothing, and a pathspec that selects nothing prints nothing and exits 0. An empty PATH exits 128, as in native git. A path without `--` before it exits 128, as native git does in a bare repository ("ambiguous argument … Use '--' to separate paths from revisions").
+- **`status [--short] [[--] PATH...]`** says what changed in a checkout made by `clone` or `worktree add`: the index against `HEAD`, the files against the index, and the files that aren't tracked. It writes nothing.
+  - `--short` (`-s`, `--porcelain`) prints a line per file, such as ` M README.md`, ` D gone.txt` or `?? new/`, and nothing when nothing changed. Without it, native git's long form prints.
+  - A directory that has no tracked file prints as the directory. An empty one doesn't print.
+  - The workspace keeps no file times that the index could be compared with, so every tracked file whose size is right is read. `git status -- PATH` looks at a part; a PATH is as for `diff`.
+  - The long form keeps native git's hints. `git add`, `commit` and `restore` don't run here; `git checkout -- FILE` undoes an edit.
 - **`hash-object --stdin`** hashes piped stdin. A pipe that is there and empty gives the empty blob's id. With no pipe it is a usage error (exit 2). The shell hands no pipe to a command inside braces, a function or an `if`, so put `git` right after the pipe.
 
 Exit statuses:
@@ -59,7 +65,7 @@ Exit statuses:
 | 0 | Success. |
 | 128 | Native git's fatal errors, with its messages; also the limits below. |
 | 129 | A form this provider refuses, named in the message. |
-| 2 | Usage errors from the command line, among them every git command other than these five. |
+| 2 | Usage errors from the command line, among them every git command this page doesn't name. Also `diff --check` that found something. |
 
 ## Documented differences from native git
 
@@ -75,6 +81,8 @@ Native git accepts each of these. This provider refuses it with exit 129 and a m
 - a pathspec on `show`. Use `diff COMMIT~1 COMMIT -- PATH`;
 - `show` of an annotated tag (use `show 'TAG^{commit}'`) or a range, and its other options, among them `--name-only` and `--numstat`. Use `diff --name-status COMMIT~1 COMMIT`;
 - `rev-parse` options other than `--verify` and `--short`;
+- `status` options other than the three above, among them `-b`, `-z`, `-u`, `--ignored` and `--porcelain=v2`;
+- `--check` in `show`. Use `diff --check COMMIT~1 COMMIT`;
 - `log` options other than those above, `--decorate=` with a value, `--date` styles other than the three, and the placeholders `%ar`, `%d`, `%C(…)`, `%G?` and the like.
 
 Other differences:
@@ -85,7 +93,12 @@ Other differences:
 - `log --all` in a linked worktree does not start from another worktree's detached `HEAD`, as native git does.
 - `log -- PATH` never follows a rename (`--follow`), and copies are never looked for.
 - Past the rename limit native git also warns on stderr; this provider doesn't.
+- `status` doesn't read `.gitignore`: ignored files show as untracked.
+- `status` looks for no renames: a moved file shows as one deleted and one untracked.
+- `status` doesn't look inside a submodule, and doesn't say how far a branch is ahead of its upstream. With `HEAD` detached it says `Not currently on any branch.`, as native git does without a reflog; the provider writes none.
+- `status` takes no `--git-dir`: point `-C` at the checkout. An unmerged or split index is refused, as for `checkout`.
 - `.gitattributes`, `.mailmap` and configuration are never read. Binary detection is git's default: a NUL in the first 8000 bytes.
+- `diff` without two revisions fails as native git does outside a working tree (exit 128), inside one too. `status` names the files that changed.
 - Reflog (`@{…}`), `:/text`, `^{/text}`, index (`:path`) and `describe` names do not resolve.
 - The repository is bare, a non-bare clone's `.git`, or a working tree whose `.git` file points at its repository (`worktree add`), without alternates. Loose objects, several packs, packed refs and `shallow` are read.
 
@@ -95,8 +108,8 @@ Each call reads the pool through range reads directed by the pack indexes. Every
 
 | Limit | Value |
 |---|---|
-| Bytes read from the workspace (the broker's default `maxReadBytesPerInvocation`) | 16 MiB |
-| Workspace calls (`maxHostCallsPerInvocation`) | 4,096 |
+| Bytes read from the workspace (the broker's default `maxReadBytesPerInvocation`) | 16 MiB; `status` 262,144,000 |
+| Workspace calls (`maxHostCallsPerInvocation`) | 4,096; `status` 400,000 |
 | Output | 8 MiB |
 | One object | 8 MiB |
 | Stdin to `git.hash` | 16 MiB |
@@ -107,9 +120,10 @@ How the budget is spent:
 - Pack entries are read by exact extent. Read-ahead grows only while reads run in sequence, as in a commit walk.
 - Finding renames reads every added and deleted file, even for `--name-only`. A refusal there names `--no-renames`, which skips it.
 - `--decorate` and `--all` read every ref and what it points at. Past a limit, leave `--decorate` out, or name the branches instead of `--all`.
+- `status` reads every tracked file whose size is right, in three calls each, and lists each directory. Its limits are those of `git.fetch`, so it can read what a checkout wrote. A refusal there names `git status -- PATH`. At the broker's defaults the broker refuses first, past about 1,300 files or 16 MiB; name a part, or raise its limits as for [such checkouts](#limits-1).
 - `log -- PATH` reads the trees on the way to PATH for each commit it walks. Past a limit, use `-n N` or a range.
 - `--stat` or `--numstat` together with a patch reads each changed blob larger than the 1 MiB object cache twice.
-- The provider's limits are the broker's defaults. If an operator lowers `maxReadBytesPerInvocation` or `maxHostCallsPerInvocation`, the host refuses first and the call fails as a host error, without the provider's message.
+- The provider's limits, but for `status`, are the broker's defaults. If an operator lowers `maxReadBytesPerInvocation` or `maxHostCallsPerInvocation`, the host refuses first and the call fails as a host error, without the provider's message.
 - Reading needs no bound on pack size: one 46.6 MB pack reads within the budget, as four 16 MiB packs do. Writing packs into the pool is bounded by the broker's `maxFileBytes` (16 MiB by default), so stage them with `git clone --bare URL app.git && git -C app.git repack -adq --max-pack-size=16m`.
 - On dekopon's own history, the reads for each commit diff were:
   - 500 commit diffs ran with a median of 0.9 MB read in 101 calls;
@@ -189,7 +203,7 @@ Two sets of limits apply. The broker's are set once for every capability of ever
 | One object | 100 MiB |
 
 - **At the broker's defaults** a clone or fetch of a pack under 4 MiB works, but a large project's tree does not check out. A `worktree add` of a review-sized tree (885 files, 21 MB) takes about 590 workspace calls, 23.7 MB of reads and 21.6 MB of writes, past the 16 MiB read and write budgets. A `clone` of it takes about 580 calls and 32.1 MB of writes, its 10.5 MB pack included. The broker refuses the call with its own `storage-quota` rejection, which names only the class of failure, not the limit or the provider's message, and nothing is left at DIR.
-- **To check out such trees**, raise the three per-invocation budgets, for example to the provider's 262,144,000 bytes and 400,000 calls, and `hostLimits.maxHttpResponseBytes` with the capability's `http.maxResponseBytes` above the largest pack. This raises them for every capability. `git.read` keeps its own 16 MiB and 4,096 calls (see [Limits](#limits)), so a read is bounded the same either way.
+- **To check out such trees**, raise the three per-invocation budgets, for example to the provider's 262,144,000 bytes and 400,000 calls, and `hostLimits.maxHttpResponseBytes` with the capability's `http.maxResponseBytes` above the largest pack. This raises them for every capability. `git.read` keeps its own 16 MiB and 4,096 calls for every command but `status` (see [Limits](#limits)), so a read is bounded the same either way.
 - **A checkout with paths** takes three workspace calls for each named file it leaves as it is, and reads the file: 2,449 calls for a directory of 800 files with two edited. At the broker's defaults, naming more than about 1,300 files, or 16 MiB of them, is refused with nothing written; name fewer.
 - **The pool's limits** are the ones the provider names when it refuses: limit, used, cap and requested, as in [Quota](#quota-refuse-never-evict).
 - A broker below the provider's own limits refuses first. A provider limit refuses with exit 128 and names itself; a broker budget refuses as above.

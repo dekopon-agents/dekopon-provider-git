@@ -1,16 +1,16 @@
 {
   "apiVersion": "dekopon.dev/provider/v1alpha1",
   "id": "git",
-  "description": "git in the conversation's workspace: rev-parse, log [-- PATH], show COMMIT or REV:PATH, and diff read a repository; clone, fetch, checkout and worktree add bring one in from the owner's origin, shallow by default; hash-object --stdin",
+  "description": "git in the conversation's workspace: rev-parse, log [-- PATH], show COMMIT or REV:PATH, and diff read a repository, and status says what changed in a checkout; clone, fetch, checkout and worktree add bring one in from the owner's origin, shallow by default; hash-object --stdin",
   "capabilities": [
     {
       "id": "git.read",
-      "description": "Run git rev-parse, log [-- PATH], show COMMIT or REV:PATH, or diff on a bare repository in the workspace, read-only, within the per-call workspace read budget",
+      "description": "Run git rev-parse, log [-- PATH], show COMMIT or REV:PATH, diff or status on a repository in the workspace, read-only, within the per-call workspace read budget",
       "effect": "read-only",
       "risk": "Low",
       "inputSchema": {
         "additionalProperties": false,
-        "description": "Run one read-only git command (rev-parse, log, show or diff) on a bare repository in the conversation's workspace. Nothing is written.",
+        "description": "Run one read-only git command (rev-parse, log, show, diff or status) on a repository in the conversation's workspace. Nothing is written.",
         "properties": {
           "args": {
             "default": [],
@@ -27,12 +27,13 @@
               "rev-parse",
               "log",
               "show",
-              "diff"
+              "diff",
+              "status"
             ],
             "type": "string"
           },
           "repository": {
-            "description": "The bare repository's directory in the workspace, relative to its root, as `git -C` takes it; the workspace root when absent. No leading `/` and no `..`.",
+            "description": "The repository's or working tree's directory, as `git -C` takes it; the workspace root when absent. A leading `/` is the workspace root, so `/repo` is `repo`. No `..`.",
             "maxLength": 4096,
             "minLength": 1,
             "type": [
@@ -87,7 +88,7 @@
             "type": "string"
           },
           "repository": {
-            "description": "The directory git runs in, relative to the workspace root, as `git -C` takes it; the root when absent. No leading `/` and no `..`.",
+            "description": "The directory git runs in, as `git -C` takes it; the workspace root when absent. A leading `/` is the workspace root, so `/repo` is `repo`. No `..`.",
             "maxLength": 4096,
             "minLength": 1,
             "type": [

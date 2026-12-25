@@ -1,3 +1,4 @@
+mod check;
 mod commands;
 mod diff;
 #[cfg(not(target_arch = "wasm32"))]
@@ -20,6 +21,7 @@ mod repo;
 mod revs;
 mod run;
 mod stat;
+mod status;
 
 use std::io::{Read as _, Write as _};
 
@@ -34,7 +36,6 @@ pub use dir::Dir;
 pub use error::GitError;
 pub use fetch::{FetchCommand, FetchInput, FetchOutcome, run as run_fetch};
 pub use input::{HashInput, ReadCommand, ReadInput};
-use input::{Outside, repository_dir};
 #[cfg(not(target_arch = "wasm32"))]
 pub use net::Loopback;
 pub use odb::OBJECT_CAP;
@@ -70,7 +71,7 @@ fn github() -> Base {
 impl Provider for GitProvider {
     const ID: &'static str = "git";
     const COMMAND_WORDS: &'static [&'static str] = &["git"];
-    const DESCRIPTION: &'static str = "git in the conversation's workspace: rev-parse, log [-- PATH], show COMMIT or REV:PATH, and diff read a repository; clone, fetch, checkout and worktree add bring one in from the owner's origin, shallow by default; hash-object --stdin";
+    const DESCRIPTION: &'static str = "git in the conversation's workspace: rev-parse, log [-- PATH], show COMMIT or REV:PATH, and diff read a repository, and status says what changed in a checkout; clone, fetch, checkout and worktree add bring one in from the owner's origin, shallow by default; hash-object --stdin";
     type Args = commands::Git;
     type Capabilities = (Read, Hash, Fetch);
 
@@ -82,7 +83,7 @@ impl Provider for GitProvider {
 impl Capability for Read {
     type Provider = GitProvider;
     const NAME: &'static str = "read";
-    const DESCRIPTION: &'static str = "Run git rev-parse, log [-- PATH], show COMMIT or REV:PATH, or diff on a bare repository in the workspace, read-only, within the per-call workspace read budget";
+    const DESCRIPTION: &'static str = "Run git rev-parse, log [-- PATH], show COMMIT or REV:PATH, diff or status on a repository in the workspace, read-only, within the per-call workspace read budget";
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = ReadInput;
@@ -207,26 +208,27 @@ fn failed(error: GitError) -> Outcome {
 
 pub fn read<P: Pool>(pool: &P, input: &ReadInput) -> Outcome {
     let shown = input.repository.as_deref().unwrap_or(".");
-    let gitdir = match gitdir(input.repository.as_deref()) {
+    let gitdir = match input::directory(input.repository.as_deref()) {
         Ok(gitdir) => gitdir,
         Err(error) => return failed(error),
     };
-    let hint = input.command.narrower();
-    let limits = pool::Limits {
-        hint,
-        ..pool::READ_LIMITS
-    };
+    let limits = input.command.limits();
     let io = pool::Io::with_limits(pool, String::new(), limits);
-    let opened = match layout::discover(&io, &gitdir) {
-        Ok(Some(location)) if location.gitdir != location.common => io
-            .at(&location.gitdir)
-            .read_file("HEAD")
-            .map(|head| odb::Odb::with_head(io.at(&location.common), head.unwrap_or_default())),
-        Ok(Some(location)) => odb::Odb::open(io.at(&location.common), shown),
-        Ok(None) => odb::Odb::open(io.at(&gitdir), shown),
-        Err(error) => Err(error),
+    let (location, opened) = match layout::discover(&io, &gitdir) {
+        Ok(Some(location)) => {
+            let opened = if location.gitdir == location.common {
+                odb::Odb::open(io.at(&location.common), shown)
+            } else {
+                io.at(&location.gitdir).read_file("HEAD").map(|head| {
+                    odb::Odb::with_head(io.at(&location.common), head.unwrap_or_default())
+                })
+            };
+            (Some(location), opened)
+        }
+        Ok(None) => (None, odb::Odb::open(io.at(&gitdir), shown)),
+        Err(error) => (None, Err(error)),
     };
-    let mut out = run::Out::new(hint);
+    let mut out = run::Out::new(limits.hint);
     let (result, stats) = match opened {
         Err(error) => (Err(error), Stats::default()),
         Ok(mut odb) => {
@@ -237,6 +239,10 @@ pub fn read<P: Pool>(pool: &P, input: &ReadInput) -> Outcome {
                 ReadCommand::Log => run::log(&mut odb, &input.args, &mut out),
                 ReadCommand::Show => run::show(&mut odb, &input.args, &mut out).map(|()| None),
                 ReadCommand::Diff => diff::diff(&mut odb, &input.args, &mut out).map(|()| None),
+                ReadCommand::Status => {
+                    status::status(&mut odb, &io, location.as_ref(), &input.args, &mut out)
+                        .map(|()| None)
+                }
             };
             (result, odb.io.stats())
         }
@@ -251,20 +257,4 @@ pub fn read<P: Pool>(pool: &P, input: &ReadInput) -> Outcome {
         error,
         stats,
     }
-}
-
-fn gitdir(repository: Option<&str>) -> Result<String, GitError> {
-    let Some(repository) = repository else {
-        return Ok(String::new());
-    };
-    repository_dir(repository).map_err(|outside| {
-        GitError::fatal(match outside {
-            Outside::Absolute => format!(
-                "cannot change to '{repository}': repository paths are relative to the workspace root"
-            ),
-            Outside::Parent => format!(
-                "cannot change to '{repository}': '..' is not allowed in a repository path"
-            ),
-        })
-    })
 }

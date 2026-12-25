@@ -4,6 +4,7 @@ use dekopon_provider_sdk::provider::{Proposal, Usage};
 
 use crate::fetch::{FetchCommand, FetchInput};
 use crate::input::{HashInput, ReadCommand, ReadInput, repository_dir};
+use crate::pool::join;
 use crate::{Fetch, GitProvider, Hash, Read};
 
 #[derive(Parser)]
@@ -12,10 +13,10 @@ use crate::{Fetch, GitProvider, Hash, Read};
     version,
     about = "git over repositories in the conversation's workspace",
     override_usage = "git [OPTIONS] <COMMAND> [ARG]...",
-    after_help = "Read: rev-parse, log, show, diff BASE HEAD [-- PATH...], and hash-object --stdin, which hashes what is piped straight into it.\n  show COMMIT prints its message and its patch against its parent (a merge prints no patch); show REV:PATH prints a file.\n  diff --stat BASE HEAD and show --stat COMMIT print the size of a change per file; show -s prints only the message.\n  log [RANGE] -- PATH... lists the commits that changed the paths, as in `git -C repos/app.git log -n 5 -- src/lib.rs`. It stops where a file was moved; show that commit for the old name. On a shallow clone the oldest commit is listed for every path it holds. When log reaches that commit it says so on stderr, with the git fetch --deepen command that brings older history.\n  log --decorate names the branches and tags at each commit, --all starts from every ref, and --date=short, iso or iso-strict sets the dates.\n  diff and show print a moved file as a rename. That reads every added and deleted file; --no-renames skips it.\nFetch: clone [--depth N] [--branch NAME] [--bare] OWNER/REPO DIR, fetch [--depth N | --deepen N] [origin] REV..., checkout REV, checkout [REV] -- PATH..., worktree add [--no-checkout] PATH REV.\n  clone --branch NAME starts from that branch or tag, as in `git clone --branch v1.2.0 OWNER/REPO DIR`; on a tag, HEAD is detached.\n  checkout -- FILE undoes your changes to a file, edited or deleted: it comes back as it was last staged, or as REV has it with checkout REV -- FILE. `checkout HEAD -- .` does it for every tracked file. What was in the file is lost.\nPoint -C at the repository's directory in the workspace, as in `git -C repos/app.git diff main topic -- src/`."
+    after_help = "Read: rev-parse, log, show, diff BASE HEAD [-- PATH...], status [--short] [-- PATH...], and hash-object --stdin, which hashes what is piped straight into it.\n  show COMMIT prints its message and its patch against its parent (a merge prints no patch); show REV:PATH prints a file.\n  diff --stat BASE HEAD and show --stat COMMIT print the size of a change per file; show -s prints only the message.\n  diff --check BASE HEAD lists whitespace errors and conflict markers in the added lines, and exits 2 when there are any.\n  status says what changed in a checkout. `git -C repos/app status --short` prints a line per file: M edited, D deleted, ?? not tracked; nothing means nothing changed. It reads every tracked file, so in a large checkout name a part, as in git status --short -- src/. It doesn't read .gitignore, so ignored files show as not tracked. git add, commit and restore, which its long form suggests, don't run here; checkout -- FILE undoes an edit.\n  log [RANGE] -- PATH... lists the commits that changed the paths, as in `git -C repos/app.git log -n 5 -- src/lib.rs`. It stops where a file was moved; show that commit for the old name. On a shallow clone the oldest commit is listed for every path it holds. When log reaches that commit it says so on stderr, with the git fetch --deepen command that brings older history.\n  log --decorate names the branches and tags at each commit, --all starts from every ref, and --date=short, iso or iso-strict sets the dates.\n  diff and show print a moved file as a rename. That reads every added and deleted file; --no-renames skips it.\nFetch: clone [--depth N] [--branch NAME] [--bare] OWNER/REPO DIR, fetch [--depth N | --deepen N] [origin] REV..., checkout REV, checkout [REV] -- PATH..., worktree add [--no-checkout] PATH REV.\n  clone --branch NAME starts from that branch or tag, as in `git clone --branch v1.2.0 OWNER/REPO DIR`; on a tag, HEAD is detached.\n  checkout -- FILE undoes your changes to a file, edited or deleted: it comes back as it was last staged, or as REV has it with checkout REV -- FILE. `checkout HEAD -- .` does it for every tracked file. What was in the file is lost.\nPoint -C at the repository's directory in the workspace, as in `git -C repos/app.git diff main topic -- src/`. A leading / is the workspace root, so /repos/app.git is the same directory."
 )]
 pub struct Git {
-    /// Run as if git started in PATH, a directory in the workspace; repeated, each is relative to the last
+    /// Run as if git started in PATH, a directory in the workspace; repeated, each is relative to the last. A leading / is the workspace root
     #[arg(short = 'C', value_name = "PATH")]
     directory: Vec<String>,
     /// The repository directory, relative to -C
@@ -104,25 +105,38 @@ pub(crate) fn propose(git: Git, stdin_piped: bool) -> Result<Proposal<GitProvide
         (None, Some(fetch)) => Parsed::Fetch(fetch),
         (None, None) => {
             return Err(Usage::new(format!(
-                "git: '{}' is not supported; this provider runs rev-parse, log, show, diff, hash-object --stdin, clone, fetch, checkout and worktree add",
+                "git: '{}' is not supported; this provider runs rev-parse, log, show, diff, status, hash-object --stdin, clone, fetch, checkout and worktree add",
                 word
             )));
         }
     };
     let mut parts: Vec<String> = git.directory;
-    if matches!(command, Parsed::Fetch(_)) && git.git_dir.is_some() {
+    let in_a_tree = matches!(
+        command,
+        Parsed::Fetch(_) | Parsed::Read(ReadCommand::Status)
+    );
+    if in_a_tree && git.git_dir.is_some() {
         return Err(Usage::new(format!(
             "git: --git-dir is not taken by git {}; point -C at the repository or working tree",
             word
         )));
     }
     parts.extend(git.git_dir);
-    if let Some(part) = parts.iter().find(|part| repository_dir(part).is_err()) {
-        return Err(Usage::new(format!(
-            "git: repository path '{part}' is refused; -C and --git-dir are relative to the workspace root, with no leading '/' and no '..'"
-        )));
+    let mut at = String::new();
+    for part in &parts {
+        let Some(dir) = repository_dir(part) else {
+            return Err(Usage::new(format!(
+                "git: repository path '{part}' is refused; -C and --git-dir take a directory in the workspace, as repos/app or /repos/app, with no '..'"
+            )));
+        };
+        // A leading '/' starts again from the workspace's root, whatever came before it.
+        at = if part.starts_with('/') {
+            dir
+        } else {
+            join(&at, &dir)
+        };
     }
-    let repository = (!parts.is_empty()).then(|| parts.join("/"));
+    let repository = (!at.is_empty()).then_some(at);
     Ok(match command {
         Parsed::Fetch(command) => Proposal::to::<Fetch>(FetchInput {
             repository,

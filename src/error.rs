@@ -7,6 +7,7 @@ const UNSUPPORTED: Code = Code::new("unsupported").exiting(129);
 const READ_LIMIT: Code = Code::new("read-limit").exiting(128);
 const QUOTA: Code = Code::new("quota-exceeded").exiting(128);
 const ERROR: Code = Code::new("error");
+const CHECK: Code = Code::new("check-failed").exiting(2);
 
 #[derive(Debug)]
 pub struct GitError {
@@ -61,6 +62,16 @@ impl GitError {
         Self {
             code: ERROR,
             message: message.into(),
+            keep_output: true,
+        }
+    }
+
+    /// `diff --check` found something. Its findings are on stdout; native git says nothing here.
+    pub(crate) fn check() -> Self {
+        Self {
+            code: CHECK,
+            message: "git diff --check: the added lines have whitespace errors or conflict markers"
+                .to_owned(),
             keep_output: true,
         }
     }

@@ -816,7 +816,7 @@ fn the_command_line_and_the_typed_input_refuse_the_same_repository_paths() {
             other => panic!("{path}: {other:?}"),
         };
         let typed = git(&root, Some(path), &["rev-parse"]);
-        assert_eq!(typed.error.is_some(), refused, "{path}");
+        assert_eq!(message(&typed).contains("'..'"), refused, "{path}");
     }
 }
 
@@ -825,16 +825,18 @@ fn repository_paths_stay_in_the_workspace() {
     let repo = pr976();
     let root = Dir::new(repo.parent().unwrap());
     for (path, names) in [
-        ("/pr976.git", "relative"),
         ("../pr976.git", ".."),
+        ("/../pr976.git", ".."),
         ("x/../pr976.git", ".."),
     ] {
         let got = git(&root, Some(path), &["rev-parse", "HEAD"]);
         assert_eq!(status(&got), 128, "{path}");
         assert!(message(&got).contains(names), "{}", message(&got));
     }
-    let got = git(&root, Some("./pr976.git/"), &["rev-parse", "HEAD"]);
-    assert_eq!(got.stdout, format!("{HEAD}\n").as_bytes());
+    for path in ["./pr976.git/", "/pr976.git"] {
+        let got = git(&root, Some(path), &["rev-parse", "HEAD"]);
+        assert_eq!(got.stdout, format!("{HEAD}\n").as_bytes(), "{path}");
+    }
     let got = git(&root, Some("missing.git"), &["rev-parse", "HEAD"]);
     assert!(message(&got).contains("cannot change to 'missing.git'"));
     let got = git(
@@ -1319,6 +1321,8 @@ fn a_generated_history_matches_native() {
                 &["--numstat"],
                 &["--name-only"],
                 &["--stat"],
+                &["--check"],
+                &["--check", "--no-renames"],
             ] {
                 let mut args = vec!["diff"];
                 args.extend(flags);
@@ -2037,6 +2041,149 @@ fn hash_matches_native() {
         let expected = piped(&repo, &["hash-object", "--stdin"], data, &[]);
         assert_eq!(dekopon_git_provider::hash(data), expected);
     }
+}
+
+/// `diff --check` over each whitespace error and marker, alone and together, then over 300 random
+/// edits, where the lines that count as added depend on how the diff is taken.
+#[test]
+fn diff_check_matches_native() {
+    let repo = &bare("check.git");
+    let when = "1700000000 +0000";
+    let pair = |old: &[Entry<'_>], new: &[Entry<'_>]| {
+        let old = tree(repo, old, "");
+        let new = tree(repo, new, "");
+        [
+            commit(repo, &old, &[], "old\n", when),
+            commit(repo, &new, &[], "new\n", when),
+        ]
+    };
+    let gitlink = "1111111111111111111111111111111111111111";
+    let moved = b"a line\n".repeat(20);
+    let moved_and_edited = [&moved[..], b"end \n"].concat();
+    let markers: String = ["<<<<<<<", ">>>>>>>", "=======", "|||||||"]
+        .iter()
+        .flat_map(|marker| {
+            ["", " ", " x", "\t", "\r", "x", &marker[..1]].map(|end| format!("{marker}{end}\n"))
+        })
+        .collect::<String>()
+        + "=======";
+    let old = [
+        file("edited", b"one\nbad already \ntwo\n"),
+        file("moved from", &moved),
+        file("binary now", b"text\n"),
+        file("was binary", b"\0\n"),
+        file("deleted", b"was bad \n"),
+        file("blank before", b"a\n\n"),
+        file("more blank", b"a\n\n"),
+        file("kind", b"target"),
+    ];
+    let new = [
+        file("edited", b"zero\t\none\nbad already \n<<<<<<< ours\ntwo\n"),
+        file("moved to", &moved_and_edited),
+        file("binary now", b"text \n\0"),
+        file("was binary", b"now text \n"),
+        file("blank before", b"b\n\n"),
+        file("more blank", b"a\n\n \n\t\n"),
+        file("markers", markers.as_bytes()),
+        file("indent", b" \tx\n\t \tx \n\t\t x\n x \t y\n  \t\n"),
+        file("cr", b"dos\r\n"),
+        file("no newline", b"end "),
+        file("only blank", b"\n"),
+        file("only blanks", b"\n\n\n"),
+        file("no text", b""),
+        file("sub/caf\u{e9} \"x\"", b"bad \n"),
+        entry("kind", "120000", b"tar get "),
+        entry("module", "160000", gitlink.as_bytes()),
+    ];
+    let [old, new] = pair(&old, &new);
+    let (old, new) = (old.as_str(), new.as_str());
+    let got = same(repo, &["diff", "--check", old, new]);
+    assert_eq!(status(&got), 2);
+    assert!(message(&got).starts_with("git diff --check: "));
+    let text = String::from_utf8_lossy(&got.stdout);
+    for line in [
+        "edited:1: trailing whitespace.\n+zero\t\n",
+        "edited:4: leftover conflict marker\n",
+        "indent:2: trailing whitespace, space before tab in indent.\n",
+        "more blank:2: new blank line at EOF.\n",
+        "moved to:21: trailing whitespace.\n+end \n",
+        "sub/caf\u{e9} \"x\":1: trailing whitespace.\n",
+    ] {
+        assert!(text.contains(line), "{line:?}: {text}");
+    }
+    assert!(!text.contains("bad already"), "{text}");
+    for args in [
+        &["--check", "--stat", old, new][..],
+        &["--check", "-p", "-U0", old, new],
+        &["--check", "--numstat", old, new],
+        &["--check", "--no-renames", old, new],
+        &["--check", &format!("{old}..{new}")],
+        &["--check", new, old],
+        &["--check", old, old],
+        &["--check", old, new, "--", "edited", "sub"],
+        &["--check", old, new, "--", "no text", "binary now"],
+        &["--check", "--name-only", old, new],
+        &["--name-status", "--check", old, new],
+        &["--check"],
+    ] {
+        same(repo, &[&["diff"], args].concat());
+    }
+    let said = message(&run(repo, &["diff", "--check"]));
+    assert!(said.contains("BASE HEAD"), "{said}");
+    assert!(said.contains("use git status"), "{said}");
+
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut roll = |sides: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state >> 33).unwrap() % sides
+    };
+    const LINES: [&str; 10] = [
+        "\n",
+        "\n",
+        "x\n",
+        "x\n",
+        "  x\n",
+        "}\n",
+        "} \n",
+        " \n",
+        " \tx\n",
+        "=======\n",
+    ];
+    let texts: Vec<[String; 2]> = (0..300)
+        .map(|_| {
+            let old: Vec<&str> = (0..roll(14)).map(|_| LINES[roll(10)]).collect();
+            let mut new = old.clone();
+            for _ in 0..=roll(4) {
+                let at = roll(new.len() + 1);
+                let end = (at + roll(3)).min(new.len());
+                let with: Vec<&str> = (0..roll(4)).map(|_| LINES[roll(10)]).collect();
+                new.splice(at..end, with);
+            }
+            let cut = |lines: Vec<&str>, no_newline: bool| {
+                let text = lines.concat();
+                if no_newline {
+                    text.trim_end_matches('\n').to_owned()
+                } else {
+                    text
+                }
+            };
+            [cut(old, roll(6) == 0), cut(new, roll(6) == 0)]
+        })
+        .collect();
+    let names: Vec<String> = (0..texts.len()).map(|n| format!("f{n:03}")).collect();
+    let side = |at: usize| -> Vec<Entry<'_>> {
+        let texts = texts.iter().map(|text| text[at].as_bytes());
+        names
+            .iter()
+            .zip(texts)
+            .map(|(name, text)| file(name, text))
+            .collect()
+    };
+    let [old, new] = pair(&side(0), &side(1));
+    let got = same(repo, &["diff", "--check", "--no-renames", &old, &new]);
+    assert!(got.stdout.len() > 5_000, "{}", got.stdout.len());
 }
 
 /// Three incompressible, binary 6 MiB files, all changed: a diff of them reads 36 MiB.

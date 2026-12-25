@@ -1,10 +1,15 @@
 use std::collections::BTreeMap;
 
 use gix_hash::ObjectId;
-
-use crate::pack::{be_u32, object_id};
+use gix_object::Kind;
 
 use crate::error::GitError;
+use crate::odb::Odb;
+use crate::pack::{be_u32, object_id};
+use crate::pool::{Io, Opened, Pool};
+
+/// An entry's mode for a submodule's commit.
+pub(crate) const GITLINK: u32 = 0o160_000;
 
 /// One checked-out path: its tree mode, blob id and size.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -12,6 +17,35 @@ pub(crate) struct Tracked {
     pub(crate) mode: u32,
     pub(crate) id: ObjectId,
     pub(crate) size: u32,
+}
+
+impl Tracked {
+    /// Whether a file of `size` bytes can hold this entry's blob.
+    pub(crate) fn fits<P: Pool>(&self, odb: &mut Odb<'_, P>, size: u64) -> Result<bool, GitError> {
+        // Native git can record another size than the blob's, zero for one, so a size that
+        // differs is checked against the object.
+        Ok(u64::from(self.size) == size || odb.header(&self.id)? == Some(size))
+    }
+
+    /// Whether the file found at `rel` has the bytes of this entry's blob. They are read only
+    /// when the size is right.
+    pub(crate) fn is_in<P: Pool>(
+        &self,
+        odb: &mut Odb<'_, P>,
+        io: &Io<'_, P>,
+        rel: &str,
+        found: &Opened<P::File>,
+    ) -> Result<bool, GitError> {
+        if !self.fits(odb, found.size)? {
+            return Ok(false);
+        }
+        let mut hasher = gix_hash::hasher(gix_hash::Kind::Sha1);
+        hasher.update(&gix_object::encode::loose_header(Kind::Blob, found.size));
+        io.read_each(&found.file, rel, 0, found.size, &mut |chunk| {
+            hasher.update(chunk);
+        })?;
+        Ok(hasher.try_finalize().is_ok_and(|id| id == self.id))
+    }
 }
 
 pub(crate) type Entries = BTreeMap<Vec<u8>, Tracked>;
