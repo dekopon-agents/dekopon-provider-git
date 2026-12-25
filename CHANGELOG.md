@@ -1,13 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 - 2026-12-25
+
+### Added
+
+- `git status` and `git status --short` (`-s`, `--porcelain`) say which files of a checkout were edited, deleted, staged or never tracked, as native git does, under the `git.read` grant. `.gitignore` isn't read.
+- `git diff --check BASE HEAD` prints whitespace errors and conflict markers in the added lines, and exits 2 when there are any.
+- A leading `/` in `-C` and `--git-dir` names the workspace root, for every command. Before, it was refused.
+
+## 0.4.0 - 2026-12-25
+
+- perf: a clone or fetch inflates and hashes each whole object once (#19)
+- Release from main, without a pull request (#20)
 
 ### Added
 
 - `git log`, with or without `-- PATH`, says on stderr when it reaches the end of a shallow clone, with the `git fetch --deepen` command that brings older history. Stdout and the exit status are unchanged.
-- `git status` and `git status --short` (`-s`, `--porcelain`) say which files of a checkout were edited, deleted, staged or never tracked, as native git does, under the `git.read` grant. `.gitignore` isn't read.
-- `git diff --check BASE HEAD` prints whitespace errors and conflict markers in the added lines, and exits 2 when there are any.
-- A leading `/` in `-C` and `--git-dir` names the workspace root, for every command. Before, it was refused.
 
 ## 0.3.0 - 2026-12-25
 
