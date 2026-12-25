@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 - 2026-12-25
+
+- perf: a clone or fetch inflates and hashes each whole object once (#19)
+- Release from main, without a pull request (#20)
 
 ### Added
 
