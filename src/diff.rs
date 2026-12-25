@@ -6,6 +6,7 @@ use gix_hash::ObjectId;
 use gix_imara_diff::{Algorithm, Diff, Hunk, InternedInput, sources::byte_lines};
 use gix_object::Kind;
 
+use crate::check;
 use crate::error::GitError;
 use crate::format::is_space;
 use crate::odb::Odb;
@@ -49,7 +50,7 @@ pub(crate) enum Renames {
 
 impl Renames {
     /// A read limit met while renames are looked for names the way around it.
-    fn noted<T>(self, read: Result<T, GitError>) -> Result<T, GitError> {
+    pub(crate) fn noted<T>(self, read: Result<T, GitError>) -> Result<T, GitError> {
         match self {
             Self::Skip => read,
             Self::Find => read.map_err(|error| {
@@ -70,6 +71,8 @@ pub(crate) struct Options {
     pub(crate) stat: bool,
     /// Asked for by name. Without it the patch still prints when nothing else was asked for.
     pub(crate) patch: bool,
+    /// Look for whitespace errors and conflict markers, and print only those.
+    check: bool,
     context: u32,
     full_index: bool,
 }
@@ -84,6 +87,7 @@ impl Options {
             numstat: false,
             stat: false,
             patch: false,
+            check: false,
             context: 3,
             full_index: false,
         }
@@ -152,7 +156,17 @@ impl Pathspec {
             })
     }
 
-    fn dir(&self, path: &[u8]) -> bool {
+    /// Whether everything under the directory `path` is selected.
+    pub(crate) fn whole(&self, path: &[u8]) -> bool {
+        self.everything()
+            || self
+                .items
+                .iter()
+                .any(|(item, _)| path == item.as_slice() || Self::under(path, item))
+    }
+
+    /// Whether anything under the directory `path` can be selected.
+    pub(crate) fn dir(&self, path: &[u8]) -> bool {
         self.everything()
             || self.items.iter().any(|(item, _)| {
                 path == item.as_slice() || Self::under(path, item) || Self::under(item, path)
@@ -292,6 +306,7 @@ pub(crate) fn diff<P: Pool>(
             "--name-status" => options.name_status = true,
             "--numstat" => options.numstat = true,
             "--stat" => options.stat = true,
+            "--check" => options.check = true,
             "-p" | "-u" | "--patch" => options.patch = true,
             "--full-index" => options.full_index = true,
             "--no-renames" => options.renames = Renames::Skip,
@@ -306,7 +321,7 @@ pub(crate) fn diff<P: Pool>(
             )),
             _ => refuse_once(refuse(
                 arg,
-                "; it takes --stat, --numstat, --name-only, --name-status, -p, -U<n>, --full-index, --no-renames and the no-op --no-ext-diff, --no-textconv and --no-color",
+                "; it takes --stat, --numstat, --name-only, --name-status, --check, -p, -U<n>, --full-index, --no-renames and the no-op --no-ext-diff, --no-textconv and --no-color",
             )),
         }
     }
@@ -349,7 +364,8 @@ pub(crate) fn diff<P: Pool>(
     if let Some(error) = refused {
         return Err(error);
     }
-    if options.name_only && options.name_status {
+    let alone = [options.name_only, options.name_status, options.check];
+    if alone.into_iter().filter(|&asked| asked).count() > 1 {
         return Err(GitError::fatal(
             "options '--name-only', '--name-status', '--check', and '-s' cannot be used together",
         ));
@@ -357,7 +373,9 @@ pub(crate) fn diff<P: Pool>(
     let (old, new) = match (negative.as_slice(), positive.as_slice()) {
         ([old], [new]) | ([], [old, new]) => (*old, *new),
         ([], [] | [_]) => {
-            return Err(GitError::fatal("this operation must be run in a work tree"));
+            return Err(GitError::fatal(
+                "this operation must be run in a work tree; this provider's diff compares two revisions, BASE HEAD. For the files changed in a checkout, use git status",
+            ));
         }
         _ => {
             return Err(refuse(
@@ -378,6 +396,9 @@ pub(crate) fn diff<P: Pool>(
     )?;
     if changes.is_empty() {
         return Ok(());
+    }
+    if options.check {
+        return check::check(odb, &changes, options.renames, out);
     }
     print(odb, &changes, &options, out)
 }
@@ -622,7 +643,10 @@ fn walk<P: Pool>(
     Ok(())
 }
 
-fn content<P: Pool>(odb: &mut Odb<'_, P>, side: Option<Side>) -> Result<Rc<Vec<u8>>, GitError> {
+pub(crate) fn content<P: Pool>(
+    odb: &mut Odb<'_, P>,
+    side: Option<Side>,
+) -> Result<Rc<Vec<u8>>, GitError> {
     match side {
         None => Ok(Rc::new(Vec::new())),
         Some(side) if side.mode & MODE_TYPE == MODE_GITLINK => Ok(Rc::new(
@@ -705,6 +729,15 @@ fn needs_quote(name: &[u8]) -> bool {
 /// `name` as git's C-style quoting writes it in diff headers and porcelain status.
 pub(crate) fn quote(name: &[u8]) -> Vec<u8> {
     quote_two(b"", name)
+}
+
+/// As [`quote`], and in quotes too for a space, as `git status --short` writes it.
+pub(crate) fn quote_spaced(name: &[u8]) -> Vec<u8> {
+    if name.contains(&b' ') && !needs_quote(name) {
+        [b"\"", name, b"\""].concat()
+    } else {
+        quote(name)
+    }
 }
 
 fn quote_two(prefix: &[u8], name: &[u8]) -> Vec<u8> {

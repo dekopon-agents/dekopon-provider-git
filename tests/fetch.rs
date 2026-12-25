@@ -14,7 +14,9 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use dekopon_broker_host::asset::AssetInputs;
-use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry, HttpInvocation, Streams};
+use dekopon_broker_host::{
+    BrokerHostError, BrokerHostLimits, BrokerProviderRegistry, HttpInvocation, Streams,
+};
 use dekopon_capability::broker::AuthorizationGate;
 use dekopon_capability::{
     ExecutionConstraints, ProposedInvocation, StorageAccess, StorageConstraints, StorageInterface,
@@ -1214,8 +1216,8 @@ fn log_names_the_command_that_brings_what_a_shallow_clone_left_out() {
     }
 }
 
-/// Runs `git.read` in the built component on `pool`: its stdout, and its stderr on success.
-fn component_read(pool: &Dir, input: serde_json::Value) -> (Vec<u8>, String) {
+/// Runs `git.read` in the built component on `pool`: its stdout, stderr and exit status.
+fn component_read(pool: &Dir, input: serde_json::Value) -> (Vec<u8>, String, u8) {
     let component = std::env::var_os("DEKOPON_PROVIDER_COMPONENT")
         .expect("DEKOPON_PROVIDER_COMPONENT must point at a freshly built component");
     let host = pool.host();
@@ -1280,9 +1282,15 @@ fn component_read(pool: &Dir, input: serde_json::Value) -> (Vec<u8>, String) {
             assets,
         )
         .await
-        .expect("the call succeeds")
     });
-    (reader.join().unwrap(), output.stderr)
+    let (stderr, status) = match output {
+        Ok(output) => (output.stderr, 0),
+        Err(failure) => match *failure.error {
+            BrokerHostError::ProviderFailure { stderr, status, .. } => (stderr, status),
+            other => panic!("{other}"),
+        },
+    };
+    (reader.join().unwrap(), stderr, status)
 }
 
 #[test]
@@ -1316,7 +1324,7 @@ fn the_component_writes_the_line_to_stderr_and_succeeds() {
         };
         assert_eq!(
             component_read(&Dir::new(&root), input),
-            (stdout.to_vec(), stderr)
+            (stdout.to_vec(), stderr, 0)
         );
     }
 }
@@ -3200,7 +3208,7 @@ fn paths_and_origins_outside_their_bounds_are_refused() {
         FetchCommand::Fetch,
         &[&fx.head],
     ));
-    assert!(message.contains("no '..'"), "{message}");
+    assert!(message.contains("'..' is not allowed"), "{message}");
     let (_, message) = failed(&run(
         &pool,
         &fx,
@@ -3965,4 +3973,418 @@ fn a_restore_of_a_directory_writes_only_what_was_edited() {
         assert_eq!(queued(&log), BTreeSet::from(wrote));
         assert_eq!(state(&app), clean);
     }
+}
+
+/// `status` in `pool_dir/dir` prints what native git prints in a copy of the pool, and exits as
+/// it does. The copy is native git's to write its index in.
+#[track_caller]
+fn same_status(pool_dir: &Path, dir: &str, args: &[&str]) -> String {
+    let theirs = pool_dir.with_extension("status");
+    let _ = std::fs::remove_dir_all(&theirs);
+    std::fs::create_dir_all(&theirs).unwrap();
+    for (path, bytes) in pool_entries(pool_dir) {
+        match bytes {
+            Some(bytes) => write(&theirs.join(path), &bytes),
+            None => std::fs::create_dir_all(theirs.join(path)).unwrap(),
+        }
+    }
+    let words = [&["status"], args].concat();
+    let (stdout, stderr, status) = native(&theirs.join(dir), &words);
+    // Granted read-only, so a write would fail the call.
+    let got = git(&dekopon_git_provider::Dir::new(pool_dir), Some(dir), &words);
+    let said = got.error.as_ref().map_or(0, |error| error.status());
+    assert_eq!(
+        (
+            i32::from(said),
+            String::from_utf8_lossy(&got.stdout).into_owned()
+        ),
+        (status, String::from_utf8_lossy(&stdout).into_owned()),
+        "{dir}: {words:?}: {:?}, native {}",
+        got.error,
+        String::from_utf8_lossy(&stderr)
+    );
+    String::from_utf8(got.stdout).unwrap()
+}
+
+/// Checkouts of every kind the provider makes, each with whether its `HEAD` is on a branch.
+fn checkouts(fx: &Fixture) -> (PathBuf, Vec<(&'static str, bool)>) {
+    let pool_dir = fx.dir("pool");
+    let pool = Dir::new(&pool_dir);
+    let run = |dir: Option<&str>, command, args: &[&str]| {
+        succeeded(&run(&pool, fx, dir, command, args));
+    };
+    run(None, FetchCommand::Clone, &["acme/app", "branch"]);
+    let tagged = ["--branch", "v1", "acme/app", "tag"];
+    run(None, FetchCommand::Clone, &tagged);
+    run(None, FetchCommand::Clone, &["acme/app", "commit"]);
+    let fetch = ["origin", &fx.head];
+    run(Some("commit"), FetchCommand::Fetch, &fetch);
+    run(Some("commit"), FetchCommand::Checkout, &[&fx.head]);
+    run(
+        None,
+        FetchCommand::Clone,
+        &["--bare", "acme/app", "app.git"],
+    );
+    let add = |path| ["add", path, "main"];
+    run(Some("app.git"), FetchCommand::Worktree, &add("../tree"));
+    run(Some("app.git"), FetchCommand::Worktree, &add("../on-main"));
+    run(Some("on-main"), FetchCommand::Checkout, &["main"]);
+    let kinds = vec![
+        ("branch", true),
+        ("tag", false),
+        ("commit", false),
+        ("tree", false),
+        ("on-main", true),
+    ];
+    (pool_dir, kinds)
+}
+
+#[test]
+fn status_says_what_native_git_says_of_every_kind_of_checkout() {
+    let fx = named_fixture();
+    let (pool_dir, kinds) = checkouts(&fx);
+    for (dir, on_branch) in kinds {
+        let at = pool_dir.join(dir);
+        let same = |args: &[&str]| same_status(&pool_dir, dir, args);
+        let both = |lines: &str| {
+            let long = same(&[]);
+            for flag in ["--short", "-s", "--porcelain", "--porcelain=v1"] {
+                assert_eq!(same(&[flag]), lines, "{dir}");
+            }
+            long
+        };
+        let first = if on_branch {
+            "On branch main\n"
+        } else {
+            "Not currently on any branch.\n"
+        };
+        assert_eq!(
+            both(""),
+            format!("{first}nothing to commit, working tree clean\n")
+        );
+        write(&at.join("mine.txt"), b"mine\n");
+        write(&at.join("new/deep/file.txt"), b"mine\n");
+        std::fs::create_dir_all(at.join("empty/still")).unwrap();
+        both("?? mine.txt\n?? new/\n");
+        // One edit of another size, one of the same size, and one that empties the file.
+        write(&at.join("README.md"), b"edited, and longer\n");
+        write(&at.join("scripts/run.sh"), b"#!/bin/sh\necho RUN\n");
+        write(&at.join("link"), b"");
+        both(" M README.md\n M link\n M scripts/run.sh\n?? mine.txt\n?? new/\n");
+        std::fs::remove_file(at.join("data/bin")).unwrap();
+        std::fs::remove_dir_all(at.join("src/lib")).unwrap();
+        ok(&at, &["add", "README.md", "mine.txt"]);
+        ok(&at, &["rm", "-q", "--cached", "data/big.txt"]);
+        write(&at.join("README.md"), b"edited again\n");
+        let long = both(
+            "MM README.md\nD  data/big.txt\n D data/bin\n M link\nA  mine.txt\n M scripts/run.sh\n D src/lib/deep/mod.rs\n?? data/big.txt\n?? new/\n",
+        );
+        for line in [
+            "Changes to be committed:",
+            "\tnew file:   mine.txt",
+            "\tdeleted:    src/lib/deep/mod.rs",
+            "git add/rm <file>",
+            "Untracked files:",
+        ] {
+            assert!(long.contains(line), "{line}: {long}");
+        }
+    }
+}
+
+/// What isn't an ordinary edit: names git quotes, files and directories in each other's place,
+/// submodules, repositories inside the checkout, and an index that never saw a checkout.
+#[test]
+fn status_of_the_odd_cases_matches_native_git() {
+    let fx = fixture();
+    let pool_dir = fx.dir("pool");
+    let pool = Dir::new(&pool_dir);
+    let clone = |args: &[&str]| succeeded(&run(&pool, &fx, None, FetchCommand::Clone, args));
+    clone(&["acme/app", "app"]);
+    let at = pool_dir.join("app");
+    let same = |args: &[&str]| same_status(&pool_dir, "app", args);
+    let both = |args: &[&str]| {
+        same(args);
+        same(&[&["--short"], args].concat())
+    };
+    for name in ["a b", "caf\u{e9}", "quote\"d", "tab\tname", "a b\u{e9}"] {
+        write(&at.join(name), b"x\n");
+        write(&at.join(format!("staged {name}")), b"x\n");
+        ok(&at, &["add", &format!("staged {name}")]);
+        write(&at.join(format!("{name} dir/x")), b"x\n");
+    }
+    let lines = both(&[]);
+    for line in ["?? \"a b\"\n", "?? \"a b dir/\"\n", "A  \"staged a b\"\n"] {
+        assert!(lines.contains(line), "{line}: {lines}");
+    }
+    ok(&at, &["reset", "-q", "--hard"]);
+    ok(&at, &["clean", "-qfd"]);
+
+    // A directory where a file was, and a file where a directory was.
+    std::fs::remove_file(at.join("gone.txt")).unwrap();
+    write(&at.join("gone.txt/inner"), b"x\n");
+    std::fs::remove_dir_all(at.join("gone")).unwrap();
+    write(&at.join("gone"), b"x\n");
+    // Submodules: one absent, one with work in it, one with a file in its place.
+    let commit = fx.base.as_str();
+    for path in ["sub/absent", "sub/work", "sub/file"] {
+        let entry = format!("160000,{commit},{path}");
+        ok(&at, &["update-index", "--add", "--cacheinfo", &entry]);
+    }
+    write(&at.join("sub/work/mine"), b"x\n");
+    write(&at.join("sub/file"), b"x\n");
+    // Staged with no change to the file: another mode, another type, a size of zero.
+    ok(&at, &["update-index", "--chmod=+x", "src/main.rs"]);
+    let blob = ok(&at, &["rev-parse", "HEAD:README.md"]);
+    for entry in [
+        format!("120000,{blob},README.md"),
+        format!("100644,{blob},copy.md"),
+    ] {
+        ok(&at, &["update-index", "--add", "--cacheinfo", &entry]);
+    }
+    std::fs::copy(at.join("README.md"), at.join("copy.md")).unwrap();
+    // Other repositories: clones, a working tree, and a directory that only looks like one.
+    clone(&["acme/app", "app/nested/clone"]);
+    clone(&["--bare", "acme/app", "app/bare.git"]);
+    let add = ["add", "wt", "HEAD"];
+    succeeded(&run(&pool, &fx, Some("app"), FetchCommand::Worktree, &add));
+    std::fs::create_dir_all(at.join("hollow/.git")).unwrap();
+    let lines = both(&[]);
+    for line in [
+        " D gone.txt\n",
+        " D gone/only.txt\n",
+        "?? gone\n",
+        "AD sub/absent\n",
+        "A  sub/work\n",
+        "AT sub/file\n",
+        "T  README.md\n",
+        "M  src/main.rs\n",
+        "A  copy.md\n",
+        "?? nested/\n",
+        "?? bare.git/\n",
+        "?? wt/\n",
+    ] {
+        assert!(lines.contains(line), "{line}: {lines}");
+    }
+    assert!(
+        !lines.contains("hollow") && !lines.contains("inner"),
+        "{lines}"
+    );
+    write(&at.join("new/deep/er/file"), b"x\n");
+    write(&at.join("new/other"), b"x\n");
+    for paths in [
+        &["README.md"][..],
+        &["src"],
+        &["src/"],
+        &["./src/../data/", "copy.md"],
+        &["--", "."],
+        &["--", "never"],
+        &["--", "README.md/"],
+        &["--", "new"],
+        &["--", "new/"],
+        &["--", "new/deep"],
+        &["--", "new/deep/er/file", "gone"],
+        &["--", "new/deep/never"],
+        &["--", "gone.txt"],
+        &["--", "gone.txt/inner"],
+        &["--", "sub"],
+        &["--", "sub/work/mine"],
+        &["--", "nested/clone"],
+        &["--", "nested/clone/README.md"],
+        &["--", "bare.git/HEAD"],
+        &["--", ""],
+        &["--", "/etc"],
+        &["--", "../x"],
+    ] {
+        both(paths);
+    }
+    // `--no-checkout` leaves no index: every file is staged as deleted, as native git has it.
+    let add = ["add", "--no-checkout", "../later", "HEAD"];
+    succeeded(&run(&pool, &fx, Some("app"), FetchCommand::Worktree, &add));
+    same_status(&pool_dir, "later", &[]);
+    let lines = same_status(&pool_dir, "later", &["--short"]);
+    assert!(lines.contains("D  README.md\n"), "{lines}");
+    // A branch with no commit yet.
+    ok(&pool_dir, &["init", "-q", "-b", "main", "unborn"]);
+    for files in [&[][..], &["untracked"], &["staged"]] {
+        for file in files {
+            write(&pool_dir.join("unborn").join(file), b"x\n");
+            if *file == "staged" {
+                ok(&pool_dir.join("unborn"), &["add", file]);
+            }
+        }
+        same_status(&pool_dir, "unborn", &[]);
+        same_status(&pool_dir, "unborn", &["-s"]);
+    }
+}
+
+#[test]
+fn status_refuses_a_bare_repository_and_names_what_it_takes() {
+    let fx = fixture();
+    let pool_dir = fx.dir("pool");
+    let pool = Dir::new(&pool_dir);
+    for args in [&["--bare", "acme/app", "app.git"][..], &["acme/app", "app"]] {
+        succeeded(&run(&pool, &fx, None, FetchCommand::Clone, args));
+    }
+    let status = |dir: &str, args: &[&str]| {
+        let words = [&["status"], args].concat();
+        let got = git(
+            &dekopon_git_provider::Dir::new(&pool_dir),
+            Some(dir),
+            &words,
+        );
+        assert!(got.stdout.is_empty());
+        let error = got.error.expect("refused");
+        (i32::from(error.status()), format!("{error}\n"))
+    };
+    for dir in ["app.git", "app/.git"] {
+        for args in [&[][..], &["--short"], &["--bogus"]] {
+            let (_, stderr, code) = native(&pool_dir.join(dir), &[&["status"], args].concat());
+            let native = (code, String::from_utf8(stderr).unwrap());
+            assert_eq!(status(dir, args), native, "{dir}: {args:?}");
+            assert_eq!(
+                native.1,
+                "fatal: this operation must be run in a work tree\n"
+            );
+        }
+    }
+    for option in ["-b", "-sb", "-uall", "-z", "--ignored", "--porcelain=v2"] {
+        assert_eq!(
+            status("app", &[option]),
+            (
+                129,
+                format!(
+                    "error: git status: '{option}' is not supported by this provider; it takes --short, -s or --porcelain, and paths, as in git status --short -- src/\n"
+                )
+            )
+        );
+    }
+    let (code, message) = status("app", &["--", "*.rs"]);
+    assert_eq!(code, 129);
+    assert!(message.contains("git status: glob"), "{message}");
+}
+
+/// A checkout past `git.read`'s own 16 MiB and 4,096 calls is read whole. One file past what a
+/// call may read is refused before any of it is read, and the refusal's way out works.
+#[test]
+fn status_reads_a_large_checkout_and_names_a_part_of_one_too_large() {
+    let tmp = TempDir::new("large");
+    let app = tmp.0.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    ok(&app, &["init", "-q", "-b", "main"]);
+    for n in 0..1_500 {
+        let text = format!("// file {n}\n").repeat(1_000);
+        write(
+            &app.join(format!("src/d{}/f{n}.rs", n % 20)),
+            text.as_bytes(),
+        );
+    }
+    commit_all(&app, "many", 1_700_000_000);
+    ok(&app, &["repack", "-adq"]);
+    write(&app.join("src/d7/f47.rs"), b"edited\n");
+    let pool = dekopon_git_provider::Dir::new(&tmp.0);
+    let status = |args: &[&str]| git(&pool, Some("app"), &[&["status", "-s"], args].concat());
+    let got = status(&[]);
+    assert!(got.error.is_none(), "{:?}", got.error);
+    assert_eq!(got.stdout, b" M src/d7/f47.rs\n");
+    println!("{:?}", got.stats);
+    assert!(got.stats.read_bytes > dekopon_git_provider::READ_LIMIT);
+    assert!(got.stats.calls > dekopon_git_provider::CALL_LIMIT);
+    let part = status(&["--", "src/d7"]);
+    assert_eq!(part.stdout, b" M src/d7/f47.rs\n");
+    assert!(part.stats.calls < got.stats.calls / 10);
+
+    let size = 262_144_001;
+    let huge = std::fs::File::create(app.join("huge")).unwrap();
+    huge.set_len(size).unwrap();
+    // The index entry's size is right, so only the bytes could tell whether it was edited.
+    let blob = ok(&app, &["rev-parse", "HEAD:src/d0/f0.rs"]);
+    let entry = format!("100644,{blob},huge");
+    ok(&app, &["update-index", "--add", "--cacheinfo", &entry]);
+    let index = app.join(".git/index");
+    let mut bytes = std::fs::read(&index).unwrap();
+    let name = bytes.windows(5).position(|at| at == b"huge\0").unwrap();
+    bytes[name - 26..name - 22].copy_from_slice(&u32::try_from(size).unwrap().to_be_bytes());
+    std::fs::write(&index, bytes).unwrap();
+    let got = status(&["--", "huge"]);
+    let error = got.error.expect("past the limit");
+    assert_eq!(error.status(), 128);
+    assert!(!error.keeps_output());
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "fatal: reading {size} bytes of 'app/huge' would take this git call past the 250 MiB (262144000 bytes) one invocation may read from the workspace ({} read so far); for part of a checkout, use git status -- PATH",
+            got.stats.read_bytes
+        )
+    );
+    assert_eq!(status(&["--", "src/d7"]).stdout, b" M src/d7/f47.rs\n");
+}
+
+/// `-C /repo` is `-C repo`, for a read and for a fetch, typed as `git.read` and `git.fetch` take
+/// it. The command line's own half is in `tests/broker.rs`.
+#[test]
+fn a_leading_slash_reads_and_fetches_the_same_repository() {
+    let fx = fixture();
+    let clone = |name: &str| {
+        let pool_dir = fx.dir(name);
+        let args = ["acme/app", "app"];
+        let pool = Dir::new(&pool_dir);
+        succeeded(&run(&pool, &fx, None, FetchCommand::Clone, &args));
+        write(&pool_dir.join("app/README.md"), b"edited\n");
+        pool_dir
+    };
+    let (plain, rooted) = (clone("plain"), clone("rooted"));
+    let fetch = |pool_dir: &Path, dir| {
+        let args = ["origin", &fx.head];
+        let pool = Dir::new(pool_dir);
+        succeeded(&run(&pool, &fx, Some(dir), FetchCommand::Fetch, &args))
+    };
+    assert_eq!(fetch(&rooted, "/app"), fetch(&plain, "app"));
+    let after = refs(&rooted.join("app"));
+    assert!(after.contains(&fx.head), "{after}");
+    assert_eq!(after, refs(&plain.join("app")));
+    for args in [&["status"][..], &["log"], &["rev-parse", "HEAD"]] {
+        let [plain, rooted] = [(&plain, "app"), (&rooted, "/app")]
+            .map(|(pool_dir, dir)| git(&Dir::new(pool_dir), Some(dir), args));
+        assert!(plain.error.is_none() && rooted.error.is_none(), "{args:?}");
+        assert!(!plain.stdout.is_empty());
+        assert_eq!(plain.stdout, rooted.stdout, "{args:?}");
+    }
+}
+
+/// Through the built component, under a read-only grant and the host's default fuel and memory:
+/// `status` of a tree with a file larger than the memory the guest may have,
+/// and `diff --check`, which fails and still prints what it found.
+#[test]
+fn the_component_prints_status_and_what_check_finds() {
+    let tmp = TempDir::new("component");
+    let app = tmp.0.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    ok(&app, &["init", "-q", "-b", "main"]);
+    for n in 0..300 {
+        let text = format!("// file {n}\n").repeat(1_400);
+        write(&app.join(format!("src/f{n}.rs")), text.as_bytes());
+    }
+    write(&app.join("large"), &b"0123456789abcde\n".repeat(9 << 19));
+    commit_all(&app, "many", 1_700_000_000);
+    write(&app.join("src/f7.rs"), b"fine\nnot \n");
+    ok(&app, &["add", "src/f7.rs"]);
+    write(&app.join("src/f8.rs"), b"edited\n");
+    let read = |command: &str, args: &[&str]| {
+        let input = serde_json::json!({"repository": "/app", "command": command, "args": args});
+        component_read(&Dir::new(&tmp.0), input)
+    };
+    assert_eq!(
+        read("status", &["--short"]),
+        (b"M  src/f7.rs\n M src/f8.rs\n".to_vec(), String::new(), 0)
+    );
+    commit_all(&app, "blank", 1_700_000_001);
+    assert_eq!(
+        read("diff", &["--check", "HEAD~1", "HEAD"]),
+        (
+            b"src/f7.rs:2: trailing whitespace.\n+not \n".to_vec(),
+            "git diff --check: the added lines have whitespace errors or conflict markers\n"
+                .to_owned(),
+            2
+        )
+    );
 }

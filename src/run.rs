@@ -45,7 +45,7 @@ const NEEDED_ONE: &str = "Needed a single revision";
 pub(crate) const SHORTHAND: &str =
     "; REV^@, REV^! and REV^-N are not expanded. Name the revisions, as BASE HEAD or BASE..HEAD";
 
-fn refuse(command: &str, arg: &str, hint: &str) -> GitError {
+pub(crate) fn refuse(command: &str, arg: &str, hint: &str) -> GitError {
     GitError::unsupported(format!(
         "error: git {command}: '{arg}' is not supported by this provider{hint}"
     ))

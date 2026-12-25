@@ -16,7 +16,8 @@ const WRITE_CALL_BYTES: usize = 1024 * 1024;
 const LIST_ENTRIES: u32 = 1_024;
 
 /// What one invocation may spend on the workspace. `git.read` keeps the broker's defaults;
-/// `git.fetch` takes the pool-sized caps the owner set for clones (D2).
+/// `git.fetch` takes the pool-sized caps the owner set for clones (D2), and `status` reads as
+/// much as a checkout wrote.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
     pub read_bytes: u64,
@@ -300,7 +301,6 @@ impl<'a, P: Pool> Io<'a, P> {
         Ok(Some(Opened { file, size }))
     }
 
-    // The budget is checked before the host call so the refusal names the limit instead of the host failing the invocation.
     pub(crate) fn read(
         &self,
         file: &P::File,
@@ -308,6 +308,52 @@ impl<'a, P: Pool> Io<'a, P> {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, GitError> {
+        self.affords(rel, len)?;
+        let mut out = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+        self.read_each(file, rel, offset, len, &mut |chunk| {
+            out.extend_from_slice(chunk);
+        })?;
+        Ok(out)
+    }
+
+    /// Hands the bytes to `each` a chunk at a time, for a file the guest need not hold whole.
+    pub(crate) fn read_each(
+        &self,
+        file: &P::File,
+        rel: &str,
+        offset: u64,
+        len: u64,
+        each: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), GitError> {
+        self.affords(rel, len)?;
+        let mut done = 0;
+        while done < len {
+            let path = self.path(rel);
+            self.call(&path)?;
+            let want = (len - done).min(READ_CALL_BYTES);
+            let chunk = self
+                .pool
+                .read_at(file, offset + done, u32::try_from(want).unwrap_or(u32::MAX))
+                .map_err(|error| Self::failed(&path, &error))?;
+            let mut stats = self.stats.get();
+            stats.read_bytes += chunk.len() as u64;
+            stats.reads += 1;
+            self.stats.set(stats);
+            if chunk.is_empty() {
+                return Err(GitError::fatal(format!(
+                    "'{path}' ended at {} bytes, before {} were read",
+                    offset + done,
+                    offset + len
+                )));
+            }
+            each(&chunk);
+            done += chunk.len() as u64;
+        }
+        Ok(())
+    }
+
+    // The budget is checked before the host call so the refusal names the limit instead of the host failing the invocation.
+    fn affords(&self, rel: &str, len: u64) -> Result<(), GitError> {
         let used = self.stats.get().read_bytes;
         if used.saturating_add(len) > self.limits.read_bytes {
             return Err(GitError::limit(format!(
@@ -317,34 +363,7 @@ impl<'a, P: Pool> Io<'a, P> {
                 self.limits.hint
             )));
         }
-        let mut out = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
-        while (out.len() as u64) < len {
-            let path = self.path(rel);
-            self.call(&path)?;
-            let want = (len - out.len() as u64).min(READ_CALL_BYTES);
-            let chunk = self
-                .pool
-                .read_at(
-                    file,
-                    offset + out.len() as u64,
-                    u32::try_from(want).unwrap_or(u32::MAX),
-                )
-                .map_err(|error| Self::failed(&path, &error))?;
-            let mut stats = self.stats.get();
-            stats.read_bytes += chunk.len() as u64;
-            stats.reads += 1;
-            self.stats.set(stats);
-            if chunk.is_empty() {
-                return Err(GitError::fatal(format!(
-                    "'{path}' ended at {} bytes, before {} were read",
-                    offset + out.len() as u64,
-                    offset + len
-                )));
-            }
-            out.extend_from_slice(&chunk);
-        }
-        out.truncate(usize::try_from(len).unwrap_or(usize::MAX));
-        Ok(out)
+        Ok(())
     }
 
     pub(crate) fn read_file(&self, rel: &str) -> Result<Option<Vec<u8>>, GitError> {

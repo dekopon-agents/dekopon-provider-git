@@ -85,18 +85,63 @@ fn read_commands_keep_every_argument_and_the_double_dash() {
 #[test]
 fn every_repository_selector_is_checked_before_joining() {
     for words in [
-        &["-C", "/repos/app.git", "log"][..],
-        &["-C", "repos", "-C", "/app.git", "log"],
-        &["-C", "repos", "--git-dir", "/app.git", "log"],
-        &["--git-dir", "/app.git", "log"],
-        &["-C", "repos/../app.git", "log"],
+        &["-C", "repos/../app.git", "log"][..],
+        &["-C", "/repos/../app.git", "log"],
+        &["-C", "/..", "log"],
         &["-C", "repos", "--git-dir", "..", "log"],
         &["-C", "..", "-C", "repos", "log"],
+        &["-C", "..", "-C", "/repos", "log"],
+        &["-C", "../x", "status"],
+        &["-C", "../x", "fetch", "origin", "main"],
     ] {
-        assert!(
-            usage(words).contains("no leading '/' and no '..'"),
-            "{words:?}"
-        );
+        assert!(usage(words).contains("with no '..'"), "{words:?}");
+    }
+}
+
+/// A leading `/` is the workspace root in every selector, and starts again from there, as an
+/// absolute path does in native git.
+#[test]
+fn a_leading_slash_names_the_workspace_root_for_every_command() {
+    for (selectors, repository) in [
+        (&["-C", "/repo"][..], Some("repo")),
+        (&["-C", "//repos/./app/"], Some("repos/app")),
+        (&["-C", "a", "-C", "/b"], Some("b")),
+        (&["-C", "/a", "-C", "b"], Some("a/b")),
+        (&["-C", "/"], None),
+        (&["-C", "/", "-C", "a"], Some("a")),
+        (&["-C", "a", "-C", "/"], None),
+        (&["-C", "."], None),
+    ] {
+        for (word, capability) in [
+            ("rev-parse", "git.read"),
+            ("log", "git.read"),
+            ("show", "git.read"),
+            ("diff", "git.read"),
+            ("status", "git.read"),
+            ("clone", "git.fetch"),
+            ("fetch", "git.fetch"),
+            ("checkout", "git.fetch"),
+            ("worktree", "git.fetch"),
+        ] {
+            let words = [selectors, &[word]].concat();
+            let mut input = json!({"command": word, "args": []});
+            if let Some(repository) = repository {
+                input["repository"] = json!(repository);
+            }
+            assert_eq!(
+                proposed(&words),
+                (capability.to_owned(), input),
+                "{words:?}"
+            );
+        }
+    }
+    for (selectors, repository) in [
+        (&["--git-dir", "/app.git"][..], "app.git"),
+        (&["-C", "repos", "--git-dir", "/app.git"], "app.git"),
+        (&["-C", "/repos", "--git-dir", "app.git"], "repos/app.git"),
+    ] {
+        let words = [selectors, &["log"]].concat();
+        assert_eq!(proposed(&words).1["repository"], repository, "{words:?}");
     }
 }
 
@@ -160,9 +205,8 @@ fn clone_fetch_checkout_and_worktree_add_go_to_git_fetch() {
         json!({"repository": "repos/dekopon.git", "command": "worktree", "args": ["add", "--no-checkout", "../base", "BASE"]})
     );
     assert!(usage(&["--git-dir", "x.git", "fetch", "origin", "main"]).contains("--git-dir"));
-    assert!(
-        usage(&["-C", "../x", "fetch", "origin", "main"]).contains("no leading '/' and no '..'")
-    );
+    // Native git would take the workspace root for the working tree.
+    assert!(usage(&["--git-dir", "x/.git", "status"]).contains("point -C at"));
 }
 
 #[test]
@@ -192,7 +236,7 @@ fn hash_object_stdin_is_its_own_capability() {
 
 #[test]
 fn other_git_commands_are_refused_by_name() {
-    for command in ["push", "commit", "status", "blame", "pull", "switch"] {
+    for command in ["push", "commit", "add", "blame", "pull", "switch"] {
         assert!(
             usage(&[command]).contains(&format!("'{command}'")),
             "{command}"
@@ -215,6 +259,10 @@ fn other_git_commands_are_refused_by_name() {
             "--no-renames",
             "diff --stat BASE HEAD and show --stat COMMIT",
             "show -s",
+            "status [--short] [-- PATH...]",
+            "diff --check BASE HEAD",
+            "It doesn't read .gitignore",
+            "A leading / is the workspace root",
             "log --decorate",
             "checkout -- FILE",
             "worktree add",

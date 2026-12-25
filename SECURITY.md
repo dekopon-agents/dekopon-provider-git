@@ -11,10 +11,11 @@ Every published version is immutable; a fix is released as a new version.
 `git.read` reads the conversation's workspace pool through `dekopon:storage/workspace` only
 (`open`, `stat`, `list`, `read-at`) and calls nothing that writes. The pool is the one the broker
 prepared from the attested conversation; nothing in the proposal names it. The proposal names a
-repository directory and git arguments. The provider refuses a repository path with a leading `/`
-or a `..` component, and every path it opens is that directory joined to a path the provider built:
-`HEAD`, `packed-refs`, `shallow`, `objects/...`, or a ref name that passed git's ref-name rules (no
-`..`, no component starting with `.`). Symbolic refs are followed only to `refs/...`, five deep.
+repository directory and git arguments. The provider refuses a repository path with a `..`
+component and takes a leading `/` as the pool's root, and every path it opens is that directory
+joined to a path the provider built: `HEAD`, `packed-refs`, `shallow`, `index`, `objects/...`, or a
+ref name that passed git's ref-name rules (no `..`, no component starting with `.`). `status` also
+opens files of the checkout, each at a name the pool listed there. Symbolic refs are followed only to `refs/...`, five deep.
 An `objects/info/alternates` file is refused rather than followed. Pathspecs and `REV:PATH` paths
 are matched inside git trees and never opened as files.
 
@@ -26,14 +27,14 @@ Handwritten code performs no WASI filesystem, network, subprocess, environment, 
 operation, and contains no `unsafe`; the only `unsafe` is wit-bindgen's export glue. The component
 imports `dekopon:stdio/streams` and `dekopon:storage/workspace`, and `commandWords` is `["git"]`.
 
-`run-command` maps the `git` word to a proposal: `rev-parse`, `log`, `show` and `diff` to `git.read`,
-`hash-object --stdin` to `git.hash`. Every other git command, and `hash-object -w`, is a usage
+`run-command` maps the `git` word to a proposal: `rev-parse`, `log`, `show`, `diff` and `status` to
+`git.read`, `hash-object --stdin` to `git.hash`. Every other git command, and `hash-object -w`, is a usage
 error. A proposal is authorized by the broker exactly as a direct call.
 
 The security boundary is the validated component plus a correctly configured Dekopon host. The
 host enforces the proposal size, linear memory, fuel, deadline, the pool, read-only access and the
 per-invocation storage budgets. The provider counts its own reads and calls and refuses before the
-host's default 16 MiB and 4,096-call budgets, and bounds output to 8 MiB, one object to 8 MiB and
+host's default 16 MiB and 4,096-call budgets (`status` has the larger ones of `git.fetch`), and bounds output to 8 MiB, one object to 8 MiB and
 hashed stdin to 16 MiB, so an oversized request fails with exit 128 and a message instead of a host
 failure.
 

@@ -10,19 +10,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::diff::{self, Pathspec};
 use crate::error::GitError;
-use crate::index::{self, Entries, Tracked};
+use crate::index::{self, Entries, GITLINK, Tracked};
 use crate::layout::{self, Location};
 use crate::odb::{Odb, refname_ok};
 use crate::pack;
-use crate::pool::{FETCH_LIMITS, Io, Op, Opened, Pool, Stats, is_dir, join, limit_name};
+use crate::pool::{FETCH_LIMITS, Io, Op, Pool, Stats, is_dir, join, limit_name};
 use crate::remote::{Depth, Remote, Traffic, Transport, Want};
 use crate::repo;
 
 /// Names tried for a new worktree's entry before it gives up.
 const ENTRY_TRIES: u32 = 100;
-
-/// A tree entry's mode for a submodule's commit.
-const GITLINK: u32 = 0o160_000;
 
 /// The commands `git.fetch` runs.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
@@ -52,7 +49,7 @@ impl FetchCommand {
     description = "Clone or fetch a repository from the owner's git origin into the conversation's workspace, or check out a revision into a working tree there. Shallow (depth 1) unless told otherwise."
 )]
 pub struct FetchInput {
-    /// The directory git runs in, relative to the workspace root, as `git -C` takes it; the root when absent. No leading `/` and no `..`.
+    /// The directory git runs in, as `git -C` takes it; the workspace root when absent. A leading `/` is the workspace root, so `/repo` is `repo`. No `..`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 4096))]
     pub repository: Option<String>,
@@ -85,14 +82,7 @@ pub fn run<P: Pool, T: Transport>(
     base: &Base,
     input: &FetchInput,
 ) -> FetchOutcome {
-    let cwd = match input.repository.as_deref() {
-        None => Ok(String::new()),
-        Some(dir) => crate::input::repository_dir(dir).map_err(|_| {
-            GitError::fatal(format!(
-                "cannot change to '{dir}': paths are relative to the workspace root, with no leading '/' and no '..'"
-            ))
-        }),
-    };
+    let cwd = crate::input::directory(input.repository.as_deref());
     let io = Io::with_limits(pool, String::new(), FETCH_LIMITS);
     let mut ctx = Ctx {
         io,
@@ -1012,7 +1002,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 Some(was) if partial.is_some() && was.mode != GITLINK && now.mode != GITLINK => {
                     match self.io.open(&display(path))? {
                         Some(found)
-                            if listed && self.holds(odb, &display(path), &found, was)? =>
+                            if listed && was.is_in(odb, &self.io, &display(path), &found)? =>
                         {
                             true
                         }
@@ -1309,24 +1299,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         }
         batch.flush()?;
         Ok(written)
-    }
-
-    /// Whether the file found at `host` has the bytes of the blob its index entry `was` names.
-    /// They are read only when the size is the blob's, or the one the index gives it.
-    fn holds(
-        &self,
-        odb: &mut Odb<'_, P>,
-        host: &str,
-        found: &Opened<P::File>,
-        was: &Tracked,
-    ) -> Result<bool, GitError> {
-        // Native git can record another size than the blob's, zero for one, so a size that
-        // differs is checked against the object.
-        if u64::from(was.size) != found.size && odb.header(&was.id)? != Some(found.size) {
-            return Ok(false);
-        }
-        let bytes = self.io.read(&found.file, host, 0, found.size)?;
-        Ok(is_blob(&bytes, was.id))
     }
 
     /// Looks for what hides a tracked `path` the worktree no longer has: an ancestor that is not
