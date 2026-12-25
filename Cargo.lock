@@ -758,6 +758,7 @@ dependencies = [
  "crc32fast",
  "dekopon-broker-host",
  "dekopon-capability",
+ "dekopon-core",
  "dekopon-provider-sdk",
  "dekopon-provider-sdk-testkit",
  "dekopon-storage-host",
@@ -769,6 +770,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

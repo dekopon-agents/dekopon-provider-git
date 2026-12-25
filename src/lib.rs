@@ -95,6 +95,11 @@ impl Capability for Read {
         if keep && !outcome.stdout.is_empty() {
             let _ = out.write_all(&outcome.stdout);
         }
+        // The SDK writes stderr only for a call that fails.
+        #[cfg(target_arch = "wasm32")]
+        if let Some(notice) = &outcome.notice {
+            dekopon_provider_sdk::export_bindings::dekopon::stdio::streams::write_stderr(notice);
+        }
         outcome.error.map_or(Ok(()), Err)
     }
 }
@@ -160,6 +165,8 @@ mod export {
 
 pub struct Outcome {
     pub stdout: Vec<u8>,
+    /// What a call that succeeded says on stderr.
+    pub notice: Option<String>,
     pub error: Option<GitError>,
     pub stats: Stats,
 }
@@ -192,6 +199,7 @@ pub fn git<P: Pool>(pool: &P, repository: Option<&str>, argv: &[&str]) -> Outcom
 fn failed(error: GitError) -> Outcome {
     Outcome {
         stdout: Vec::new(),
+        notice: None,
         error: Some(error),
         stats: Stats::default(),
     }
@@ -223,17 +231,24 @@ pub fn read<P: Pool>(pool: &P, input: &ReadInput) -> Outcome {
         Err(error) => (Err(error), Stats::default()),
         Ok(mut odb) => {
             let result = match input.command {
-                ReadCommand::RevParse => run::rev_parse(&mut odb, &input.args, &mut out),
+                ReadCommand::RevParse => {
+                    run::rev_parse(&mut odb, &input.args, &mut out).map(|()| None)
+                }
                 ReadCommand::Log => run::log(&mut odb, &input.args, &mut out),
-                ReadCommand::Show => run::show(&mut odb, &input.args, &mut out),
-                ReadCommand::Diff => diff::diff(&mut odb, &input.args, &mut out),
+                ReadCommand::Show => run::show(&mut odb, &input.args, &mut out).map(|()| None),
+                ReadCommand::Diff => diff::diff(&mut odb, &input.args, &mut out).map(|()| None),
             };
             (result, odb.io.stats())
         }
     };
+    let (cut, error) = match result {
+        Ok(cut) => (cut, None),
+        Err(error) => (None, Some(error)),
+    };
     Outcome {
         stdout: out.bytes,
-        error: result.err(),
+        notice: cut.map(|cut| cut.notice(input.repository.as_deref())),
+        error,
         stats,
     }
 }

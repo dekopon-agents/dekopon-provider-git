@@ -708,6 +708,35 @@ impl<P: Pool> Walk<'_, '_, P> {
     }
 }
 
+/// Where a walk came to the end of a shallow clone, with history still behind it.
+pub(crate) struct Cut {
+    commit: ObjectId,
+    /// The commits the walk went through, printed or not.
+    walked: usize,
+}
+
+impl Cut {
+    /// The line `log` writes to stderr, with the command that brings older history.
+    pub(crate) fn notice(&self, repository: Option<&str>) -> String {
+        let Self { commit, walked } = self;
+        let commits = if *walked == 1 { "commit" } else { "commits" };
+        let directory = repository.map_or_else(String::new, |at| format!("-C {} ", shell_word(at)));
+        format!(
+            "git log: this clone stops here ({walked} {commits}). For older history: git {directory}fetch --deepen 200 origin {commit}\n"
+        )
+    }
+}
+
+/// `word` as a shell reads it back, quoted when it holds more than plain characters.
+fn shell_word(word: &str) -> String {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte);
+    if !word.is_empty() && word.bytes().all(plain) {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
 struct LogOptions {
     max_count: Option<usize>,
     skip: usize,
@@ -722,7 +751,7 @@ pub(crate) fn log<P: Pool>(
     odb: &mut Odb<'_, P>,
     args: &[String],
     out: &mut Out,
-) -> Result<(), GitError> {
+) -> Result<Option<Cut>, GitError> {
     let mut options = LogOptions {
         max_count: None,
         skip: 0,
@@ -878,12 +907,24 @@ pub(crate) fn log<P: Pool>(
     };
     let mut shown = Vec::new();
     let mut skipped = 0;
+    let mut walked = 0;
+    let mut cut = None;
+    let mut visit = |walk: &Walk<'_, '_, P>, id: &ObjectId| {
+        if walk.flag(id) & UNINTERESTING != 0 {
+            return;
+        }
+        walked += 1;
+        if walk.commits.get(id).is_some_and(|commit| commit.cut) {
+            cut.get_or_insert(*id);
+        }
+    };
     let full = |shown: &Vec<ObjectId>| options.max_count.is_some_and(|max| shown.len() >= max);
     if limited {
         for id in walk.limit(list)? {
             if full(&shown) {
                 break;
             }
+            visit(&walk, &id);
             if wanted(&walk, &id) {
                 if skipped < options.skip {
                     skipped += 1;
@@ -896,6 +937,7 @@ pub(crate) fn log<P: Pool>(
         while !full(&shown) && !list.is_empty() {
             let id = list.remove(0);
             walk.process_parents(id, &mut list)?;
+            visit(&walk, &id);
             if wanted(&walk, &id) {
                 if skipped < options.skip {
                     skipped += 1;
@@ -934,7 +976,7 @@ pub(crate) fn log<P: Pool>(
         out.put(&text)?;
         text.clear();
     }
-    Ok(())
+    Ok(cut.map(|commit| Cut { commit, walked }))
 }
 
 /// The commit each ref points at, by name, then `HEAD`'s. A ref to a tree or blob has none.

@@ -63,13 +63,14 @@ struct Live {
 #[derive(Clone)]
 pub struct Writer(StorageHost);
 
-fn session(host: &StorageHost) -> WorkspaceSession {
-    let request = StorageGrantRequest::new(
-        "test".parse().unwrap(),
-        "git.fetch".parse().unwrap(),
+/// `invocation`'s claim on the pool every call here shares.
+pub fn claim(invocation: &str, capability: &str, access: StorageAccess) -> StorageGrantRequest {
+    StorageGrantRequest::new(
+        invocation.parse().unwrap(),
+        capability.parse().unwrap(),
         "git".parse().unwrap(),
         StorageInterface::Workspace,
-        StorageAccess::ReadWrite,
+        access,
         StorageScope::SharedConversation,
         "reviewer".parse().unwrap(),
         "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
@@ -79,7 +80,11 @@ fn session(host: &StorageHost) -> WorkspaceSession {
         "1700000000.000100",
         GrantContinuity::Relaxed,
     )
-    .with_workspace(ConversationLevel::Channel, StorageIsolation::Shared, None);
+    .with_workspace(ConversationLevel::Channel, StorageIsolation::Shared, None)
+}
+
+fn session(host: &StorageHost) -> WorkspaceSession {
+    let request = claim("test", "git.fetch", StorageAccess::ReadWrite);
     host.begin_workspace(host.grant(request).unwrap()).unwrap()
 }
 
@@ -209,6 +214,12 @@ impl Dir {
             storage: None,
         });
         dir
+    }
+
+    /// The storage host that serves the pool, for a component run on it.
+    pub fn host(&self) -> StorageHost {
+        self.begin();
+        self.live.borrow().as_ref().unwrap().writer.0.clone()
     }
 
     /// Ends the call as the broker does: when it `succeeded` its queue applies, all of it or

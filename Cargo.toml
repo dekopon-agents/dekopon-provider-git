@@ -35,6 +35,8 @@ dekopon-broker-host = "=0.128.0"
 # The broker's own workspace pools, which tests/fetch.rs runs git.fetch on.
 dekopon-storage-host = "=0.128.0"
 dekopon-capability = "=0.128.0"
+dekopon-core = "=0.128.0"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread"] }
 
 [lints.rust]
 # `deny`, not `forbid`: wit-bindgen's export glue is `unsafe` by construction and expands in this
