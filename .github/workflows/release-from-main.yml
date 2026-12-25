@@ -1,0 +1,32 @@
+name: Release from main
+run-name: Release ${{ inputs.version }} ${{ inputs.publish_commit == '' && 'preview' || 'publish' }} ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: The commit on main to release, in full
+        type: string
+        required: true
+      version:
+        description: X.Y.Z
+        type: string
+        required: true
+      publish_commit:
+        description: The commit the preview showed, to tag it; empty for a preview
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    uses: dekopon-agents/provider-workflows/.github/workflows/release-from-main.yml@main
+    with:
+      sha: ${{ inputs.sha }}
+      version: ${{ inputs.version }}
+      publish_commit: ${{ inputs.publish_commit }}
+    secrets:
+      DEKOPON_RELEASE_APP_ID: ${{ secrets.DEKOPON_RELEASE_APP_ID }}
+      DEKOPON_RELEASE_APP_KEY: ${{ secrets.DEKOPON_RELEASE_APP_KEY }}
