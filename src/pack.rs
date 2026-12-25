@@ -30,6 +30,7 @@ struct Entry {
     size: u64,
     base: Base,
     crc32: u32,
+    /// A whole object's id is known once it is parsed, a delta's once its base is resolved.
     id: Option<ObjectId>,
 }
 
@@ -44,6 +45,10 @@ pub(crate) fn sha1(bytes: &[u8]) -> Result<ObjectId, GitError> {
     hasher
         .try_finalize()
         .map_err(|error| corrupt(error.to_string()))
+}
+
+fn object_hash(kind: Kind, data: &[u8]) -> Result<ObjectId, GitError> {
+    gix_object::compute_hash(HashKind::Sha1, kind, data).map_err(|error| corrupt(error.to_string()))
 }
 
 /// The big-endian `u32` at `at`; callers have checked the length.
@@ -77,7 +82,7 @@ pub(crate) fn index(
     }
     let count = be_u32(&pack, 8);
     let data_end = pack.len() - 20;
-    let checksum = object_id(&pack[data_end..])?;
+    let mut checksum = object_id(&pack[data_end..])?;
     if sha1(&pack[..data_end])? != checksum {
         return Err(corrupt("pack is corrupted (SHA1 mismatch)"));
     }
@@ -137,8 +142,8 @@ pub(crate) fn index(
     if appended {
         let count = u32::try_from(entries.len()).map_err(|_| corrupt("too many objects"))?;
         pack[8..12].copy_from_slice(&count.to_be_bytes());
+        checksum = sha1(&pack)?;
     }
-    let checksum = sha1(&pack)?;
     pack.extend_from_slice(checksum.as_bytes());
     let mut sorted = Vec::with_capacity(entries.len());
     for entry in &entries {
@@ -276,8 +281,12 @@ fn parse_entry(pack: &[u8], offset: usize) -> Result<(Entry, usize), GitError> {
         )));
     }
     let data_at = at;
-    let (_, consumed) = inflate(&pack[at..], size)?;
+    let (data, consumed) = inflate(&pack[at..], size)?;
     at += consumed;
+    let id = match base {
+        Base::None(kind) => Some(object_hash(kind, &data)?),
+        Base::Offset(_) | Base::Id(_) => None,
+    };
     Ok((
         Entry {
             offset: offset as u64,
@@ -285,7 +294,7 @@ fn parse_entry(pack: &[u8], offset: usize) -> Result<(Entry, usize), GitError> {
             size,
             base,
             crc32: crc32fast::hash(&pack[offset..at]),
-            id: None,
+            id,
         },
         at,
     ))
@@ -326,8 +335,9 @@ impl Graph {
         Ok(graph)
     }
 
-    /// Hashes the roots and every delta below them, applying each delta to its base, so a base
-    /// is inflated once per subtree. Returns how many entries it resolved.
+    /// Hashes every delta below the roots, applying each delta to its base, so a base is inflated
+    /// once per subtree. A root that already has its id is inflated only when a delta is built on
+    /// it. Returns how many entries it resolved.
     fn resolve(
         &mut self,
         pack: &[u8],
@@ -339,11 +349,20 @@ impl Graph {
             let Base::None(kind) = entries[root].base else {
                 return Err(corrupt("a delta was taken for a whole object"));
             };
+            if let Some(id) = entries[root].id
+                && !self.by_offset.contains_key(&root)
+                && !self.by_id.contains_key(&id)
+            {
+                resolved += 1;
+                continue;
+            }
             let data = inflate(&pack[entries[root].data_at..], entries[root].size)?.0;
             let mut stack = vec![(root, kind, data, 0_usize)];
             while let Some((index, kind, data, depth)) = stack.pop() {
-                let id = gix_object::compute_hash(HashKind::Sha1, kind, &data)
-                    .map_err(|error| corrupt(error.to_string()))?;
+                let id = match entries[index].id {
+                    Some(id) => id,
+                    None => object_hash(kind, &data)?,
+                };
                 entries[index].id = Some(id);
                 resolved += 1;
                 if depth > MAX_DELTA_DEPTH {
@@ -385,4 +404,152 @@ fn inflate(input: &[u8], size: u64) -> Result<(Vec<u8>, usize), GitError> {
 
 pub(crate) fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, GitError> {
     crate::odb::apply_delta_capped(base, delta, FETCH_OBJECT_CAP)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use gix_hash::ObjectId;
+    use gix_object::Kind;
+
+    use super::{Base, Entry, Graph, entry_header, index, object_hash, parse_entry, sha1};
+
+    fn deflated(data: &[u8]) -> Vec<u8> {
+        let mut deflate =
+            gix_zlib::stream::deflate::Write::new(Vec::new(), gix_zlib::Compression::DEFAULT);
+        deflate.write_all(data).unwrap();
+        deflate.flush().unwrap();
+        deflate.into_inner()
+    }
+
+    /// A delta that ignores what is in its base and inserts `result`; both under 128 bytes.
+    fn delta(base: &[u8], result: &[u8]) -> Vec<u8> {
+        let lengths =
+            [base.len(), result.len(), result.len()].map(|len| u8::try_from(len).unwrap());
+        assert!(lengths.iter().all(|len| *len < 128));
+        [&lengths[..], result].concat()
+    }
+
+    /// The entry header of a delta: its type, its size, and what names its base.
+    fn delta_header(code: u8, size: usize, base: &[u8]) -> Vec<u8> {
+        assert!(size < 16);
+        let mut out = vec![(code << 4) | u8::try_from(size).unwrap()];
+        out.extend_from_slice(base);
+        out
+    }
+
+    /// Six objects: a blob nothing is built on, a delta naming `named` by id ahead of it, `named`,
+    /// `base`, a delta on `base` by offset, and a delta on that delta.
+    fn pack() -> (Vec<u8>, Vec<(Kind, &'static [u8])>) {
+        let objects: Vec<(Kind, &[u8])> = vec![
+            (Kind::Blob, b"alone"),
+            (Kind::Blob, b"by id"),
+            (Kind::Blob, b"named"),
+            (Kind::Blob, b"base"),
+            (Kind::Blob, b"by offset"),
+            (Kind::Blob, b"chained"),
+        ];
+        let whole = |at: usize| {
+            let (kind, data) = objects[at];
+            [entry_header(kind, data.len() as u64), deflated(data)].concat()
+        };
+        let named = object_hash(Kind::Blob, b"named").unwrap();
+        let mut pack = [&b"PACK"[..], &2_u32.to_be_bytes(), &6_u32.to_be_bytes()].concat();
+        pack.extend(whole(0));
+        let by_id = delta(b"named", b"by id");
+        pack.extend(delta_header(7, by_id.len(), named.as_bytes()));
+        pack.extend(deflated(&by_id));
+        pack.extend(whole(2));
+        let mut base_at = pack.len();
+        pack.extend(whole(3));
+        for (base, result) in [
+            (&b"base"[..], &b"by offset"[..]),
+            (b"by offset", b"chained"),
+        ] {
+            let at = pack.len();
+            let delta = delta(base, result);
+            let distance = u8::try_from(at - base_at).unwrap();
+            assert!(distance < 128);
+            pack.extend(delta_header(6, delta.len(), &[distance]));
+            pack.extend(deflated(&delta));
+            base_at = at;
+        }
+        (pack, objects)
+    }
+
+    fn parsed(pack: &[u8]) -> Vec<Entry> {
+        let mut entries = Vec::new();
+        let mut at = 12;
+        while at < pack.len() {
+            let (entry, end) = parse_entry(pack, at).unwrap();
+            entries.push(entry);
+            at = end;
+        }
+        entries
+    }
+
+    fn resolved(pack: &[u8], entries: &mut [Entry]) -> Result<usize, crate::error::GitError> {
+        let roots = (0..entries.len())
+            .filter(|&at| matches!(entries[at].base, Base::None(_)))
+            .collect();
+        Graph::new(entries)?.resolve(pack, entries, roots)
+    }
+
+    /// Overwriting an object's compressed bytes once the pack is parsed shows who reads them again.
+    #[test]
+    fn a_whole_object_is_inflated_again_only_under_a_delta() {
+        let (pack, objects) = pack();
+        let ids: Vec<ObjectId> = objects
+            .iter()
+            .map(|(kind, data)| object_hash(*kind, data).unwrap())
+            .collect();
+        let whole = [0, 2, 3];
+        for (at, entry) in parsed(&pack).iter().enumerate() {
+            assert_eq!(entry.id, whole.contains(&at).then(|| ids[at]), "{at}");
+        }
+        for at in whole {
+            let mut entries = parsed(&pack);
+            let mut spoiled = pack.clone();
+            let end = usize::try_from(entries[at + 1].offset).unwrap();
+            spoiled[entries[at].data_at..end].fill(0xff);
+            let count = resolved(&spoiled, &mut entries);
+            if at == 0 {
+                assert_eq!(count.unwrap(), objects.len());
+                let found: Vec<_> = entries.iter().map(|entry| entry.id.unwrap()).collect();
+                assert_eq!(found, ids);
+            } else {
+                assert!(count.is_err(), "{at} is the base of a delta");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pack_that_needs_no_base_keeps_its_bytes_and_a_thin_one_gets_a_new_trailer() {
+        let (body, objects) = pack();
+        let sent = [&body[..], sha1(&body).unwrap().as_bytes()].concat();
+        let (kept, indexed) = index(sent.clone(), &mut |_| Ok(None)).unwrap();
+        assert_eq!(kept, sent);
+        assert_eq!(indexed.checksum, sha1(&body).unwrap());
+        assert_eq!(indexed.objects.len(), objects.len());
+
+        // The same delta by id, without the object it names.
+        let thin_delta = delta(b"named", b"by id");
+        let named = object_hash(Kind::Blob, b"named").unwrap();
+        let mut thin = [&b"PACK"[..], &2_u32.to_be_bytes(), &1_u32.to_be_bytes()].concat();
+        thin.extend(delta_header(7, thin_delta.len(), named.as_bytes()));
+        thin.extend(deflated(&thin_delta));
+        let trailer = sha1(&thin).unwrap();
+        thin.extend_from_slice(trailer.as_bytes());
+        let (completed, indexed) = index(thin, &mut |id| {
+            Ok((*id == named).then(|| (Kind::Blob, b"named".to_vec())))
+        })
+        .unwrap();
+        let data_end = completed.len() - 20;
+        assert_eq!(indexed.received, 1);
+        assert_eq!(indexed.objects.len(), 2);
+        assert_eq!(indexed.checksum, sha1(&completed[..data_end]).unwrap());
+        assert_eq!(completed[data_end..], *indexed.checksum.as_bytes());
+        assert_ne!(indexed.checksum, trailer);
+    }
 }
