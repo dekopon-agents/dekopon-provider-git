@@ -7,11 +7,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use dekopon_broker_host::asset::AssetInputs;
+use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry, HttpInvocation, Streams};
+use dekopon_capability::broker::AuthorizationGate;
+use dekopon_capability::{
+    ExecutionConstraints, ProposedInvocation, StorageAccess, StorageConstraints, StorageInterface,
+    StorageIsolation, StorageRetention, StorageScope,
+};
+use dekopon_core::{Actor, TraceId};
 use dekopon_git_provider::{
     FetchCommand, FetchInput, FetchOutcome, Loopback, Pool, git, run_fetch,
 };
@@ -20,7 +29,7 @@ use dekopon_provider_sdk::provider::workspace::{Failure, QuotaLimit, QuotaRefusa
 use dekopon_storage_host::{Failure as Refusal, StorageHostError};
 
 mod pool;
-use pool::{Call, Dir, Quota, Writer};
+use pool::{Call, Dir, Quota, Writer, claim};
 
 fn git_env(command: &mut Command) -> &mut Command {
     for (key, _) in std::env::vars_os() {
@@ -1089,6 +1098,269 @@ fn shallow_reads_answer_as_native_git_does() {
                 "{argv:?}"
             );
         }
+    }
+}
+
+/// The words of a command line as `sh` splits it, without the leading `git`.
+fn pasted(command: &str) -> Vec<String> {
+    let rest = command.strip_prefix("git ").expect("a git command");
+    let out = Command::new("sh")
+        .args(["-c", &format!("printf '%s\\n' {rest}")])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `log` prints what native git prints and exits 0; returns what it says on stderr.
+fn log_notice(root: &Path, dir: &str, args: &[&str]) -> Option<String> {
+    let words = [&["log"], args].concat();
+    let got = git(&Dir::new(root), Some(dir), &words);
+    assert!(got.error.is_none(), "{words:?}");
+    let (stdout, _, status) = native(&root.join(dir), &words);
+    assert_eq!(status, 0, "{words:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&got.stdout),
+        String::from_utf8_lossy(&stdout),
+        "{words:?}"
+    );
+    got.notice
+}
+
+#[test]
+fn log_names_the_command_that_brings_what_a_shallow_clone_left_out() {
+    let fx = fixture();
+    let (first, fourth) = (
+        ok(&fx.tmp.0.join("work"), &["rev-parse", "main~7"]),
+        ok(&fx.tmp.0.join("work"), &["rev-parse", "main~5"]),
+    );
+    for (dir, shown, clone) in [
+        ("app", "app", &["acme/app", "app"][..]),
+        ("it's app", r"'it'\''s app'", &["acme/app", "it's app"]),
+        ("app.git", "app.git", &["--bare", "acme/app", "app.git"]),
+        ("tree", "tree", &["--bare", "acme/app", "app.git"]),
+    ] {
+        let root = fx.dir(&format!("pool-{}", dir.replace(['\'', ' '], "-")));
+        let pool = Dir::new(&root);
+        succeeded(&run(&pool, &fx, None, FetchCommand::Clone, clone));
+        if dir == "tree" {
+            let add = ["add", "../tree", "HEAD"];
+            succeeded(&run(
+                &pool,
+                &fx,
+                Some("app.git"),
+                FetchCommand::Worktree,
+                &add,
+            ));
+        }
+        let line = |commits: &str, cut: &str| {
+            Some(format!(
+                "git log: this clone stops here ({commits}). For older history: git -C {shown} fetch --deepen 200 origin {cut}\n"
+            ))
+        };
+        let log = |args: &[&str]| log_notice(&root, dir, args);
+
+        // One commit. A path it doesn't hold prints nothing, and the answer is still cut short.
+        for args in [
+            &[][..],
+            &["--oneline"],
+            &["--all"],
+            &["-n", "1"],
+            &["--", "README.md"],
+            &["-n", "1", "--", "README.md"],
+            &["--", "gone-before.txt"],
+        ] {
+            assert_eq!(log(args), line("1 commit", &fx.base), "{dir}: {args:?}");
+        }
+        assert_eq!(log(&["-n", "0"]), None);
+
+        // Four commits: said only when the walk gets to the last of them.
+        succeeded(&run(
+            &pool,
+            &fx,
+            Some(dir),
+            FetchCommand::Fetch,
+            &["--deepen", "3", "origin", &fx.base],
+        ));
+        assert_eq!(log(&["-n", "3"]), None);
+        assert_eq!(log(&["-n", "1", "--", "README.md"]), None);
+        assert_eq!(log(&["HEAD~2..HEAD"]), None);
+        assert_eq!(log(&[&format!("{fourth}..HEAD")]), None);
+        assert_eq!(log(&["--", "src/main.rs"]), line("4 commits", &fourth));
+        let notice = log(&[]).unwrap();
+        assert_eq!(Some(&notice), line("4 commits", &fourth).as_ref());
+
+        // The command in the line, pasted, brings the rest, and then `log` says nothing.
+        let (_, command) = notice.trim_end().split_once("older history: ").unwrap();
+        let words = pasted(command);
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let ["-C", at, "fetch", args @ ..] = words.as_slice() else {
+            panic!("{words:?}");
+        };
+        succeeded(&run(&pool, &fx, Some(at), FetchCommand::Fetch, args));
+        assert_eq!(log(&[]), None);
+        assert_eq!(log(&["--", "README.md"]), None);
+        assert_eq!(log(&["--all"]), None);
+        let whole = git(&Dir::new(&root), Some(dir), &["log", "--format=%H"]).stdout;
+        assert!(
+            String::from_utf8(whole)
+                .unwrap()
+                .ends_with(&format!("{first}\n"))
+        );
+    }
+}
+
+/// Runs `git.read` in the built component on `pool`: its stdout, and its stderr on success.
+fn component_read(pool: &Dir, input: serde_json::Value) -> (Vec<u8>, String) {
+    let component = std::env::var_os("DEKOPON_PROVIDER_COMPONENT")
+        .expect("DEKOPON_PROVIDER_COMPONENT must point at a freshly built component");
+    let host = pool.host();
+    let constraints = ExecutionConstraints {
+        storage: Some(StorageConstraints {
+            interface: StorageInterface::Workspace,
+            access: StorageAccess::ReadOnly,
+            scope: StorageScope::SharedConversation,
+            retention: StorageRetention::default(),
+            namespace: None,
+            isolation: StorageIsolation::Shared,
+        }),
+        ..ExecutionConstraints::default()
+    };
+    let authorized = AuthorizationGate::new()
+        .authorize(
+            ProposedInvocation::new(
+                "component".parse().unwrap(),
+                "git.read".parse().unwrap(),
+                Actor::Agent {
+                    agent: "reviewer".parse().unwrap(),
+                },
+                TraceId::new(*b"git-provider-log").unwrap(),
+                input,
+            ),
+            "git".parse().unwrap(),
+            "test".to_owned(),
+            "test-broker".parse().unwrap(),
+            "a".repeat(64),
+            constraints,
+        )
+        .unwrap();
+    let grant = host
+        .grant(claim("component", "git.read", StorageAccess::ReadOnly))
+        .unwrap();
+    let (theirs, mut ours) = UnixStream::pair().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut stdout = Vec::new();
+        ours.read_to_end(&mut stdout).unwrap();
+        stdout
+    });
+    let assets = AssetInputs {
+        streams: Some(Streams {
+            stdin: None,
+            stdout: theirs.into(),
+        }),
+        ..AssetInputs::default()
+    };
+    let output = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        BrokerProviderRegistry::load_with_storage(
+            [PathBuf::from(component)],
+            BrokerHostLimits::default(),
+            Some(host),
+        )
+        .await
+        .unwrap()
+        .invoke_with_storage(
+            authorized,
+            None,
+            Some(grant),
+            HttpInvocation::default(),
+            assets,
+        )
+        .await
+        .expect("the call succeeds")
+    });
+    (reader.join().unwrap(), output.stderr)
+}
+
+#[test]
+fn the_component_writes_the_line_to_stderr_and_succeeds() {
+    let fx = fixture();
+    let root = fx.dir("pool");
+    let clone = ["--bare", "acme/app", "app.git"];
+    succeeded(&run(
+        &Dir::new(&root),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &clone,
+    ));
+    let (native_log, _, _) = native(&root.join("app.git"), &["log"]);
+    for (args, stderr) in [
+        (
+            vec![],
+            format!(
+                "git log: this clone stops here (1 commit). For older history: git -C app.git fetch --deepen 200 origin {}\n",
+                fx.base
+            ),
+        ),
+        (vec!["-n", "0"], String::new()),
+    ] {
+        let input = serde_json::json!({"repository": "app.git", "command": "log", "args": args});
+        let stdout = if args.is_empty() {
+            &native_log[..]
+        } else {
+            b""
+        };
+        assert_eq!(
+            component_read(&Dir::new(&root), input),
+            (stdout.to_vec(), stderr)
+        );
+    }
+}
+
+#[test]
+fn log_of_a_range_says_only_that_its_own_side_was_cut() {
+    let fx = fixture();
+    let root = fx.dir("pool");
+    let clone = ["--bare", "acme/app", "app.git"];
+    succeeded(&run(
+        &Dir::new(&root),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &clone,
+    ));
+    let app = root.join("app.git");
+    let pool = Dir::new(&app);
+    let fetch = |args: &[&str]| {
+        succeeded(&run(&pool, &fx, None, FetchCommand::Fetch, args));
+    };
+    let range = format!("{}..{}", fx.base, fx.head);
+    // Without `-C`, the command has none either.
+    let line = |commits: &str, cut: &str| {
+        Some(format!(
+            "git log: this clone stops here ({commits}). For older history: git fetch --deepen 200 origin {cut}\n"
+        ))
+    };
+    let notice = |args: &[&str]| {
+        let got = git(&Dir::new(&app), None, args);
+        assert!(got.error.is_none(), "{args:?}");
+        got.notice
+    };
+    fetch(&["origin", &fx.head]);
+    assert_eq!(notice(&["log", &range]), line("1 commit", &fx.head));
+    fetch(&["--depth", "2", "origin", &fx.head]);
+    assert_eq!(notice(&["log", &range]), None);
+    assert_eq!(notice(&["log", &fx.head]), line("2 commits", &fx.base));
+    for args in [
+        &["show", "-s", &fx.base][..],
+        &["rev-parse", &fx.base],
+        &["diff", &fx.base, &fx.head],
+    ] {
+        assert_eq!(notice(args), None);
     }
 }
 

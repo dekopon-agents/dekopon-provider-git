@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `git log`, with or without `-- PATH`, says on stderr when it reaches the end of a shallow clone, with the `git fetch --deepen` command that brings older history. Stdout and the exit status are unchanged.
+
 ## 0.3.0 - 2026-12-25
 
 ### Added

@@ -30,7 +30,7 @@ Output matches native git byte for byte, and so does the exit status. Git config
   - Options: `-n N`, `-N`, `--max-count`, `--skip`, `--first-parent`, `--merges`, `--no-merges`, `--reverse`, `--abbrev-commit`.
   - `--decorate` prints the names of the branches and tags at each commit, and `grafted` where a shallow clone ends. `--all` starts from every ref and `HEAD`.
   - With `-- PATH...` it lists the commits that changed those paths, with git's default history simplification. A PATH is as for `diff`. The list stops where a file was moved to its name: `git show` of that commit names the old one.
-  - On a shallow clone the oldest commit is listed for every path it holds, as native git does; fetch more history first, as `git fetch --deepen 50 origin SHA`.
+  - On a shallow clone the oldest commit is listed for every path it holds, as native git does. When the walk reaches a commit where the clone was cut, one line on stderr says so and gives the command that brings older history: `git log: this clone stops here (1 commit). For older history: git -C repos/app.git fetch --deepen 200 origin SHA`. The count is of the commits walked, printed or not. Stdout and the exit status don't change.
 - **`show [OPTIONS] [COMMIT | REV:PATH]...`** prints a commit's header, message and patch against its first parent, or against the empty tree for a root commit. `REV:PATH` prints a blob, or a tree's listing. Several objects are printed in order; without one, it shows `HEAD`. A merge prints no patch. OPTIONS are:
   - `--stat`, the size of the change per file; for a merge, against its first parent;
   - `-p` (`-u`, `--patch`), the patch, as without options; with `--stat` it prints both;
@@ -81,6 +81,7 @@ Other differences:
 
 - `show` of a merge prints the header and message, and with `--stat` the stat. Native git adds a combined diff where the merge differs from every parent.
 - `show` of a shallow clone's oldest commit prints the header, the message and, without `-s`, a line that says to run `git fetch --deepen 1 origin COMMIT`. Native git prints the commit's whole tree as added.
+- `log` that reaches the end of a shallow clone says so on stderr. Native git prints nothing there.
 - `log --all` in a linked worktree does not start from another worktree's detached `HEAD`, as native git does.
 - `log -- PATH` never follows a rename (`--follow`), and copies are never looked for.
 - Past the rename limit native git also warns on stderr; this provider doesn't.
