@@ -94,6 +94,17 @@ impl Options {
     }
 }
 
+fn unbracketed(part: &str) -> Option<&str> {
+    part.strip_prefix('[')?.strip_suffix(']')
+}
+
+/// Whether a path part reads as a glob. One wholly in brackets is a name, as web frameworks call
+/// their route folders: `[id]`, `[...slug]`, `[[...slug]]`.
+fn is_pattern(part: &str) -> bool {
+    let name = unbracketed(part).map_or(part, |inner| unbracketed(inner).unwrap_or(inner));
+    name.contains(['*', '?', '[', '\\'])
+}
+
 #[derive(Default)]
 pub(crate) struct Pathspec {
     items: Vec<(Vec<u8>, bool)>,
@@ -113,7 +124,7 @@ impl Pathspec {
                     "error: git {command}: pathspec magic '{arg}' is not supported by this provider; name files and directories relative to the repository root"
                 )));
             }
-            if arg.contains(['*', '?', '[', '\\']) {
+            if arg.split('/').any(is_pattern) {
                 return Err(GitError::unsupported(format!(
                     "error: git {command}: glob pathspec '{arg}' is not supported by this provider; name files and directories relative to the repository root"
                 )));
