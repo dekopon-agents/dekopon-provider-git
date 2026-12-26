@@ -3920,6 +3920,104 @@ fn a_named_file_comes_back_as_native_git_brings_it_back() {
     }
 }
 
+/// A path part wholly in brackets is a name: every command that takes a PATH does what native git
+/// does under `--literal-pathspecs`, and the file it would match as a pattern is left alone.
+#[test]
+fn a_folder_named_in_brackets_is_a_name() {
+    const PAGE: &str = "app/[id]/page.tsx";
+    const PAGES: [&str; 5] = [
+        PAGE,
+        "app/i/page.tsx",
+        "app/[...slug]/page.tsx",
+        "app/[[...slug]]/page.tsx",
+        "app/[file]",
+    ];
+    let fx = fixture();
+    let pool_dir = fx.dir("brackets");
+    let wide = pool_dir.join("wide");
+    std::fs::create_dir_all(&wide).unwrap();
+    ok(&wide, &["init", "-q", "-b", "main"]);
+    let mut commits = Vec::new();
+    for (path, date) in PAGES.iter().zip(1_700_000_000..) {
+        write(&wide.join(path), b"one\n");
+        commits.push(commit_all(&wide, path, date));
+    }
+    for path in PAGES {
+        write(&wide.join(path), b"two\n");
+    }
+    commits.push(commit_all(&wide, "every page", 1_700_001_000));
+    let edit = || {
+        for path in PAGES {
+            write(&wide.join(path), b"edited\n");
+        }
+    };
+    edit();
+    let (first, last) = (commits[0].as_str(), commits[5].as_str());
+    let pool = Dir::new(&pool_dir);
+    let literally = |at: &Path, args: &[&str]| ok(at, &[&["--literal-pathspecs"], args].concat());
+
+    for path in [
+        PAGE,
+        "app/[id]",
+        "app/[id]/",
+        "./app/[id]/../[id]/page.tsx",
+        "app/[...slug]/page.tsx",
+        "app/[[...slug]]",
+        "app/[file]",
+    ] {
+        for args in [
+            &["diff", first, last, "--", path][..],
+            &["log", "--format=%H %s", "--", path],
+            &["status", "--short", "--", path],
+        ] {
+            let ours = call(&pool, &fx, "wide", args).unwrap();
+            assert!(!ours.is_empty(), "{args:?}");
+            assert!(!ours.contains("app/i/"), "{args:?}: {ours}");
+            assert_eq!(ours.trim_end(), literally(&wide, args), "{args:?}");
+        }
+        for args in [
+            &["checkout", "--", path][..],
+            &["checkout", first, "--", PAGE],
+            &["checkout", last, "--", path, "app/[file]"],
+        ] {
+            let theirs = twin(&pool_dir, "native");
+            literally(&theirs, args);
+            call(&pool, &fx, "wide", args).unwrap();
+            assert_eq!(state(&wide), state(&theirs), "{args:?}");
+            let left = std::fs::read(wide.join("app/i/page.tsx")).unwrap();
+            assert_eq!(left, b"edited\n", "{args:?}");
+            ok(&wide, &["reset", "-q"]);
+            edit();
+        }
+    }
+
+    // A pattern is refused as before, beside a bracketed folder too, and nothing is written.
+    let before = pool_entries(&pool_dir);
+    for path in [
+        "src/*.rs",
+        "[a].rs",
+        "app/[id]/*.tsx",
+        "app/[i*]/page.tsx",
+        "app/[i]?[d]",
+        "app/[i][d]/page.tsx",
+        "app/[id/page.tsx",
+        "app/\\[id]/page.tsx",
+    ] {
+        for args in [
+            &["diff", first, last, "--", path][..],
+            &["log", "--", path],
+            &["status", "--", path],
+            &["checkout", "--", PAGE, path],
+        ] {
+            let (code, message) = call(&pool, &fx, "wide", args).unwrap_err();
+            assert_eq!(code, 129, "{args:?}: {message}");
+            let says = format!("git {}: glob pathspec '{path}'", args[0]);
+            assert!(message.contains(&says), "{args:?}: {message}");
+        }
+    }
+    assert_eq!(pool_entries(&pool_dir), before);
+}
+
 /// What a path-limited checkout refuses, it refuses whole, with the edited file it also names
 /// left as it was: a path nothing matches, in native git's words, and work it can't bring back.
 #[test]

@@ -8,6 +8,7 @@
 - `git status` and `git status --short` (`-s`, `--porcelain`) say which files of a checkout were edited, deleted, staged or never tracked, as native git does, under the `git.read` grant. `.gitignore` isn't read.
 - `git diff --check BASE HEAD` prints whitespace errors and conflict markers in the added lines, and exits 2 when there are any.
 - A leading `/` in `-C` and `--git-dir` names the workspace root, for every command. Before, it was refused.
+- `git diff`, `log`, `status` and `checkout` take a path with a part wholly in brackets, such as `'app/[id]/page.tsx'` or `'[[...slug]]'`, as a name. Before, it was refused as a glob. Other globs still are.
 
 ### Changed
 
