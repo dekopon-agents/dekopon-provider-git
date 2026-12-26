@@ -159,7 +159,8 @@ pub(crate) fn rev_parse<P: Pool>(
                     out.put(line.as_bytes())?;
                 }
             }
-            Err(Miss::Relative) => return Err(Miss::Relative.error(arg)),
+            Err(miss @ Miss::Relative) => return Err(miss.error(arg)),
+            Err(miss @ Miss::Cut { .. }) if verify => return Err(miss.error(arg)),
             Err(_) if verify => return Err(GitError::fatal(NEEDED_ONE)),
             Err(miss) => {
                 out.put(format!("{arg}\n").as_bytes())?;

@@ -8,8 +8,17 @@ use crate::pool::Pool;
 pub(crate) enum Miss {
     Unknown,
     InvalidName(String),
-    NoPath { rev: String, path: String },
+    NoPath {
+        rev: String,
+        path: String,
+    },
     Relative,
+    /// The revision leads past `commit`, where a shallow clone was cut, and is at least `missing`
+    /// commits behind it.
+    Cut {
+        commit: ObjectId,
+        missing: u32,
+    },
 }
 
 impl Miss {
@@ -23,6 +32,9 @@ impl Miss {
             Self::Relative => {
                 GitError::fatal("relative path syntax can't be used outside working tree")
             }
+            Self::Cut { commit, missing } => GitError::fatal(format!(
+                "This clone is shallow and does not hold the parent of commit {commit}. Run git fetch --deepen {missing} origin {commit}, then try again."
+            )),
         }
     }
 }
@@ -75,8 +87,10 @@ impl<P: Pool> Odb<'_, P> {
         }
         if let Some(colon) = path_colon(spec) {
             let (rev, path) = (&spec[..colon], &spec[colon + 1..]);
-            let Ok(id) = self.revision(rev)? else {
-                return Ok(Err(Miss::InvalidName(rev.to_owned())));
+            let id = match self.revision(rev)? {
+                Ok(id) => id,
+                Err(miss @ Miss::Cut { .. }) => return Ok(Err(miss)),
+                Err(_) => return Ok(Err(Miss::InvalidName(rev.to_owned()))),
             };
             if path.starts_with("./") || path.starts_with("../") {
                 return Ok(Err(Miss::Relative));
@@ -106,66 +120,48 @@ impl<P: Pool> Odb<'_, P> {
             return Ok(Err(Miss::Unknown));
         };
         while !rest.is_empty() {
-            let (parent, tail) = match (rest.strip_prefix('^'), rest.strip_prefix('~')) {
-                (Some(tail), _) => (true, tail),
-                (None, Some(tail)) => (false, tail),
-                (None, None) => return Ok(Err(Miss::Unknown)),
+            let Some((suffix, tail)) = suffix(rest) else {
+                return Ok(Err(Miss::Unknown));
             };
-            if parent && tail.starts_with('{') {
-                let Some(close) = tail.find('}') else {
-                    return Ok(Err(Miss::Unknown));
-                };
-                let peeled = match &tail[1..close] {
-                    "" => self.peel_tags(id)?.map(|(id, _)| id),
-                    "commit" => self.peel(id, Kind::Commit)?,
-                    "tree" => self.peel(id, Kind::Tree)?,
-                    "blob" => self.peel(id, Kind::Blob)?,
-                    "tag" => self
-                        .find(&id)?
-                        .filter(|object| object.kind == Kind::Tag)
-                        .map(|_| id),
-                    "object" => self.find(&id)?.map(|_| id),
-                    _ => None,
-                };
-                let Some(peeled) = peeled else {
-                    return Ok(Err(Miss::Unknown));
-                };
-                id = peeled;
-                rest = &tail[close + 1..];
-                continue;
-            }
-            let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
-            let count = if digits == 0 {
-                1
-            } else {
-                match tail[..digits].parse::<usize>() {
-                    Ok(count) => count,
-                    Err(_) => return Ok(Err(Miss::Unknown)),
+            rest = tail;
+            let (first, count) = match suffix {
+                Suffix::Peel(kind) => {
+                    let peeled = match kind {
+                        "" => self.peel_tags(id)?.map(|(id, _)| id),
+                        "commit" => self.peel(id, Kind::Commit)?,
+                        "tree" => self.peel(id, Kind::Tree)?,
+                        "blob" => self.peel(id, Kind::Blob)?,
+                        "tag" => self
+                            .find(&id)?
+                            .filter(|object| object.kind == Kind::Tag)
+                            .map(|_| id),
+                        "object" => self.find(&id)?.map(|_| id),
+                        _ => None,
+                    };
+                    let Some(peeled) = peeled else {
+                        return Ok(Err(Miss::Unknown));
+                    };
+                    id = peeled;
+                    continue;
                 }
+                Suffix::Parent(0) => (0, 0),
+                Suffix::Parent(nth) => (nth - 1, 1),
+                Suffix::Ancestor(count) => (0, count),
             };
-            rest = &tail[digits..];
             let Some(commit) = self.peel(id, Kind::Commit)? else {
                 return Ok(Err(Miss::Unknown));
             };
             id = commit;
-            if parent {
-                if count == 0 {
-                    continue;
+            for left in (1..=count).rev() {
+                let Some(commit) = self.commit(&id)? else {
+                    return Ok(Err(Miss::Unknown));
+                };
+                if commit.cut {
+                    return Ok(Err(past_the_edge(id, left, rest)));
                 }
-                let parents = self.commit(&id)?.map(|commit| commit.parents);
-                match parents.and_then(|parents| parents.get(count - 1).copied()) {
-                    Some(parent) => id = parent,
+                match commit.parents.get(first) {
+                    Some(parent) => id = *parent,
                     None => return Ok(Err(Miss::Unknown)),
-                }
-            } else {
-                for _ in 0..count {
-                    let parent = self
-                        .commit(&id)?
-                        .and_then(|commit| commit.parents.first().copied());
-                    match parent {
-                        Some(parent) => id = parent,
-                        None => return Ok(Err(Miss::Unknown)),
-                    }
                 }
             }
         }
@@ -242,6 +238,59 @@ impl<P: Pool> Odb<'_, P> {
             return Ok(None);
         }
     }
+}
+
+/// What follows a revision's name, one step at a time.
+enum Suffix<'s> {
+    /// `^{KIND}`
+    Peel(&'s str),
+    /// `^N`, the Nth parent; `^0` is the commit itself.
+    Parent(usize),
+    /// `~N`, N first parents back.
+    Ancestor(usize),
+}
+
+/// The first suffix in `rest` and what comes after it; `None` where there is none to read.
+fn suffix(rest: &str) -> Option<(Suffix<'_>, &str)> {
+    if let Some(peel) = rest.strip_prefix("^{") {
+        let (kind, tail) = peel.split_once('}')?;
+        return Some((Suffix::Peel(kind), tail));
+    }
+    let tail = rest.strip_prefix(['^', '~'])?;
+    let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, after) = tail.split_at(digits);
+    let count = if number.is_empty() {
+        1
+    } else {
+        number.parse().ok()?
+    };
+    let suffix = if rest.starts_with('^') {
+        Suffix::Parent(count)
+    } else {
+        Suffix::Ancestor(count)
+    };
+    Some((suffix, after))
+}
+
+/// The miss for a revision with `left` commits to go behind `commit`, where the clone was cut,
+/// and then `rest`. `rest` is read to its end first: `HEAD~1x` and `HEAD~1..HEAD` are no
+/// revision, no commit has a `^{blob}`, and a count past what `--deepen` takes names no fetch.
+fn past_the_edge(commit: ObjectId, left: usize, mut rest: &str) -> Miss {
+    let mut missing = u32::try_from(left).ok();
+    while !rest.is_empty() {
+        let Some((suffix, tail)) = suffix(rest) else {
+            return Miss::Unknown;
+        };
+        let more = match suffix {
+            Suffix::Peel("" | "commit" | "tree" | "object") | Suffix::Parent(0) => 0,
+            Suffix::Peel(_) => return Miss::Unknown,
+            Suffix::Parent(_) => 1,
+            Suffix::Ancestor(count) => count,
+        };
+        missing = missing.and_then(|missing| missing.checked_add(u32::try_from(more).ok()?));
+        rest = tail;
+    }
+    missing.map_or(Miss::Unknown, |missing| Miss::Cut { commit, missing })
 }
 
 const fn or_head(side: &str) -> &str {

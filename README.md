@@ -90,6 +90,7 @@ Other differences:
 - `show` of a merge prints the header and message, and with `--stat` the stat. Native git adds a combined diff where the merge differs from every parent.
 - `show` of a shallow clone's oldest commit prints the header, the message and, without `-s`, a line that says to run `git fetch --deepen 1 origin COMMIT`. Native git prints the commit's whole tree as added.
 - `log` that reaches the end of a shallow clone says so on stderr. Native git prints nothing there.
+- A revision that leads past the end of a shallow clone, as `HEAD~1` does in a clone of one commit, is refused with the fetch that brings it: `This clone is shallow and does not hold the parent of commit SHA. Run git fetch --deepen 1 origin SHA, then try again.` Every command that takes a REV says so, `checkout` and `worktree add` too, with native git's exit 128. The number is the fewest commits that can be missing. Native git says `unknown revision`. A range (`A..B`) with such an end still gets native git's words.
 - `log --all` in a linked worktree does not start from another worktree's detached `HEAD`, as native git does.
 - `log -- PATH` never follows a rename (`--follow`), and copies are never looked for.
 - Past the rename limit native git also warns on stderr; this provider doesn't.
