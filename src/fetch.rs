@@ -17,6 +17,7 @@ use crate::pack;
 use crate::pool::{FETCH_LIMITS, Io, Op, Pool, Stats, is_dir, join, limit_name};
 use crate::remote::{Depth, Remote, Traffic, Transport, Want};
 use crate::repo;
+use crate::revs::Miss;
 
 /// Names tried for a new worktree's entry before it gives up.
 const ENTRY_TRIES: u32 = 100;
@@ -690,10 +691,11 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
     }
 
     fn commit_of(odb: &mut Odb<'_, P>, rev: &str) -> Result<Option<ObjectId>, GitError> {
-        let Ok(id) = odb.revision(rev)? else {
-            return Ok(None);
-        };
-        odb.peel(id, Kind::Commit)
+        match odb.revision(rev)? {
+            Ok(id) => odb.peel(id, Kind::Commit),
+            Err(miss @ Miss::Cut { .. }) => Err(miss.error(rev)),
+            Err(_) => Ok(None),
+        }
     }
 
     fn checkout(&mut self, args: &[String]) -> Result<(), GitError> {

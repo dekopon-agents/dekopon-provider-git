@@ -969,6 +969,123 @@ fn the_fetch_that_show_names_brings_the_patch() {
     assert_eq!(show(), origin);
 }
 
+/// Runs any command as its own call: its stdout, or the refusal.
+fn call(pool: &Dir, fx: &Fixture, dir: &str, args: &[&str]) -> Result<String, (u8, String)> {
+    let fetching = match args[0] {
+        "fetch" => FetchCommand::Fetch,
+        "checkout" => FetchCommand::Checkout,
+        "worktree" => FetchCommand::Worktree,
+        _ => {
+            let got = git(pool, Some(dir), args);
+            pool.finish(true).expect("the read ends");
+            return match got.error {
+                Some(error) => Err((error.status(), error.to_string())),
+                None => Ok(String::from_utf8(got.stdout).unwrap()),
+            };
+        }
+    };
+    let got = run(pool, fx, Some(dir), fetching, &args[1..]);
+    match &got.error {
+        Some(_) => Err(failed(&got)),
+        None => Ok(succeeded(&got)),
+    }
+}
+
+/// The fixture with `main` at the last of its five commits of history, each one small file, and
+/// that commit.
+fn history() -> (Fixture, String) {
+    let fx = fixture();
+    let srv = fx.tmp.0.join("srv/acme/app.git");
+    let tip = ok(&srv, &["rev-parse", &format!("{}~1", fx.base)]);
+    ok(&srv, &["update-ref", "refs/heads/main", &tip]);
+    (fx, tip)
+}
+
+#[test]
+fn the_fetch_a_refused_revision_names_makes_the_command_work() {
+    let (fx, tip) = history();
+    let work = fx.tmp.0.join("work");
+    for (at, (depth, missing, args)) in [
+        (1, 1, &["diff", "HEAD~1", "HEAD"][..]),
+        (1, 1, &["show", "HEAD^"]),
+        (1, 3, &["log", "HEAD~3"]),
+        (1, 4, &["rev-parse", "--verify", "HEAD~4"]),
+        (1, 3, &["show", "HEAD^~2:README.md"]),
+        (3, 2, &["diff", "--stat", "HEAD~4", "HEAD"]),
+        (1, 1, &["checkout", "HEAD~1"]),
+        (1, 2, &["checkout", "HEAD~2", "--", "README.md"]),
+        (1, 2, &["worktree", "add", "../tree", "HEAD^^"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let root = fx.dir(&format!("pool-{at}"));
+        let pool = Dir::new(&root);
+        let clone = ["--depth", &depth.to_string(), "acme/app", "app"];
+        succeeded(&run(&pool, &fx, None, FetchCommand::Clone, &clone));
+        let app = root.join("app");
+        let cut = ok(&work, &["rev-parse", &format!("{}~{}", tip, depth - 1)]);
+        let command = format!("git fetch --deepen {missing} origin {cut}");
+        let before = pool_entries(&root);
+        assert_eq!(
+            call(&pool, &fx, "app", args),
+            Err((
+                128,
+                format!(
+                    "fatal: This clone is shallow and does not hold the parent of commit {cut}. Run {command}, then try again."
+                )
+            )),
+            "{args:?}"
+        );
+        assert!(pool_entries(&root) == before, "{args:?} wrote something");
+
+        let words = pasted(&command);
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        call(&pool, &fx, "app", &words).unwrap();
+        let now = call(&pool, &fx, "app", args).unwrap();
+        let readme = |dir: &str| std::fs::read_to_string(root.join(dir).join("README.md")).unwrap();
+        match args {
+            ["checkout", "HEAD~1"] => assert_eq!(readme("app"), "history 3\n"),
+            ["checkout", ..] => assert_eq!(readme("app"), "history 2\n"),
+            ["worktree", ..] => assert_eq!(readme("tree"), "history 2\n"),
+            // The commit is there; its own parent is one more, as `show` says of any such commit.
+            ["show", "HEAD^"] => {
+                assert!(now.starts_with(&ok(&app, &["log", "-1", "HEAD^"])), "{now}");
+            }
+            _ => assert_eq!(now.trim_end(), ok(&app, args), "{args:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_deepened_clone_that_holds_the_first_commit_keeps_native_gits_words() {
+    let (fx, tip) = history();
+    let root = fx.dir("pool");
+    let pool = Dir::new(&root);
+    let clone = ["acme/app", "app"];
+    succeeded(&run(&pool, &fx, None, FetchCommand::Clone, &clone));
+    // The history is five commits. No clone of one can know that, so the fetch is named first.
+    let (_, refusal) = call(&pool, &fx, "app", &["log", "HEAD~5"]).unwrap_err();
+    assert!(refusal.contains("git fetch --deepen 5 origin"), "{refusal}");
+    let deepen = ["fetch", "--deepen", "5", "origin", &tip];
+    call(&pool, &fx, "app", &deepen).unwrap();
+    for args in [
+        &["log", "HEAD~5"][..],
+        &["show", "HEAD~4^"],
+        &["rev-parse", "--verify", "HEAD~5"],
+        &["checkout", "HEAD~5"],
+        &["worktree", "add", "../tree", "HEAD~5"],
+    ] {
+        let (_, stderr, status) = native(&root.join("app"), args);
+        let (code, refusal) = call(&pool, &fx, "app", args).unwrap_err();
+        assert_eq!(
+            (i32::from(code), format!("{refusal}\n")),
+            (status, String::from_utf8(stderr).unwrap()),
+            "{args:?}"
+        );
+    }
+}
+
 #[test]
 fn checkout_of_a_branch_name_checks_out_the_branch_when_a_tag_shares_its_name() {
     let fx = fixture();

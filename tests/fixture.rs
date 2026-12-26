@@ -2035,6 +2035,92 @@ fn a_shallow_clones_oldest_commit_says_to_deepen() {
 }
 
 #[test]
+fn a_revision_past_the_end_of_a_shallow_clone_says_how_far_to_deepen() {
+    let repo = pr976();
+    let cut = std::fs::read_to_string(repo.join("shallow")).unwrap();
+    let cut = cut.trim_end();
+    assert_eq!(cut.len(), 40, "the fixture is cut at one commit");
+    for (rev, missing) in [
+        ("HEAD~999".to_owned(), 940),
+        (format!("{cut}^"), 1),
+        (format!("{}~", &cut[..8]), 1),
+        (format!("{cut}^2"), 1),
+        (format!("{cut}~5"), 5),
+        (format!("{cut}^0^^"), 2),
+        (format!("{cut}~2^2^{{commit}}~3^0^{{}}"), 6),
+        (format!("{cut}^{{commit}}^^{{tree}}"), 1),
+        (format!("{cut}~4294967295"), u32::MAX),
+    ] {
+        let refusal = format!(
+            "fatal: This clone is shallow and does not hold the parent of commit {cut}. Run git fetch --deepen {missing} origin {cut}, then try again."
+        );
+        let (not, path) = (format!("^{rev}"), format!("{rev}:README.md"));
+        for args in [
+            &["rev-parse", &rev][..],
+            &["rev-parse", "--verify", &rev],
+            &["rev-parse", "--short", &path],
+            &["log", "-n", "1", &rev],
+            &["log", "HEAD", &not],
+            &["show", "-s", &rev],
+            &["show", &path],
+            &["diff", &rev, "HEAD"],
+            &["diff", "HEAD", &not, "--", "README.md"],
+        ] {
+            let got = run(repo, args);
+            assert_eq!((status(&got), message(&got)), (128, refusal.clone()));
+        }
+    }
+
+    // What is no revision, or a range, or too far for `--deepen`, keeps native git's words.
+    for tail in [
+        "~1x",
+        "~1^{nope}",
+        "~1^{blob}",
+        "~1^{commit",
+        "~1..HEAD",
+        "~1...HEAD",
+        "~1^@",
+        "~4294967295^",
+        "~99999999999999999999",
+    ] {
+        let rev = format!("{cut}{tail}");
+        let got = same(repo, &["rev-parse", &rev]);
+        let theirs = native(repo, &["rev-parse", &rev]).stderr;
+        assert_eq!(format!("{}\n", message(&got)), theirs);
+    }
+
+    // So does the first commit of a whole history, which `shallow` may list all the same.
+    let (whole, commits) = moves();
+    let root = bare("shallow-first.git");
+    let only = tree(&root, &[file("f", b"f\n")], "");
+    let only = commit(&root, &only, &[], "Root\n", "1700000000 +0000");
+    set_ref(&root, "refs/heads/main", &only);
+    write(&root.join("shallow"), format!("{only}\n").as_bytes());
+    let past = format!("main~{}", commits.len());
+    for (repo, rev) in [
+        (whole, past.as_str()),
+        (whole, &format!("{}^", commits[0])),
+        (&root, "main~1"),
+        (&root, "main^"),
+    ] {
+        for args in [
+            &["rev-parse", rev][..],
+            &["rev-parse", "--verify", rev],
+            &["log", rev],
+            &["show", rev],
+            &["diff", rev, "main"],
+        ] {
+            let got = same(repo, args);
+            assert_eq!(
+                format!("{}\n", message(&got)),
+                native(repo, args).stderr,
+                "{args:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn hash_matches_native() {
     for data in [&b""[..], b"hello\n", b"\0\x01\x02", X_RS_OLD] {
         let repo = tmp();

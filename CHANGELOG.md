@@ -9,6 +9,10 @@
 - `git diff --check BASE HEAD` prints whitespace errors and conflict markers in the added lines, and exits 2 when there are any.
 - A leading `/` in `-C` and `--git-dir` names the workspace root, for every command. Before, it was refused.
 
+### Changed
+
+- A revision that leads past the end of a shallow clone, such as `HEAD~1` in a clone of one commit, is refused with the `git fetch --deepen` command that brings it. Before, it was an "unknown revision". The exit status is still 128.
+
 ## 0.3.0 - 2026-12-25
 
 ### Added
