@@ -953,16 +953,12 @@ fn the_fetch_that_show_names_brings_the_patch() {
     };
     let before = show();
     assert!(!before.contains("diff --git"), "{before}");
-    let (_, command) = before.split_once("Run git fetch ").unwrap();
-    let (command, _) = command.split_once(',').unwrap();
-    let words: Vec<&str> = command.split(' ').collect();
-    succeeded(&run(
+    let (_, command) = before.rsplit_once("Run ").unwrap();
+    paste_fetch(
         &pool,
         &fx,
-        Some("app.git"),
-        FetchCommand::Fetch,
-        &words,
-    ));
+        command.strip_suffix(", then show it again.\n").unwrap(),
+    );
     let theirs = fx.tmp.0.join("srv/acme/app.git");
     let origin = String::from_utf8(native(&theirs, &["show", &fx.head]).0).unwrap();
     assert!(origin.contains("diff --git"));
@@ -1002,6 +998,39 @@ fn history() -> (Fixture, String) {
 }
 
 #[test]
+fn show_and_diff_quote_the_clone_in_the_same_fetch() {
+    let (fx, tip) = history();
+    let root = fx.dir("pool");
+    let pool = Dir::new(&root);
+    let dir = "it's app";
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", dir],
+    ));
+    let show = ["show", "HEAD"];
+    let diff = ["diff", "HEAD~1", "HEAD"];
+    let before = call(&pool, &fx, dir, &show).unwrap();
+    let (_, command) = before.rsplit_once("Run ").unwrap();
+    let command = command.strip_suffix(", then show it again.\n").unwrap();
+    assert_eq!(
+        command,
+        format!(r"git -C 'it'\''s app' fetch --deepen 1 origin {tip}")
+    );
+    let (_, refusal) = call(&pool, &fx, dir, &diff).unwrap_err();
+    assert!(refusal.ends_with(&format!("Run {command}, then try again.")));
+    paste_fetch(&pool, &fx, command);
+    for args in [&show[..], &diff] {
+        assert_eq!(
+            call(&pool, &fx, dir, args).unwrap().trim_end(),
+            ok(&root.join(dir), args)
+        );
+    }
+}
+
+#[test]
 fn the_fetch_a_refused_revision_names_makes_the_command_work() {
     let (fx, tip) = history();
     let work = fx.tmp.0.join("work");
@@ -1025,23 +1054,24 @@ fn the_fetch_a_refused_revision_names_makes_the_command_work() {
         succeeded(&run(&pool, &fx, None, FetchCommand::Clone, &clone));
         let app = root.join("app");
         let cut = ok(&work, &["rev-parse", &format!("{}~{}", tip, depth - 1)]);
-        let command = format!("git fetch --deepen {missing} origin {cut}");
         let before = pool_entries(&root);
+        let (status, refusal) = call(&pool, &fx, "app", args).unwrap_err();
+        assert_eq!(status, 128);
         assert_eq!(
-            call(&pool, &fx, "app", args),
-            Err((
-                128,
-                format!(
-                    "fatal: This clone is shallow and does not hold the parent of commit {cut}. Run {command}, then try again."
-                )
-            )),
+            refusal,
+            format!(
+                "fatal: This clone is shallow and does not hold the parent of commit {cut}. Run git -C app fetch --deepen {missing} origin {cut}, then try again."
+            ),
             "{args:?}"
         );
         assert!(pool_entries(&root) == before, "{args:?} wrote something");
 
-        let words = pasted(&command);
-        let words: Vec<&str> = words.iter().map(String::as_str).collect();
-        call(&pool, &fx, "app", &words).unwrap();
+        let (_, command) = refusal.split_once("Run ").unwrap();
+        paste_fetch(
+            &pool,
+            &fx,
+            command.strip_suffix(", then try again.").unwrap(),
+        );
         let now = call(&pool, &fx, "app", args).unwrap();
         let readme = |dir: &str| std::fs::read_to_string(root.join(dir).join("README.md")).unwrap();
         match args {
@@ -1066,7 +1096,10 @@ fn a_deepened_clone_that_holds_the_first_commit_keeps_native_gits_words() {
     succeeded(&run(&pool, &fx, None, FetchCommand::Clone, &clone));
     // The history is five commits. No clone of one can know that, so the fetch is named first.
     let (_, refusal) = call(&pool, &fx, "app", &["log", "HEAD~5"]).unwrap_err();
-    assert!(refusal.contains("git fetch --deepen 5 origin"), "{refusal}");
+    assert!(
+        refusal.contains("git -C app fetch --deepen 5 origin"),
+        "{refusal}"
+    );
     let deepen = ["fetch", "--deepen", "5", "origin", &tip];
     call(&pool, &fx, "app", &deepen).unwrap();
     for args in [
@@ -1235,6 +1268,15 @@ fn pasted(command: &str) -> Vec<String> {
         .collect()
 }
 
+fn paste_fetch(pool: &Dir, fx: &Fixture, command: &str) {
+    let words = pasted(command);
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let ["-C", at, "fetch", args @ ..] = words.as_slice() else {
+        panic!("{words:?}");
+    };
+    succeeded(&run(pool, fx, Some(at), FetchCommand::Fetch, args));
+}
+
 /// `log` prints what native git prints and exits 0; returns what it says on stderr.
 fn log_notice(root: &Path, dir: &str, args: &[&str]) -> Option<String> {
     let words = [&["log"], args].concat();
@@ -1315,12 +1357,7 @@ fn log_names_the_command_that_brings_what_a_shallow_clone_left_out() {
 
         // The command in the line, pasted, brings the rest, and then `log` says nothing.
         let (_, command) = notice.trim_end().split_once("older history: ").unwrap();
-        let words = pasted(command);
-        let words: Vec<&str> = words.iter().map(String::as_str).collect();
-        let ["-C", at, "fetch", args @ ..] = words.as_slice() else {
-            panic!("{words:?}");
-        };
-        succeeded(&run(&pool, &fx, Some(at), FetchCommand::Fetch, args));
+        paste_fetch(&pool, &fx, command);
         assert_eq!(log(&[]), None);
         assert_eq!(log(&["--", "README.md"]), None);
         assert_eq!(log(&["--all"]), None);

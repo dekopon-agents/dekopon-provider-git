@@ -14,14 +14,16 @@ use crate::revs::{Miss, shorthand_base};
 pub const OUTPUT_CAP: usize = 8 * 1024 * 1024;
 
 // Held until the command finishes so a refusal writes nothing.
-pub(crate) struct Out {
+pub(crate) struct Out<'a> {
+    pub(crate) repository: Option<&'a str>,
     pub(crate) bytes: Vec<u8>,
     hint: &'static str,
 }
 
-impl Out {
-    pub(crate) const fn new(hint: &'static str) -> Self {
+impl<'a> Out<'a> {
+    pub(crate) const fn new(hint: &'static str, repository: Option<&'a str>) -> Self {
         Self {
+            repository,
             bytes: Vec::new(),
             hint,
         }
@@ -159,12 +161,12 @@ pub(crate) fn rev_parse<P: Pool>(
                     out.put(line.as_bytes())?;
                 }
             }
-            Err(miss @ Miss::Relative) => return Err(miss.error(arg)),
-            Err(miss @ Miss::Cut { .. }) if verify => return Err(miss.error(arg)),
+            Err(miss @ Miss::Relative) => return Err(miss.error(arg, out.repository)),
+            Err(miss @ Miss::Cut { .. }) if verify => return Err(miss.error(arg, out.repository)),
             Err(_) if verify => return Err(GitError::fatal(NEEDED_ONE)),
             Err(miss) => {
                 out.put(format!("{arg}\n").as_bytes())?;
-                return Err(miss.error(arg));
+                return Err(miss.error(arg, out.repository));
             }
         }
     }
@@ -361,7 +363,7 @@ pub(crate) fn show<P: Pool>(
                     "; show takes commits, not a range. List them with git log A..B, then show each",
                 ));
             }
-            Err(miss) => return Err(miss.error(spec)),
+            Err(miss) => return Err(miss.error(spec, out.repository)),
         };
         let object = odb.object(&id)?;
         objects.push(match object.kind {
@@ -451,10 +453,11 @@ fn show_commit<P: Pool>(
             (Some(tree_of(odb, &first)?), stat)
         }
         Against::NotFetched => {
+            let fetch = deepen(out.repository, 1, id);
             out.put(look.before_changes(&Options::new(options.renames)))?;
             return out.put(
                 format!(
-                    "This clone is shallow and does not hold this commit's parent, so there is no patch to show. Run git fetch --deepen 1 origin {id}, then show it again.\n"
+                    "This clone is shallow and does not hold this commit's parent, so there is no patch to show. Run {fetch}, then show it again.\n"
                 )
                 .as_bytes(),
             );
@@ -721,11 +724,14 @@ impl Cut {
     pub(crate) fn notice(&self, repository: Option<&str>) -> String {
         let Self { commit, walked } = self;
         let commits = if *walked == 1 { "commit" } else { "commits" };
-        let directory = repository.map_or_else(String::new, |at| format!("-C {} ", shell_word(at)));
-        format!(
-            "git log: this clone stops here ({walked} {commits}). For older history: git {directory}fetch --deepen 200 origin {commit}\n"
-        )
+        let fetch = deepen(repository, 200, *commit);
+        format!("git log: this clone stops here ({walked} {commits}). For older history: {fetch}\n")
     }
+}
+
+pub(crate) fn deepen(repository: Option<&str>, missing: u32, commit: ObjectId) -> String {
+    let directory = repository.map_or_else(String::new, |at| format!("-C {} ", shell_word(at)));
+    format!("git {directory}fetch --deepen {missing} origin {commit}")
 }
 
 /// `word` as a shell reads it back, quoted when it holds more than plain characters.
@@ -863,7 +869,7 @@ pub(crate) fn log<P: Pool>(
                     "your current branch does not have any commits yet",
                 ));
             }
-            Err(miss) => return Err(miss.error(arg)),
+            Err(miss) => return Err(miss.error(arg, out.repository)),
         };
         let Some(commit) = walk.odb.peel(id, Kind::Commit)? else {
             return Err(match walk.odb.find(&id)? {

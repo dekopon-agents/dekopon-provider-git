@@ -409,7 +409,7 @@ pub(crate) fn diff<P: Pool>(
         };
         match odb.resolve(spec)? {
             Ok(id) => list.push(id),
-            Err(miss) => return Err(miss.error(arg)),
+            Err(miss) => return Err(miss.error(arg, out.repository)),
         }
     }
     if let Some(error) = refused {

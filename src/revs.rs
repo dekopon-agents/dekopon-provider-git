@@ -22,7 +22,7 @@ pub(crate) enum Miss {
 }
 
 impl Miss {
-    pub(crate) fn error(self, arg: &str) -> GitError {
+    pub(crate) fn error(self, arg: &str, repository: Option<&str>) -> GitError {
         match self {
             Self::Unknown => GitError::ambiguous(arg),
             Self::InvalidName(rev) => GitError::fatal(format!("invalid object name '{rev}'.")),
@@ -33,7 +33,8 @@ impl Miss {
                 GitError::fatal("relative path syntax can't be used outside working tree")
             }
             Self::Cut { commit, missing } => GitError::fatal(format!(
-                "This clone is shallow and does not hold the parent of commit {commit}. Run git fetch --deepen {missing} origin {commit}, then try again."
+                "This clone is shallow and does not hold the parent of commit {commit}. Run {}, then try again.",
+                crate::run::deepen(repository, missing, commit)
             )),
         }
     }
