@@ -9,6 +9,7 @@ use gix_object::Kind;
 use crate::check;
 use crate::error::GitError;
 use crate::format::is_space;
+use crate::index::Entries;
 use crate::odb::Odb;
 use crate::pool::Pool;
 use crate::rename;
@@ -112,7 +113,20 @@ pub(crate) struct Pathspec {
 
 impl Pathspec {
     pub(crate) fn parse(command: &str, args: &[String]) -> Result<Self, GitError> {
+        Self::parse_paths(command, args, None)
+    }
+
+    pub(crate) fn checkout(args: &[String], target: &Entries) -> Result<Self, GitError> {
+        Self::parse_paths("checkout", args, Some(target))
+    }
+
+    fn parse_paths(
+        command: &str,
+        args: &[String],
+        target: Option<&Entries>,
+    ) -> Result<Self, GitError> {
         let mut items = Vec::with_capacity(args.len());
+        let mut missed = Vec::new();
         for arg in args {
             if arg.is_empty() {
                 return Err(GitError::fatal(
@@ -124,22 +138,27 @@ impl Pathspec {
                     "error: git {command}: pathspec magic '{arg}' is not supported by this provider; name files and directories relative to the repository root"
                 )));
             }
-            if arg.split('/').any(is_pattern) {
-                return Err(GitError::unsupported(format!(
-                    "error: git {command}: glob pathspec '{arg}' is not supported by this provider; name files and directories relative to the repository root"
-                )));
-            }
-            let outside = || GitError::fatal(format!("{arg}: '{arg}' is outside repository"));
-            if arg.starts_with('/') {
-                return Err(outside());
+            let pattern = arg.split('/').any(is_pattern);
+            let invalid = || {
+                if pattern {
+                    GitError::unsupported(format!(
+                        "error: git {command}: glob pathspec '{arg}' is not supported by this provider; name files and directories relative to the repository root"
+                    ))
+                } else {
+                    GitError::fatal(format!("{arg}: '{arg}' is outside repository"))
+                }
+            };
+            if arg.starts_with('/') || (pattern && target.is_none()) {
+                return Err(invalid());
             }
             let mut parts: Vec<&str> = Vec::new();
             for part in arg.split('/') {
                 match part {
                     "" | "." => {}
                     ".." => {
-                        if parts.pop().is_none() {
-                            return Err(outside());
+                        // Never let an unverified pattern like `*/..` turn into a restore of `.`.
+                        if parts.pop().is_none_or(is_pattern) {
+                            return Err(invalid());
                         }
                     }
                     part => parts.push(part),
@@ -147,7 +166,23 @@ impl Pathspec {
             }
             let dir_only = !parts.is_empty()
                 && (arg.ends_with('/') || arg.ends_with("/.") || arg.ends_with("/.."));
-            items.push((parts.join("/").into_bytes(), dir_only));
+            let item = parts.join("/").into_bytes();
+            if let Some(target) = target
+                && !target
+                    .keys()
+                    .any(|path| Self::matches_file(path, &item, dir_only))
+            {
+                if pattern {
+                    return Err(invalid());
+                }
+                missed.push(format!(
+                    "error: pathspec '{arg}' did not match any file(s) known to git"
+                ));
+            }
+            items.push((item, dir_only));
+        }
+        if !missed.is_empty() {
+            return Err(GitError::exit1(missed.join("\n")));
         }
         Ok(Self { items })
     }
@@ -160,11 +195,16 @@ impl Pathspec {
         path.len() > dir.len() && path.starts_with(dir) && path[dir.len()] == b'/'
     }
 
+    fn matches_file(path: &[u8], item: &[u8], dir_only: bool) -> bool {
+        item.is_empty() || (!dir_only && path == item) || Self::under(path, item)
+    }
+
     pub(crate) fn file(&self, path: &[u8]) -> bool {
-        self.everything()
-            || self.items.iter().any(|(item, dir_only)| {
-                (!dir_only && path == item.as_slice()) || Self::under(path, item)
-            })
+        self.items.is_empty()
+            || self
+                .items
+                .iter()
+                .any(|(item, dir_only)| Self::matches_file(path, item, *dir_only))
     }
 
     /// Whether everything under the directory `path` is selected.

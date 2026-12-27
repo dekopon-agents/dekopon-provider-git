@@ -50,7 +50,7 @@ Output matches native git byte for byte, and so does the exit status. Git config
 
   `-U0` trims the two files' common tail before diffing, as native git does at zero context, so hunk positions and `--numstat` counts match it there too.
 
-  A PATH is a file or directory relative to the repository root. A directory selects everything under it, with or without its trailing `/`. A partial name (`crates/app` for `crates/app-server/`) selects nothing, and a pathspec that selects nothing prints nothing and exits 0. A part wholly in brackets is a name, never a pattern: `'app/[id]/page.tsx'` is that one file, as with `git --literal-pathspecs`, and `[[...slug]]` is a name too. A name only partly in brackets, such as `pages/[id].tsx`, is refused as a glob; name its folder. An empty PATH exits 128, as in native git. A path without `--` before it exits 128, as native git does in a bare repository ("ambiguous argument … Use '--' to separate paths from revisions").
+  A PATH is a file or directory relative to the repository root. A directory selects everything under it, with or without its trailing `/`. A partial name (`crates/app` for `crates/app-server/`) selects nothing, and a pathspec that selects nothing prints nothing and exits 0. A part wholly in brackets is a name, never a pattern: `'app/[id]/page.tsx'` is that one file, as with `git --literal-pathspecs`, and `[[...slug]]` is a name too. A name only partly in brackets, such as `pages/[id].tsx`, is refused as a glob by these read commands. An empty PATH exits 128, as in native git. A path without `--` before it exits 128, as native git does in a bare repository ("ambiguous argument … Use '--' to separate paths from revisions").
 - **`status [--short] [[--] PATH...]`** says what changed in a checkout made by `clone` or `worktree add`: the index against `HEAD`, the files against the index, and the files that aren't tracked. It writes nothing.
   - `--short` (`-s`, `--porcelain`) prints a line per file, such as ` M README.md`, ` D gone.txt` or `?? new/`, and nothing when nothing changed. Without it, native git's long form prints.
   - A directory that has no tracked file prints as the directory. An empty one doesn't print.
@@ -72,7 +72,7 @@ Exit statuses:
 Native git accepts each of these. This provider refuses it with exit 129 and a message naming the form:
 
 - `--stat=WIDTH` and the other stat forms, among them `--shortstat` and `--compact-summary` (`--stat` is 80 columns wide, and `diff --numstat` gives exact per-file counts), and `log --stat`;
-- glob pathspecs (`*`, `?`, `[`, `\`), except a folder or file name wholly in brackets, and pathspec magic (a leading `:`);
+- glob pathspecs on read commands (`*`, `?`, `[`, `\`), except a folder or file name wholly in brackets, and pathspec magic (a leading `:`);
 - every other diff option, among them `--color`, a `--no-pager` after the command word (also refused by `log` and `show`, as native git refuses it there), `-U` or `--unified` without a number, `-M`/`--find-renames` (renames are already found), `-z`, `--exit-code` and `--word-diff`;
 - `diff` of two blobs (`diff REV:PATH REV:PATH`); use `diff BASE HEAD -- PATH`;
 - `REV^@`, `REV^!` and `REV^-N` in `log`, `show` and `diff`, and `REV^!` and `REV^-N` in `rev-parse`. Name the revisions instead, as `BASE..HEAD`;
@@ -143,7 +143,7 @@ How the budget is spent:
 - **`clone [--depth N] [--branch NAME] [--bare] REPO DIR`**. REPO is `OWNER/REPO` or the origin's URL of it (`https://github.com/OWNER/REPO[.git]`). DIR is a new directory under the `-C` directory. A non-bare clone checks out the remote's `HEAD` into DIR, with the repository in `DIR/.git`. `--branch NAME` (or `-b NAME`) starts from that branch or tag instead: `HEAD` is on the branch, or detached at the tag's commit. A branch wins over a tag of the same name, and a NAME the remote doesn't have is refused with exit 128 and nothing written.
 - **`fetch [--depth N | --deepen N] [origin] REV...`**. REV is a full SHA or a ref such as `pull/1062/head`, `main` or `refs/tags/v1`. The repository's `remote.origin.url` must be on the origin.
 - **`checkout REV`** in a working tree checks out the whole revision and moves `HEAD`.
-- **`checkout [REV] -- PATH...`** brings the named files back: as `REV` has them, or without `REV` as they were last staged. An edited, emptied or deleted file is written again, and what was in it is lost. `HEAD` and every file that isn't named are left alone, as native git does. A PATH is as for `diff`, so `.`, `./FILE` and `DIR/` work. `Updated N files` counts the files written; one that already has its bytes isn't.
+- **`checkout [REV] -- PATH...`** restores each named file from REV or, without REV, from the index as last staged. Quote the exact name, as in `git checkout -- 'pages/[id].tsx'`. An edited, emptied or deleted file is written again, and your edits to it are lost. Paths are relative to the repository root. `./FILE` names one file, a folder with or without a trailing `/` restores every tracked file under it, and `.` restores the whole tree. `HEAD` and files outside the selection are left alone. `Updated N files` counts only files written.
 - **`worktree add [--no-checkout] PATH REV`** adds a working tree at PATH, relative to the `-C` directory and inside the workspace, with a detached `HEAD`. For part of a large tree, use `--no-checkout`, then `checkout REV -- PATH...` in it.
 
 The repository and the trees these leave are native git's; their progress text is the provider's own and states the depth fetched, the objects and pack bytes received and the requests made.
@@ -214,6 +214,7 @@ Two sets of limits apply. The broker's are set once for every capability of ever
 
 - `fetch` takes the remote name `origin` or nothing; every other word is a REV. There are no other remotes and no refspecs.
 - `clone` takes `--depth`, `--branch` and `--bare` only; `fetch` takes `--depth` and `--deepen`; `checkout` takes no options, and needs the `--` before a PATH when no REV is given; `worktree` runs only `add`, with `--no-checkout`. Anything else exits 129.
+- `checkout [REV] -- PATH...` treats `*`, `?`, `[` and `\` in a file or folder name literally, as with `git --literal-pathspecs checkout`. Native git by default can also restore `pages/i.tsx` and `pages/d.tsx` for `'pages/[id].tsx'`. This provider restores only `pages/[id].tsx`. If a pattern such as `'src/*.rs'` names nothing in the selected tree or index, the entire command is refused before any file is written.
 - `checkout` of a branch name switches to it only when a local branch exists, and checks out that branch's commit even when a tag has the same name, as native git does; otherwise `HEAD` is detached at the revision. No branches are created.
 - Packs are written as received, plus the delta bases a thin pack names, as `git index-pack --fix-thin` does; no objects are unpacked loose.
 

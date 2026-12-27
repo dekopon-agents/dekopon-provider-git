@@ -4018,6 +4018,114 @@ fn a_folder_named_in_brackets_is_a_name() {
     assert_eq!(pool_entries(&pool_dir), before);
 }
 
+#[test]
+fn checkout_restores_only_the_exact_name() {
+    let fx = fixture();
+    let pool_dir = fx.dir("literal");
+    let wide = pool_dir.join("wide");
+    std::fs::create_dir_all(&wide).unwrap();
+    ok(&wide, &["init", "-q", "-b", "main"]);
+    let paths = [
+        "pages/[id].tsx",
+        "pages/i.tsx",
+        "pages/d.tsx",
+        "a*b.txt",
+        "a?b.txt",
+        r"a\xb.txt",
+        "axb.txt",
+        "[id]-old/a",
+        "[id]-old/sub/b",
+        "i-old/a",
+        "[id]-older/a",
+    ];
+    for path in paths {
+        write(&wide.join(path), b"committed\n");
+    }
+    commit_all(&wide, "literal names", 1_700_000_000);
+    let pool = Dir::new(&pool_dir);
+    for path in [
+        "pages/[id].tsx",
+        "a*b.txt",
+        "a?b.txt",
+        r"a\xb.txt",
+        "[id]-old",
+        "./[id]-old/",
+    ] {
+        for args in [
+            &["checkout", "--", path][..],
+            &["checkout", "HEAD", "--", path],
+            &["checkout", "HEAD", path],
+        ] {
+            for deleted in [false, true] {
+                for file in paths {
+                    write(&wide.join(file), b"staged\n");
+                }
+                ok(&wide, &["add", "-A"]);
+                for file in paths {
+                    write(&wide.join(file), b"edited\n");
+                }
+                if deleted {
+                    let named = wide.join(path);
+                    if named.is_dir() {
+                        std::fs::remove_dir_all(named).unwrap();
+                    } else {
+                        std::fs::remove_file(named).unwrap();
+                    }
+                }
+                let theirs = twin(&pool_dir, "native");
+                ok(&theirs, &[&["--literal-pathspecs"], args].concat());
+                call(&pool, &fx, "wide", args).unwrap();
+                assert_eq!(state(&wide), state(&theirs), "{args:?}, deleted={deleted}");
+            }
+        }
+    }
+}
+
+#[test]
+fn checkout_requires_an_exact_name_in_the_selected_source_before_writing() {
+    let fx = fixture();
+    let pool_dir = fx.dir("unmatched");
+    let wide = pool_dir.join("wide");
+    write(&wide.join("src/lib.rs"), b"committed\n");
+    ok(&wide, &["init", "-q", "-b", "main"]);
+    commit_all(&wide, "source", 1_700_000_000);
+    write(&wide.join("src/lib.rs"), b"edited\n");
+    let pool = Dir::new(&pool_dir);
+    let refuse = |args: &[&str], path: &str| {
+        let before = pool_entries(&pool_dir);
+        let error = call(&pool, &fx, "wide", args).unwrap_err();
+        assert_eq!(pool_entries(&pool_dir), before, "{args:?}");
+        assert_eq!(
+            error,
+            (
+                129,
+                format!(
+                    "error: git checkout: glob pathspec '{path}' is not supported by this provider; name files and directories relative to the repository root"
+                )
+            )
+        );
+    };
+    for path in ["src/*.rs", "src/*.rs/..", "*/..", "*/../src/lib.rs"] {
+        refuse(&["checkout", "--", path], path);
+        refuse(&["checkout", "--", "src/lib.rs", path], path);
+        refuse(&["checkout", "HEAD", "--", "src/lib.rs", path], path);
+    }
+    // The literal name exists only in the index. HEAD must still refuse it.
+    write(&wide.join("src/*.rs"), b"staged\n");
+    ok(&wide, &["--literal-pathspecs", "add", "src/*.rs"]);
+    write(&wide.join("src/*.rs"), b"edited\n");
+    refuse(&["checkout", "HEAD", "--", "src/*.rs"], "src/*.rs");
+    call(&pool, &fx, "wide", &["checkout", "--", "src/*.rs"]).unwrap();
+    assert_eq!(std::fs::read(wide.join("src/*.rs")).unwrap(), b"staged\n");
+    assert_eq!(std::fs::read(wide.join("src/lib.rs")).unwrap(), b"edited\n");
+    // Now only HEAD has the name.
+    commit_all(&wide, "literal star", 1_700_000_001);
+    ok(&wide, &["--literal-pathspecs", "rm", "-q", "src/*.rs"]);
+    refuse(&["checkout", "--", "src/*.rs"], "src/*.rs");
+    call(&pool, &fx, "wide", &["checkout", "HEAD", "--", "src/*.rs"]).unwrap();
+    assert_eq!(std::fs::read(wide.join("src/*.rs")).unwrap(), b"staged\n");
+}
+
 /// What a path-limited checkout refuses, it refuses whole, with the edited file it also names
 /// left as it was: a path nothing matches, in native git's words, and work it can't bring back.
 #[test]
