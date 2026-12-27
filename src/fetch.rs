@@ -690,10 +690,13 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         Ok(())
     }
 
-    fn commit_of(odb: &mut Odb<'_, P>, rev: &str) -> Result<Option<ObjectId>, GitError> {
+    fn commit_of(&self, odb: &mut Odb<'_, P>, rev: &str) -> Result<Option<ObjectId>, GitError> {
         match odb.revision(rev)? {
             Ok(id) => odb.peel(id, Kind::Commit),
-            Err(miss @ Miss::Cut { .. }) => Err(miss.error(rev)),
+            Err(miss @ Miss::Cut { .. }) => {
+                let repository = (!self.cwd.is_empty()).then_some(self.cwd.as_str());
+                Err(miss.error(rev, repository))
+            }
             Err(_) => Ok(None),
         }
     }
@@ -753,7 +756,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         };
         let commit = match branch {
             Some(id) => odb.peel(id, Kind::Commit)?,
-            None => Self::commit_of(&mut odb, rev)?,
+            None => self.commit_of(&mut odb, rev)?,
         }
         .ok_or_else(|| {
             GitError::exit1(format!(
@@ -838,7 +841,8 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             .read_file("HEAD")?
             .unwrap_or_default();
         let mut odb = Odb::with_head(self.io.at(&location.common), head);
-        let commit = Self::commit_of(&mut odb, &rev)?
+        let commit = self
+            .commit_of(&mut odb, &rev)?
             .ok_or_else(|| GitError::fatal(format!("invalid reference: {rev}")))?;
         let raw = odb
             .commit(&commit)?
@@ -947,7 +951,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         // HEAD's tree lacks, or holds with another blob or mode. A path-limited checkout
         // replaces the entries it names, as native git's does.
         let staged: BTreeSet<Vec<u8>> = if partial.is_none() && old_index.is_some() {
-            let head = match Self::commit_of(odb, "HEAD")? {
+            let head = match self.commit_of(odb, "HEAD")? {
                 Some(head) => {
                     let tree = odb.peel(head, Kind::Tree)?.ok_or_else(|| {
                         GitError::fatal(format!("reference is not a tree: {head}"))

@@ -228,7 +228,7 @@ pub fn read<P: Pool>(pool: &P, input: &ReadInput) -> Outcome {
         Ok(None) => (None, odb::Odb::open(io.at(&gitdir), shown)),
         Err(error) => (None, Err(error)),
     };
-    let mut out = run::Out::new(limits.hint);
+    let mut out = run::Out::new(limits.hint, input.repository.as_deref());
     let (result, stats) = match opened {
         Err(error) => (Err(error), Stats::default()),
         Ok(mut odb) => {

@@ -1982,20 +1982,18 @@ fn a_shallow_clones_oldest_commit_says_to_deepen() {
     let (oldest, newest) = (&commits[commits.len() - 2], &commits[commits.len() - 1]);
     same(&repo, &["show", newest]);
     let message = native(&repo, &["log", "-1", oldest]).stdout;
+    let hint = format!(
+        "This clone is shallow and does not hold this commit's parent, so there is no patch to show. Run git fetch --deepen 1 origin {oldest}, then show it again.\n"
+    );
+    let root = git(&Dir::new(&repo), None, &["show", oldest]);
+    assert!(root.stdout.ends_with(hint.as_bytes()));
+    let hint = hint.replace("git fetch", "git -C shallow.git fetch");
     for spec in [oldest.as_str(), &oldest[..8], "main~1"] {
         let got = run(&repo, &["show", spec]);
         assert_eq!(status(&got), 0);
         let rest = got.stdout.strip_prefix(message.as_slice()).unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(rest),
-            format!(
-                "\nThis clone is shallow and does not hold this commit's parent, so there is no patch to show. Run git fetch --deepen 1 origin {oldest}, then show it again.\n"
-            )
-        );
+        assert_eq!(String::from_utf8_lossy(rest), format!("\n{hint}"));
     }
-    let hint = format!(
-        "This clone is shallow and does not hold this commit's parent, so there is no patch to show. Run git fetch --deepen 1 origin {oldest}, then show it again.\n"
-    );
     let shown = |args: &[&str]| String::from_utf8(run(&repo, args).stdout).unwrap();
     let message = String::from_utf8(message).unwrap();
     assert_eq!(
@@ -2054,6 +2052,9 @@ fn a_revision_past_the_end_of_a_shallow_clone_says_how_far_to_deepen() {
         let refusal = format!(
             "fatal: This clone is shallow and does not hold the parent of commit {cut}. Run git fetch --deepen {missing} origin {cut}, then try again."
         );
+        let root = git(&Dir::new(repo), None, &["diff", &rev, "HEAD"]);
+        assert_eq!(message(&root), refusal);
+        let refusal = refusal.replace("git fetch", "git -C pr976.git fetch");
         let (not, path) = (format!("^{rev}"), format!("{rev}:README.md"));
         for args in [
             &["rev-parse", &rev][..],
