@@ -265,6 +265,8 @@ fn other_git_commands_are_refused_by_name() {
             "A leading / is the workspace root",
             "log --decorate",
             "checkout -- FILE",
+            "git checkout -- 'pages/[id].tsx'",
+            "A folder restores every tracked file under it.",
             "worktree add",
         ] {
             assert!(stdout.contains(line), "{line}: {stdout}");

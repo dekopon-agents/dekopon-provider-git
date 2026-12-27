@@ -967,22 +967,8 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             BTreeSet::new()
         };
         if let Some(args) = partial {
-            let specs = args
-                .iter()
-                .map(|arg| Pathspec::parse("checkout", std::slice::from_ref(arg)))
-                .collect::<Result<Vec<_>, _>>()?;
-            let missed: Vec<String> = args
-                .iter()
-                .zip(&specs)
-                .filter(|(_, spec)| !target.keys().any(|path| spec.file(path)))
-                .map(|(arg, _)| {
-                    format!("error: pathspec '{arg}' did not match any file(s) known to git")
-                })
-                .collect();
-            if !missed.is_empty() {
-                return Err(GitError::exit1(missed.join("\n")));
-            }
-            target.retain(|path, _| specs.iter().any(|spec| spec.file(path)));
+            let spec = Pathspec::checkout(args, &target)?;
+            target.retain(|path, _| spec.file(path));
         }
         if matches!(source, Source::Index) {
             for path in target.keys() {
