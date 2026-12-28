@@ -2,6 +2,8 @@
 //! can read the pool but never reach the network; `git.hash` imports nothing. Only `git.fetch`
 //! imports HTTP, and only it writes.
 
+#![cfg(test)]
+
 use dekopon_broker_host::{BrokerHostError, StorageRejection};
 use dekopon_git_provider::{Fetch, GitProvider, Hash, Read};
 use dekopon_provider_sdk::provider::{self, Capabilities, Capability, ImportSet, Needs, Provider};

@@ -260,7 +260,10 @@ impl<'a, P: Pool> Odb<'a, P> {
         at: u64,
     ) -> Result<(gix_pack::data::Entry, Vec<u8>), GitError> {
         let Odb { io, packs, .. } = self;
-        let pack = &mut packs.as_mut().expect("packs are loaded")[pack];
+        let pack = packs
+            .as_mut()
+            .and_then(|packs| packs.get_mut(pack))
+            .ok_or_else(|| corrupt(format_args!("missing pack {pack} for entry at {at}")))?;
         let next = pack.offsets.partition_point(|&offset| offset <= at);
         let end = pack.offsets.get(next).copied().unwrap_or(pack.data_end);
         if at < 12 || end <= at || end > pack.data_end {
@@ -421,33 +424,35 @@ impl<'a, P: Pool> Odb<'a, P> {
     }
 
     fn loose_names(&mut self, fan: &str) -> Result<&[String], GitError> {
-        if self.loose_dirs.is_none() {
-            let dirs = self
-                .io
-                .list("objects")?
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|entry| crate::pool::is_dir(&entry.stat) && entry.name.len() == 2)
-                .map(|entry| (entry.name, None))
-                .collect();
-            self.loose_dirs = Some(dirs);
-        }
-        let dirs = self.loose_dirs.as_mut().expect("listed above");
+        let dirs = match &mut self.loose_dirs {
+            Some(dirs) => dirs,
+            slot @ None => {
+                let dirs = self
+                    .io
+                    .list("objects")?
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|entry| crate::pool::is_dir(&entry.stat) && entry.name.len() == 2)
+                    .map(|entry| (entry.name, None))
+                    .collect();
+                slot.insert(dirs)
+            }
+        };
         let Some(names) = dirs.get_mut(fan) else {
             return Ok(&[]);
         };
-        if names.is_none() {
-            let listed = self
-                .io
-                .list(&format!("objects/{fan}"))?
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|entry| !crate::pool::is_dir(&entry.stat) && entry.name.len() == 38)
-                .map(|entry| entry.name)
-                .collect();
-            *names = Some(listed);
+        if let Some(listed) = names {
+            return Ok(listed);
         }
-        Ok(names.as_deref().unwrap_or_default())
+        let listed = self
+            .io
+            .list(&format!("objects/{fan}"))?
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|entry| !crate::pool::is_dir(&entry.stat) && entry.name.len() == 38)
+            .map(|entry| entry.name)
+            .collect();
+        Ok(names.insert(listed))
     }
 
     pub(crate) fn default_abbrev(&mut self) -> Result<usize, GitError> {

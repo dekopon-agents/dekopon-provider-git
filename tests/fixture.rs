@@ -1,6 +1,8 @@
 //! The provider against native git on the PR #976 fixture and on small synthetic repositories.
 //! Every comparison is byte for byte on stdout, and on the exit status.
 
+#![cfg(test)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -1096,6 +1098,43 @@ fn synthetic_diffs_match_native() {
             ],
         );
     }
+}
+
+#[test]
+fn a_missing_subtree_fails_only_walks_that_need_it() -> std::io::Result<()> {
+    let repo = &bare("missing-subtree.git");
+    let old = tree(repo, &[file("a", b"before")], "");
+    let new = tree(repo, &[file("a", b"after"), file("z/file", b"added")], "");
+    let first = commit(repo, &old, &[], "first\n", "1700000000 +0000");
+    let second = commit(repo, &new, &[&first], "second\n", "1700000001 +0000");
+    set_ref(repo, "refs/heads/main", &second);
+    let loose = |id: &str| repo.join("objects").join(&id[..2]).join(&id[2..]);
+    let subtree = piped(repo, &["rev-parse", "HEAD:z"], &[], &[]);
+    std::fs::remove_file(loose(&subtree))?;
+
+    let filtered = same(
+        repo,
+        &["diff", "--name-status", "HEAD~1", "HEAD", "--", "a"],
+    );
+    assert_eq!(filtered.stdout, b"M\ta\n");
+    // History simplification stops at the first difference, before reaching z.
+    let log = run(repo, &["log", "-1", "--format=%s", "--", "a", "z"]);
+    assert_eq!(status(&log), 0, "{}", message(&log));
+    assert_eq!(log.stdout, b"second\n");
+
+    let missing = format!("unable to read tree ({subtree})");
+    refused(repo, &["diff", "HEAD~1", "HEAD"], 128, &missing);
+    refused(repo, &["diff", "HEAD", "HEAD~1", "--", "z"], 128, &missing);
+    refused(repo, &["log", "--", "z"], 128, &missing);
+
+    std::fs::remove_file(loose(&first))?;
+    refused(
+        repo,
+        &["log"],
+        128,
+        &format!("Failed to traverse parents of commit {second}"),
+    );
+    Ok(())
 }
 
 #[test]
@@ -2344,6 +2383,28 @@ fn repack(repo: &Path) {
         .status()
         .unwrap();
     assert!(done.success());
+}
+
+#[test]
+fn log_reports_a_damaged_pack_entry() -> std::io::Result<()> {
+    let repo = &bare("damaged-pack.git");
+    let root = tree(repo, &[file("a", b"contents")], "");
+    let head = commit(repo, &root, &[], "packed\n", "1700000000 +0000");
+    set_ref(repo, "refs/heads/main", &head);
+    repack(repo);
+    let args = ["log", "--format=%s"];
+    assert_eq!(same(repo, &args).stdout, b"packed\n");
+    // Keep the index, but leave room only for the pack header and trailer.
+    for entry in std::fs::read_dir(repo.join("objects/pack"))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "pack") {
+            let pack = std::fs::read(&path)?;
+            std::fs::remove_file(&path)?;
+            std::fs::write(path, &pack[..32])?;
+        }
+    }
+    refused(repo, &args, 128, ".pack: no entry at");
+    Ok(())
 }
 
 #[test]

@@ -2,6 +2,8 @@
 //! workspace-shaped pool, against `git http-backend` on loopback, each compared with native git
 //! fetching the same wants from the same server.
 
+#![cfg(test)]
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
