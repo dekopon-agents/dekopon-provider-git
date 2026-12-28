@@ -633,28 +633,19 @@ fn walk<P: Pool>(
         None => Vec::new(),
     };
     let (mut i, mut j) = (0, 0);
-    while changes.len() < limit && (i < old_entries.len() || j < new_entries.len()) {
-        let order = match (old_entries.get(i), new_entries.get(j)) {
-            (Some(a), Some(b)) => tree_order(a, b),
-            (Some(_), None) => Ordering::Less,
-            (None, _) => Ordering::Greater,
+    while changes.len() < limit {
+        let (entry, a, b) = match (old_entries.get(i), new_entries.get(j)) {
+            (Some(a), Some(b)) => match tree_order(a, b) {
+                Ordering::Less => (a, Some(a), None),
+                Ordering::Greater => (b, None, Some(b)),
+                Ordering::Equal => (a, Some(a), Some(b)),
+            },
+            (Some(a), None) => (a, Some(a), None),
+            (None, Some(b)) => (b, None, Some(b)),
+            (None, None) => break,
         };
-        let (a, b) = match order {
-            Ordering::Less => {
-                i += 1;
-                (Some(&old_entries[i - 1]), None)
-            }
-            Ordering::Greater => {
-                j += 1;
-                (None, Some(&new_entries[j - 1]))
-            }
-            Ordering::Equal => {
-                i += 1;
-                j += 1;
-                (Some(&old_entries[i - 1]), Some(&new_entries[j - 1]))
-            }
-        };
-        let entry = a.or(b).expect("one side is present");
+        i += usize::from(a.is_some());
+        j += usize::from(b.is_some());
         let len = base.len();
         base.extend_from_slice(&entry.0);
         let is_tree = entry.1 & MODE_TYPE == MODE_TREE;

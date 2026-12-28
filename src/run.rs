@@ -973,12 +973,11 @@ pub(crate) fn log<P: Pool>(
         let commit = walk
             .commits
             .get(id)
-            .cloned()
-            .expect("shown commits are parsed");
+            .ok_or_else(|| GitError::fatal(format!("bad object {id}")))?;
         let decoration = names
             .get(id)
             .map_or_else(String::new, |names| format!(" ({})", names.join(", ")));
-        render(walk.odb, *id, &commit, look, &decoration, &mut text)?;
+        render(walk.odb, *id, commit, look, &decoration, &mut text)?;
         text.extend_from_slice(look.end());
         out.put(&text)?;
         text.clear();

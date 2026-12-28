@@ -1,5 +1,7 @@
 //! The command line the agent types, as the broker proposes it.
 
+#![cfg(test)]
+
 use dekopon_git_provider::GitProvider;
 use dekopon_provider_sdk::{CommandRunOutcome, provider};
 use serde_json::{Value, json};
