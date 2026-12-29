@@ -14,7 +14,7 @@ use crate::index::{self, Entries, GITLINK, Tracked};
 use crate::layout::{self, Location};
 use crate::odb::{Odb, refname_ok};
 use crate::pack;
-use crate::pool::{FETCH_LIMITS, Io, Limits, Op, Pool, Stats, is_dir, join, limit_name};
+use crate::pool::{Io, Op, Pool, is_dir, join, limit_name};
 use crate::remote::{Depth, Remote, RemoteRef, Traffic, Transport, Want};
 use crate::repo;
 use crate::revs::Miss;
@@ -33,17 +33,6 @@ pub enum FetchCommand {
 }
 
 impl FetchCommand {
-    const fn limits(self) -> Limits {
-        let hint = match self {
-            Self::Checkout => "; check out fewer paths with checkout REV -- PATH...",
-            Self::Clone | Self::Fetch | Self::Worktree => "",
-        };
-        Limits {
-            hint,
-            ..FETCH_LIMITS
-        }
-    }
-
     pub(crate) fn parse(word: &str) -> Option<Self> {
         Some(match word {
             "clone" => Self::Clone,
@@ -75,7 +64,6 @@ pub struct FetchInput {
 pub struct FetchOutcome {
     pub stdout: Vec<u8>,
     pub error: Option<GitError>,
-    pub stats: Stats,
     pub traffic: Traffic,
 }
 
@@ -95,7 +83,7 @@ pub fn run<P: Pool, T: Transport>(
     input: &FetchInput,
 ) -> FetchOutcome {
     let cwd = crate::input::directory(input.repository.as_deref());
-    let io = Io::with_limits(pool, String::new(), input.command.limits());
+    let io = Io::new(pool, pack::FETCH_OBJECT_CAP);
     let mut ctx = Ctx {
         io,
         transport,
@@ -116,7 +104,6 @@ pub fn run<P: Pool, T: Transport>(
     FetchOutcome {
         stdout: ctx.out.into_bytes(),
         error: result.err(),
-        stats: ctx.io.stats(),
         traffic: ctx.traffic,
     }
 }
@@ -1267,7 +1254,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             target.clone()
         };
         let index_bytes = index::write(&all)?;
-        let usage = self.io.usage()?;
+        let usage = self.io.usage();
         let what = match source {
             Source::Commit(commit) => commit.to_string(),
             Source::Index => "the index".to_owned(),
@@ -1455,23 +1442,6 @@ pub(crate) fn local_name(remote: &str) -> String {
 mod tests {
     use super::{local_name, repository_path};
     use dekopon_provider_sdk::provider::endpoint::Base;
-
-    #[test]
-    fn only_a_checkout_limit_suggests_fewer_paths() {
-        use super::{FetchCommand::*, Io};
-        let pool = crate::Dir::new(".");
-        for command in [Clone, Fetch, Checkout, Worktree] {
-            let mut limits = command.limits();
-            limits.calls = 0;
-            let io = Io::with_limits(&pool, String::new(), limits);
-            let error = io.stat("app").unwrap_err().to_string();
-            assert!(error.contains("workspace calls"));
-            assert_eq!(
-                error.contains("checkout REV -- PATH..."),
-                command == Checkout
-            );
-        }
-    }
 
     #[test]
     fn repositories_are_owner_and_name_on_the_configured_origin() {

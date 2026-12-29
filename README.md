@@ -106,30 +106,23 @@ Other differences:
 
 ## Limits
 
-Each call reads the pool through range reads directed by the pack indexes. Every byte and call is counted. Native git has no such limits. A call that would cross one fails with exit 128, naming the limit, and writes nothing. The next call runs normally.
+The provider places no cumulative byte or call limit on workspace access. The broker still limits fuel, time and memory. A read or hash that exceeds one of the following limits exits 128 and names the limit.
 
 | Limit | Value |
 |---|---|
-| Bytes read from the workspace (the broker's default `maxReadBytesPerInvocation`) | 16 MiB; `status` 262,144,000 |
-| Workspace calls (`maxHostCallsPerInvocation`) | 4,096; `status` 400,000 |
 | Output | 8 MiB |
 | One object | 8 MiB |
 | Stdin to `git.hash` | 16 MiB |
 
-How the budget is spent:
+### Reading large repositories
 
-- Every call reads each `.idx` file whole, about 28 bytes per object. That is 660 KB for dekopon's 23,000 objects. A repository past roughly 500,000 objects spends the whole budget on its indexes.
+- Pack indexes direct range reads. Each `.idx` file takes about 28 bytes per object to read.
 - Pack entries are read by exact extent. Read-ahead grows only while reads run in sequence, as in a commit walk.
 - Finding renames reads every added and deleted file, even for `--name-only`. A refusal there names `--no-renames`, which skips it.
 - `--decorate` and `--all` read every ref and what it points at. Past a limit, leave `--decorate` out, or name the branches instead of `--all`.
-- `status` reads every tracked file whose size is right, in three calls each, and lists each directory. Its limits are those of `git.fetch`, so it can read what a checkout wrote. A refusal there names `git status -- PATH`. At the broker's defaults the broker refuses first, past about 1,300 files or 16 MiB; name a part, or raise its limits as for [such checkouts](#limits-1).
+- `status` lists directories and reads tracked files whose sizes match the index. Use `git status -- PATH` to check part of the tree.
 - `log -- PATH` reads the trees on the way to PATH for each commit it walks. Past a limit, use `-n N` or a range.
 - `--stat` or `--numstat` together with a patch reads each changed blob larger than the 1 MiB object cache twice.
-- The provider's limits, but for `status`, are the broker's defaults. If an operator lowers `maxReadBytesPerInvocation` or `maxHostCallsPerInvocation`, the host refuses first and the call fails as a host error, without the provider's message.
-- Reading needs no bound on pack size: one 46.6 MB pack reads within the budget, as four 16 MiB packs do. Writing packs into the pool is bounded by the broker's `maxFileBytes` (16 MiB by default), so stage them with `git clone --bare URL app.git && git -C app.git repack -adq --max-pack-size=16m`.
-- On dekopon's own history, the reads for each commit diff were:
-  - 500 commit diffs ran with a median of 0.9 MB read in 101 calls;
-  - the largest diff read 6.4 MB.
 
 ## Fetching
 
@@ -159,7 +152,7 @@ The repository and the trees these leave are native git's; their progress text i
 - **Shallow by default.** `clone` and `fetch` fetch at depth 1 unless given `--depth N` or `--deepen N`. `log BASE..HEAD` prints what is present. If `diff A...B` finds no merge base and reaches a cut commit, it suggests `git fetch --deepen 200 origin SHA_A SHA_B`. Repeat if needed. To compare the tips directly, use `git diff A B`.
 - **Missing revisions.** Reads stay local. For a branch or tag the clone lacks, the error lists up to five branches and suggests a fetch if there is an origin. After `git -C app fetch origin feature`, use `git -C app diff main...origin/feature`. A missing full commit ID gets a fetch by ID, including in `SHA:PATH` and `SHA^1`. A parent may then need a deeper fetch. Without an origin, shallow history is still reported and no fetch is suggested.
 - **Refs are kept.** A fetch by SHA keeps it as `refs/fetched/SHA`; `refs/heads/X` lands as `refs/remotes/origin/X`, `refs/tags/X` as itself, any other `refs/Y` as `refs/remotes/origin/Y`. Every ref is sent as a have on the next fetch, so the server sends only what is new. Refspecs with `:` or `+` are refused (129), and tags are not followed.
-- **What the server sends is checked.** Ref names must be valid git ref names, `shallow` lines must be object ids, and the pack is verified end to end before anything is written; it is stored under its own checksum. A tree entry named `.`, `..`, `.git` or holding `/` or NUL is refused before the checkout writes anything.
+- **Incoming data.** Ref names must be valid git ref names and `shallow` lines must be object ids. Before writing, the provider inflates entries, resolves deltas and hashes each object. It rejects truncated packs and invalid compressed data. It trusts the incoming pack checksum and computes a new one when it adds missing bases. A tree entry named `.`, `..`, `.git` or holding `/` or NUL is refused before the checkout writes anything.
 - **Working trees** have no mode bits and no symlinks: an executable is a plain file, and a symlink is a file holding its target, as git writes it under `core.symlinks=false`. The config says so (`core.filemode=false`, `core.symlinks=false`), so native git reads them as clean. The index carries sizes but no timestamps, so native `git status` refreshes it once.
 - **Local changes.** A checkout without paths that would overwrite a modified tracked file is refused with native git's message, exit 1, and writes nothing. So is any checkout that would overwrite an untracked file. A full checkout is also refused when it would replace or remove a staged change, an index entry that differs from `HEAD`. Where the new revision leaves that path as `HEAD` has it, native git keeps the staged change; this provider refuses. A checkout with paths replaces what it names, edited or staged, as native git's does. Where a directory or an untracked file stands in the place of a named file, it is refused; native git deletes them. An unmerged index is refused for every checkout with native git's `error: you need to resolve your current index first`, exit 1, and so is a split index (`core.splitIndex`), which this provider doesn't read, exit 128; both write nothing. Submodules are not checked out: a submodule's path is an empty directory, and a checkout that would remove it or put a file there is refused the same way when anything else is there.
 
@@ -169,11 +162,10 @@ Every write goes through the workspace's staged files, which reserve quota as th
 
 - A fetch receives the whole pack before it writes anything. If its pack, index, `shallow` file or refs do not fit, the staged file is discarded, refs and `shallow` stay as they were, and no other file is touched.
 - A checkout adds up the bytes and entries its tree needs and compares them with the workspace's `usage` before it queues anything. Each file it writes, the index and `HEAD` keep their bytes and an entry until the call ends, beside what they replace, and what it removes frees nothing until then. If they don't fit, it refuses up front, naming the limit and the shortfall. A file it would not remove, where its tree needs a directory, refuses it up front too.
-- When a broker's per-invocation budget runs out, the call fails with the broker's own `storage-quota` rejection.
 
 ### All or nothing
 
-`clone`, `checkout` and `worktree add` queue their changes with the broker, which applies all of them when the call succeeds, or none. A call that fails, or that the broker kills (out of fuel or budget, or the broker itself stopped), leaves the workspace as it was. There is nothing to remove before trying again, and its quota comes back when the call ends, or when the broker next starts.
+`clone`, `checkout` and `worktree add` queue their changes with the broker, which applies all of them when the call succeeds, or none. A call that fails, or that the broker kills (out of fuel or time, or the broker itself stopped), leaves the workspace as it was. There is nothing to remove before trying again, and its quota comes back when the call ends, or when the broker next starts.
 
 - **`clone` and `worktree add`** build in directories only the call sees: DIR, with any missing parents, and a new worktree's entry under `worktrees/`. Each appears whole. DIR must be missing or an empty directory when the call starts, and again when it lands.
 - **`checkout REV`** replaces or removes a file only while it is the very file the checkout read, and writes a new file only where nothing is. The index and `HEAD` are held to the same condition. It writes only the paths whose blob changed; `checkout [REV] -- PATH...` also writes a named file that is missing or whose bytes differ. A directory it empties goes too, unless another writer has put something in it.
@@ -190,28 +182,16 @@ Like native git's work tree, the workspace has no lock against other writers. If
 
 ### Limits
 
-Two sets of limits apply. The broker's are set once for every capability of every provider: an operator cannot raise them for `git.fetch` alone. The provider's are its own and fixed.
+The provider caps each object at 100 MiB for `git.fetch`. The broker also limits fuel, time, response size, memory and workspace storage.
 
-| The broker's, for every capability | Default | Bounds |
+| Broker setting | Default | Bounds |
 |---|---|---|
-| `storage.maxReadBytesPerInvocation` | 16 MiB | bytes one call reads from the workspace |
-| `storage.maxWriteBytesPerInvocation` | 16 MiB | bytes one call writes |
-| `storage.maxHostCallsPerInvocation` | 4,096 | workspace calls in one call |
 | `hostLimits.maxHttpResponseBytes` | 4 MiB | one response, so one pack |
 | `hostLimits.maxMemoryBytes` | 64 MiB | guest memory, which holds the pack while it is indexed |
 | `storage.fs.perPool` `maxBytes`, `maxFiles`, `maxFileBytes` | 250 MiB, 100,000, 100 MiB | the pool |
 
-| The provider's own, for `git.fetch` | Value |
-|---|---|
-| Bytes read, and bytes written, in one call | 262,144,000 |
-| Workspace calls in one call | 400,000 |
-| One object | 100 MiB |
+The pack must fit both `hostLimits.maxHttpResponseBytes` and the capability's `http.maxResponseBytes`. The workspace needs room for the pack, index and checked-out files together. Use `git clone --bare OWNER/REPO` to skip the working tree.
 
-- **At the broker's defaults** a clone or fetch of a pack under 4 MiB works, but a large project's tree does not check out. A `worktree add` of a review-sized tree (885 files, 21 MB) takes about 590 workspace calls, 23.7 MB of reads and 21.6 MB of writes, past the 16 MiB read and write budgets. A `clone` of it takes about 580 calls and 32.1 MB of writes, its 10.5 MB pack included. The broker refuses the call with its own `storage-quota` rejection, which names only the class of failure, not the limit or the provider's message, and nothing is left at DIR.
-- **To check out such trees**, raise the three per-invocation budgets, for example to the provider's 262,144,000 bytes and 400,000 calls, and `hostLimits.maxHttpResponseBytes` with the capability's `http.maxResponseBytes` above the largest pack. This raises them for every capability. `git.read` keeps its own 16 MiB and 4,096 calls for every command but `status` (see [Limits](#limits)), so a read is bounded the same either way.
-- **A checkout with paths** takes three workspace calls for each named file it leaves as it is, and reads the file: 2,449 calls for a directory of 800 files with two edited. At the broker's defaults, naming more than about 1,300 files, or 16 MiB of them, is refused with nothing written; name fewer.
-- **The pool's limits** are the ones the provider names when it refuses: limit, used, cap and requested, as in [Quota](#quota-refuse-never-evict).
-- A broker below the provider's own limits refuses first. A provider limit refuses with exit 128 and names itself; a broker budget refuses as above.
 - **Path names must be UTF-8**, because the workspace's file names are. A `clone`, `checkout` or `worktree add` whose tree holds a name that is not, even outside the paths a path-limited checkout names, is refused with exit 128, naming the path in git's quoting, before it writes anything. Native git would check it out.
 
 ### Differences from native git
@@ -230,7 +210,7 @@ DEKOPON_PROVIDER_COMPONENT=$PWD/git-provider.wasm cargo test --locked
 DEKOPON_BROKERD=dekopon-brokerd python3 tests/verify_broker.py
 ```
 
-`tests/verify_broker.py` needs `dekopon-brokerd` of the release `Cargo.toml` pins (0.128.0) and `git http-backend`. CI does not run it. It checks every capability through the broker against native git, with `git.fetch` cloning and fetching from `git http-backend` on loopback with a test credential bound as `httpBasic`. Its review section checks out a generated review-sized repository at the broker's default budgets, then with them raised, and prints the timings. It then ends clones early (out of fuel, at a budget, and with the broker killed) and checks that nothing is left and the next clone succeeds.
+`tests/verify_broker.py` needs `dekopon-brokerd` of the release `Cargo.toml` pins (0.128.0) and `git http-backend`. CI does not run it. It checks every capability through the broker against native git, with `git.fetch` cloning and fetching from `git http-backend` on loopback with a test credential bound as `httpBasic`. Its review section checks out a generated review-sized repository with two sets of broker limits, and prints the timings. It then ends clones early (out of fuel, at a budget, and with the broker killed) and checks that nothing is left and the next clone succeeds.
 
 The tests compare the provider with native `git`, which must be on `PATH`. They use the committed fixture of dekopon PR #976 (`tests/fixtures/build-pr976.sh` rebuilds it) and small repositories built at test time. `tests/fetch.rs` serves its repositories with `git http-backend` on loopback, and runs `git.fetch` on the broker's own workspace pools (`dekopon-storage-host`).
 
@@ -239,4 +219,4 @@ The tests compare the provider with native `git`, which must be on `PATH`. They 
 - `GIT_PROVIDER_STAGE_REPO=path/to/clone.git` stages another repository.
 - `GIT_PROVIDER_SWEEP=1` adds a sweep of 500 commit diffs.
 
-`GIT_PROVIDER_SWEEP_REPO=path cargo test --test fixture -- --ignored` runs the same sweep natively and reports reads per call.
+`GIT_PROVIDER_SWEEP_REPO=path cargo test --test fixture -- --ignored` runs the same sweep natively.

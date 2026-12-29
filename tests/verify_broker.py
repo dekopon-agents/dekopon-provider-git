@@ -1219,17 +1219,12 @@ def main():
 
         heavy = heavy_repo(scratch)
         stage(heavy, pool_tree(home), "repos/heavy.git")
-        broker = Broker(home, {"git.read": READ_GRANT, "git.hash": {}})
+        broker = Broker(home, {"git.read": READ_GRANT, "git.hash": {}}, limits=FETCH_LIMITS)
         try:
-            stdout, response, _ = broker.run(["-C", "repos/heavy.git", "diff", "main~1", "main"])
-            result = invoked(response)["result"]
-            assert (stdout, status_of(result)) == (b"", 128), response
-            assert "16 MiB" in result["detail"]["message"], response
-            print(f"read limit: {result['detail']['message']}")
+            check(broker, heavy, "repos/heavy.git", ["diff", "main~1", "main"])
             check(broker, heavy, "repos/heavy.git", ["diff", "main~1", "main", "--", "small.txt"])
             stdout, response, _ = broker.run(["hash-object", "--stdin"], stdin=b"")
             assert stdout == b"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\n", response
-            print("after the refusal the broker serves the next calls")
         finally:
             broker.stop()
 
