@@ -51,6 +51,10 @@ pub(crate) fn origin_url<P: Pool>(io: &Io<'_, P>) -> Result<Option<String>, GitE
     Ok(None)
 }
 
+pub(crate) fn has_origin<P: Pool>(io: &Io<'_, P>) -> Result<bool, GitError> {
+    Ok(origin_url(io)?.is_some_and(|url| !url.is_empty()))
+}
+
 pub(crate) fn write_ref<P: Pool>(
     io: &Io<'_, P>,
     name: &str,

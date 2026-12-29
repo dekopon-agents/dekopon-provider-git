@@ -4,6 +4,7 @@ use gix_object::Kind;
 use crate::error::GitError;
 use crate::odb::Odb;
 use crate::pool::Pool;
+use crate::run::{git_command, shell_word};
 
 pub(crate) enum Miss {
     Unknown,
@@ -22,10 +23,23 @@ pub(crate) enum Miss {
 }
 
 impl Miss {
-    pub(crate) fn error(self, arg: &str, repository: Option<&str>) -> GitError {
+    pub(crate) fn error<P: Pool>(
+        self,
+        odb: &mut Odb<'_, P>,
+        arg: &str,
+        repository: Option<&str>,
+    ) -> GitError {
         match self {
-            Self::Unknown => GitError::ambiguous(arg),
-            Self::InvalidName(rev) => GitError::fatal(format!("invalid object name '{rev}'.")),
+            Self::Unknown => odb.missing(
+                arg.strip_prefix('^').unwrap_or(arg),
+                repository,
+                GitError::ambiguous(arg),
+            ),
+            Self::InvalidName(rev) => odb.missing(
+                &rev,
+                repository,
+                GitError::fatal(format!("invalid object name '{rev}'.")),
+            ),
             Self::NoPath { rev, path } => {
                 GitError::fatal(format!("path '{path}' does not exist in '{rev}'"))
             }
@@ -59,25 +73,126 @@ pub(crate) struct Range {
     pub(crate) symmetric: bool,
 }
 
+pub(crate) enum Revisions<'a> {
+    Range(Range),
+    Missing(&'a str),
+    Other,
+}
+
 const MIN_HEX: usize = 4;
 
 impl<P: Pool> Odb<'_, P> {
-    pub(crate) fn range(&mut self, arg: &str, dashdash: bool) -> Result<Option<Range>, GitError> {
-        if arg == ".." && !dashdash {
+    /// Keep the command's own refusal and exit status, even if looking up advice fails.
+    pub(crate) fn missing(
+        &mut self,
+        word: &str,
+        repository: Option<&str>,
+        error: GitError,
+    ) -> GitError {
+        match self.advice(word, repository) {
+            Ok(Some(note)) => error.context(note),
+            Ok(None) => error,
+            Err(cause) => error.context(cause),
+        }
+    }
+
+    fn advice(&mut self, word: &str, repository: Option<&str>) -> Result<Option<String>, GitError> {
+        let name = word
+            .strip_prefix("refs/remotes/origin/")
+            .or_else(|| word.strip_prefix("origin/"))
+            .unwrap_or(word);
+        if name == "@" || !crate::fetch::fetchable(name) {
             return Ok(None);
         }
-        let Some((from, to)) = arg.split_once("..") else {
+        let git = git_command(repository);
+        if word.len() == 40
+            && let Ok(id) = ObjectId::from_hex(word.as_bytes())
+        {
+            return Ok(
+                (self.find(&id)?.is_none() && crate::repo::has_origin(&self.io)?)
+                    .then(|| format!("This clone doesn't hold {word}: {git} fetch origin {word}")),
+            );
+        }
+        // A checkout can also reject a name it knows if it doesn't stand for a commit.
+        if self.dwim_ref(word)?.is_some() {
             return Ok(None);
+        }
+        let branch = word.strip_prefix("refs/heads/").unwrap_or(word);
+        let tracking = format!("origin/{branch}");
+        if self
+            .read_ref(&format!("refs/remotes/{tracking}"), 0)?
+            .is_some()
+        {
+            return Ok(Some(format!("It is here as {}.", shell_word(&tracking))));
+        }
+        if !crate::repo::has_origin(&self.io)? {
+            return Ok(None);
+        }
+        let refs = self.refs()?;
+        let mut branches = refs.iter().filter_map(|(name, id)| {
+            if let Some(local) = name.strip_prefix("refs/heads/") {
+                return Some(local);
+            }
+            let remote = name.strip_prefix("refs/remotes/origin/")?;
+            if remote == "HEAD" || refs.get(&format!("refs/heads/{remote}")) == Some(id) {
+                return None;
+            }
+            name.strip_prefix("refs/remotes/")
+        });
+        let mut held = branches.by_ref().take(5).collect::<Vec<_>>().join(", ");
+        let more = branches.count();
+        if more > 0 {
+            held.push_str(&format!(", and {more} more"));
+        }
+        let list = if held.is_empty() {
+            String::new()
+        } else {
+            format!("This clone holds only: {held}. ")
+        };
+        let name = shell_word(name);
+        Ok(Some(format!(
+            "{list}If {name} is a branch or tag on the remote: {git} fetch origin {name}"
+        )))
+    }
+
+    pub(crate) fn comparison(
+        &mut self,
+        arg: &str,
+        dashdash: bool,
+        repository: Option<&str>,
+    ) -> Result<Option<Range>, GitError> {
+        match self.range(arg, dashdash)? {
+            Revisions::Range(range) => Ok(Some(range)),
+            Revisions::Missing(word) => {
+                Err(self.missing(word, repository, GitError::ambiguous(arg)))
+            }
+            Revisions::Other => Ok(None),
+        }
+    }
+
+    pub(crate) fn range<'s>(
+        &mut self,
+        arg: &'s str,
+        dashdash: bool,
+    ) -> Result<Revisions<'s>, GitError> {
+        if arg == ".." && !dashdash {
+            return Ok(Revisions::Other);
+        }
+        let Some((from, to)) = arg.split_once("..") else {
+            return Ok(Revisions::Other);
         };
         let (symmetric, to) = to.strip_prefix('.').map_or((false, to), |to| (true, to));
         Ok(
             match (self.resolve(or_head(from))?, self.resolve(or_head(to))?) {
-                (Ok(from), Ok(to)) => Some(Range {
+                (Ok(from), Ok(to)) => Revisions::Range(Range {
                     from,
                     to,
                     symmetric,
                 }),
-                _ => None,
+                // REV:PATH can contain literal dots. Let resolve try the whole argument.
+                (Err(Miss::Unknown), Ok(_)) if !arg.contains(':') => Revisions::Missing(from),
+                (Ok(_), Err(Miss::Unknown)) if !arg.contains(':') => Revisions::Missing(to),
+                _ => Revisions::Other,
             },
         )
     }

@@ -87,6 +87,25 @@ pub(crate) fn discover<P: Pool>(io: &Io<'_, P>, dir: &str) -> Result<Option<Loca
     }))
 }
 
+/// Look for a parent only to suggest an explicit -C. Never run there implicitly.
+pub(crate) fn not_repository<P: Pool>(io: &Io<'_, P>, shown: &str) -> GitError {
+    let mut dir = io.path("");
+    let mut message = format!("not a git repository: {shown}. Parent directories aren't searched");
+    while !dir.is_empty() {
+        dir.truncate(dir.rfind('/').unwrap_or(0));
+        match discover(io, &dir) {
+            Ok(Some(_)) => {
+                let parent = if dir.is_empty() { "." } else { &dir };
+                message.push_str(&format!("; use {}", crate::run::git_command(Some(parent))));
+                break;
+            }
+            Ok(None) => {}
+            Err(error) => return GitError::fatal(message).context(error),
+        }
+    }
+    GitError::fatal(message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{relative, resolve};

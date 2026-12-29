@@ -1707,6 +1707,25 @@ fn show_prints_what_its_options_ask_for_as_native() {
     let [root, ours, theirs, merge, kept, idle] =
         [root, ours, theirs, merge, kept, idle].map(String::as_str);
     set_ref(repo, "refs/heads/main", idle);
+    for args in [
+        &["show", merge][..],
+        &["show", "-p", merge],
+        &["show", "--stat", "-p", merge],
+    ] {
+        assert_eq!(
+            same(repo, args).notice,
+            Some(format!(
+                "git show: a merge prints no patch. For what it brought in: git -C shown.git diff {merge}^1 {merge}\n"
+            ))
+        );
+    }
+    assert!(same(repo, &["show", "-s", merge]).notice.is_none());
+    assert!(same(repo, &["show", "--stat", merge]).notice.is_none());
+    assert!(
+        !same(repo, &["diff", &format!("{merge}^1"), merge])
+            .stdout
+            .is_empty()
+    );
     let formats = [
         &[][..],
         &["--oneline"],
@@ -2405,6 +2424,83 @@ fn log_reports_a_damaged_pack_entry() -> std::io::Result<()> {
     }
     refused(repo, &args, 128, ".pack: no entry at");
     Ok(())
+}
+
+#[test]
+fn only_a_cut_on_the_compared_histories_calls_for_deepening() {
+    let repo = &bare("separate.git");
+    let when = "1700000000 +0000";
+    let tree = tree(repo, &[file("f", b"f\n")], "");
+    let first = commit(repo, &tree, &[], "First\n", when);
+    let other = commit(repo, &tree, &[], "Other\n", when);
+    let cut = commit(repo, &tree, &[&first], "Cut\n", when);
+    write(
+        &repo.join("shallow"),
+        format!("{first}\n{cut}\n").as_bytes(),
+    );
+    write(
+        &repo.join("config"),
+        b"[remote \"origin\"]\nurl = acme/app\n",
+    );
+    let unrelated = format!("{first}...{other}");
+    assert_eq!(
+        message(&same(repo, &["diff", &unrelated])),
+        format!("fatal: {unrelated}: no merge base")
+    );
+    for range in [format!("{cut}...{other}"), format!("{other}...{cut}")] {
+        refused(repo, &["diff", &range], 128, "fetch --deepen 200");
+    }
+}
+
+#[test]
+fn a_patch_names_the_oversized_file_and_how_to_see_the_rest() {
+    let repo = &bare("large.git");
+    let when = "1700000000 +0000";
+    let first = tree(repo, &[file("small", b"one\n")], "");
+    let first = commit(repo, &first, &[], "First\n", when);
+    let big = vec![0; dekopon_git_provider::OBJECT_CAP as usize + 1];
+    let last = tree(repo, &[file("small", b"two\n"), file("dir/huge", &big)], "");
+    let root = commit(repo, &last, &[], "Root\n", when);
+    let last = commit(repo, &last, &[&first], "Last\n", when);
+    set_ref(repo, "refs/heads/main", &last);
+    repack(repo);
+    for args in [
+        &["diff", &first, &last][..],
+        &["show", &last],
+        &["show", "-p", "--stat", &last],
+    ] {
+        let error = message(&refused(repo, args, 128, "object limit"));
+        assert!(error.contains("dir/huge"), "{error}");
+        assert!(!error.contains("--no-renames"), "{error}");
+        assert!(error.contains("after --"), "{error}");
+        if args[0] == "show" {
+            assert!(
+                error.contains(&format!(
+                    "git -C large.git diff --name-only {last}^1 {last}"
+                )),
+                "{error}"
+            );
+        } else {
+            assert!(error.contains("--name-only lists what changed"), "{error}");
+        }
+    }
+    let base = format!("{last}^1");
+    assert_eq!(
+        same(repo, &["diff", "--name-only", &base, &last]).stdout,
+        b"dir/huge\nsmall\n"
+    );
+    same(repo, &["diff", &base, &last, "--", "small"]);
+    refused(
+        repo,
+        &["show", &root],
+        128,
+        &format!("git -C large.git show {root}: lists the root tree"),
+    );
+    same(repo, &["show", &format!("{root}:")]);
+    assert_eq!(
+        same(repo, &["show", &format!("{root}:small")]).stdout,
+        b"two\n"
+    );
 }
 
 #[test]

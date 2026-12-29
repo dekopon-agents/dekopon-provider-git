@@ -3,6 +3,7 @@ use std::fmt;
 use dekopon_provider_sdk::provider::{Code, Failure};
 
 const FATAL: Code = Code::new("fatal").exiting(128);
+const TEMPORARY: Code = Code::new("temporary").exiting(75);
 const UNSUPPORTED: Code = Code::new("unsupported").exiting(129);
 const READ_LIMIT: Code = Code::new("read-limit").exiting(128);
 const QUOTA: Code = Code::new("quota-exceeded").exiting(128);
@@ -22,6 +23,13 @@ impl GitError {
             code: FATAL,
             message: format!("fatal: {}", message.into()),
             keep_output: true,
+        }
+    }
+
+    pub(crate) fn temporary(message: impl Into<String>) -> Self {
+        Self {
+            code: TEMPORARY,
+            ..Self::fatal(message)
         }
     }
 

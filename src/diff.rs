@@ -49,20 +49,6 @@ pub(crate) enum Renames {
     Skip,
 }
 
-impl Renames {
-    /// A read limit met while renames are looked for names the way around it.
-    pub(crate) fn noted<T>(self, read: Result<T, GitError>) -> Result<T, GitError> {
-        match self {
-            Self::Skip => read,
-            Self::Find => read.map_err(|error| {
-                error.at_limit(
-                    "Finding renames reads every added and deleted file; --no-renames skips that.",
-                )
-            }),
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct Options {
     pub(crate) renames: Renames,
@@ -240,6 +226,8 @@ pub(crate) fn is_stat_form(arg: &str) -> bool {
 
 enum Bases {
     None,
+    Missing(ObjectId),
+    Shallow(ObjectId, ObjectId),
     One(ObjectId),
     Many,
 }
@@ -248,15 +236,19 @@ enum Bases {
 /// ancestors of another common one. A shallow boundary has no parents, so a shallow repository
 /// can have none.
 fn merge_base<P: Pool>(odb: &mut Odb<'_, P>, a: ObjectId, b: ObjectId) -> Result<Bases, GitError> {
-    let ancestors = |odb: &mut Odb<'_, P>, from: ObjectId| -> Result<HashSet<ObjectId>, GitError> {
+    let mut cut = false;
+    let ancestors = |odb: &mut Odb<'_, P>,
+                     from: ObjectId,
+                     cut: &mut bool|
+     -> Result<HashSet<ObjectId>, GitError> {
         let mut seen = HashSet::from([from]);
         let mut pending = vec![from];
         while let Some(id) = pending.pop() {
-            for parent in odb
-                .commit(&id)?
-                .map(|commit| commit.parents)
-                .unwrap_or_default()
-            {
+            let Some(commit) = odb.commit(&id)? else {
+                continue;
+            };
+            *cut |= commit.cut;
+            for parent in commit.parents {
                 if seen.insert(parent) {
                     pending.push(parent);
                 }
@@ -264,10 +256,13 @@ fn merge_base<P: Pool>(odb: &mut Odb<'_, P>, a: ObjectId, b: ObjectId) -> Result
         }
         Ok(seen)
     };
-    let (Some(a), Some(b)) = (odb.peel(a, Kind::Commit)?, odb.peel(b, Kind::Commit)?) else {
-        return Ok(Bases::None);
+    let Some(a) = odb.peel(a, Kind::Commit)? else {
+        return Ok(Bases::Missing(a));
     };
-    let of_a = ancestors(odb, a)?;
+    let Some(b) = odb.peel(b, Kind::Commit)? else {
+        return Ok(Bases::Missing(b));
+    };
+    let of_a = ancestors(odb, a, &mut cut)?;
     let mut common = Vec::new();
     let mut seen = HashSet::from([b]);
     let mut pending = vec![b];
@@ -276,11 +271,11 @@ fn merge_base<P: Pool>(odb: &mut Odb<'_, P>, a: ObjectId, b: ObjectId) -> Result
             common.push(id);
             continue;
         }
-        for parent in odb
-            .commit(&id)?
-            .map(|commit| commit.parents)
-            .unwrap_or_default()
-        {
+        let Some(commit) = odb.commit(&id)? else {
+            continue;
+        };
+        cut |= commit.cut;
+        for parent in commit.parents {
             if seen.insert(parent) {
                 pending.push(parent);
             }
@@ -290,7 +285,7 @@ fn merge_base<P: Pool>(odb: &mut Odb<'_, P>, a: ObjectId, b: ObjectId) -> Result
     for &candidate in &common {
         let mut redundant = false;
         for &other in &common {
-            if other != candidate && ancestors(odb, other)?.contains(&candidate) {
+            if other != candidate && ancestors(odb, other, &mut cut)?.contains(&candidate) {
                 redundant = true;
                 break;
             }
@@ -300,6 +295,7 @@ fn merge_base<P: Pool>(odb: &mut Odb<'_, P>, a: ObjectId, b: ObjectId) -> Result
         }
     }
     Ok(match best.as_slice() {
+        [] if cut => Bases::Shallow(a, b),
         [] => Bases::None,
         [one] => Bases::One(*one),
         _ => Bases::Many,
@@ -380,14 +376,29 @@ pub(crate) fn diff<P: Pool>(
     let mut negative: Vec<ObjectId> = Vec::new();
     let dashdash = args.iter().any(|arg| arg == "--");
     for arg in &revs {
-        if let Some(range) = odb.range(arg, dashdash)? {
+        if let Some(range) = odb.comparison(arg, dashdash, out.repository)? {
             if range.symmetric {
                 match merge_base(odb, range.from, range.to)? {
                     Bases::One(base) => {
                         negative.push(base);
                         positive.push(range.to);
                     }
-                    Bases::None => return Err(GitError::fatal(format!("{arg}: no merge base"))),
+                    Bases::Missing(id) => {
+                        return Err(odb.missing(
+                            &id.to_string(),
+                            out.repository,
+                            GitError::fatal(format!("{arg}: no merge base")),
+                        ));
+                    }
+                    Bases::Shallow(a, b) if crate::repo::has_origin(&odb.io)? => {
+                        let fetch = crate::run::deepen(out.repository, 200, a);
+                        return Err(GitError::fatal(format!(
+                            "{arg}: no merge base in this clone, which is shallow. Run {fetch} {b}, then try again. If it says this again, deepen further."
+                        )));
+                    }
+                    Bases::None | Bases::Shallow(..) => {
+                        return Err(GitError::fatal(format!("{arg}: no merge base")));
+                    }
                     Bases::Many => refuse_once(refuse(
                         arg,
                         "; it has several merge bases. Name the base, as BASE HEAD",
@@ -409,7 +420,7 @@ pub(crate) fn diff<P: Pool>(
         };
         match odb.resolve(spec)? {
             Ok(id) => list.push(id),
-            Err(miss) => return Err(miss.error(arg, out.repository)),
+            Err(miss) => return Err(miss.error(odb, arg, out.repository)),
         }
     }
     if let Some(error) = refused {
@@ -436,8 +447,8 @@ pub(crate) fn diff<P: Pool>(
         }
     };
     let pathspec = Pathspec::parse("diff", paths)?;
-    let old_tree = tree_of(odb, old)?;
-    let new_tree = tree_of(odb, new)?;
+    let old_tree = tree_of(odb, old, out.repository)?;
+    let new_tree = tree_of(odb, new, out.repository)?;
     let changes = changes(
         odb,
         Some(old_tree),
@@ -448,10 +459,17 @@ pub(crate) fn diff<P: Pool>(
     if changes.is_empty() {
         return Ok(());
     }
-    if options.check {
-        return check::check(odb, &changes, options.renames, out);
+    let result = if options.check {
+        check::check(odb, &changes, out)
+    } else {
+        print(odb, &changes, &options, out)
+    };
+    if options.name_only || options.name_status {
+        return result;
     }
-    print(odb, &changes, &options, out)
+    result.map_err(|error| {
+        error.at_limit("--name-only lists what changed; name the other files after --.")
+    })
 }
 
 /// The files that differ between two trees, in tree order; `None` is the empty tree.
@@ -467,7 +485,11 @@ pub(crate) fn changes<P: Pool>(
     walk(odb, old, new, &mut base, pathspec, usize::MAX, &mut changes)?;
     match renames {
         Renames::Skip => Ok(changes),
-        Renames::Find => renames.noted(rename::find(odb, changes)),
+        Renames::Find => rename::find(odb, changes).map_err(|error| {
+            error.at_limit(
+                "Finding renames reads every added and deleted file; --no-renames skips that.",
+            )
+        }),
     }
 }
 
@@ -564,8 +586,8 @@ pub(crate) fn print<P: Pool>(
 }
 
 fn row<P: Pool>(odb: &mut Odb<'_, P>, change: &Change, options: &Options) -> Result<Row, GitError> {
-    let old = options.renames.noted(content(odb, change.old))?;
-    let new = options.renames.noted(content(odb, change.new))?;
+    let old = change.content(odb, change.old)?;
+    let new = change.content(odb, change.new)?;
     let size = if !is_binary(&old) && !is_binary(&new) {
         let (added, deleted) = counts(&old, &new, options.context);
         Size::Lines { added, deleted }
@@ -584,9 +606,17 @@ fn row<P: Pool>(odb: &mut Odb<'_, P>, change: &Change, options: &Options) -> Res
     Ok(Row { name, size })
 }
 
-fn tree_of<P: Pool>(odb: &mut Odb<'_, P>, id: ObjectId) -> Result<ObjectId, GitError> {
+fn tree_of<P: Pool>(
+    odb: &mut Odb<'_, P>,
+    id: ObjectId,
+    repository: Option<&str>,
+) -> Result<ObjectId, GitError> {
     let Some((id, object)) = odb.peel_tags(id)? else {
-        return Err(GitError::fatal(format!("bad object {id}")));
+        return Err(odb.missing(
+            &id.to_string(),
+            repository,
+            GitError::fatal(format!("bad object {id}")),
+        ));
     };
     match object.kind {
         Kind::Tree => Ok(id),
@@ -685,16 +715,26 @@ fn walk<P: Pool>(
     Ok(())
 }
 
-pub(crate) fn content<P: Pool>(
-    odb: &mut Odb<'_, P>,
-    side: Option<Side>,
-) -> Result<Rc<Vec<u8>>, GitError> {
-    match side {
-        None => Ok(Rc::new(Vec::new())),
-        Some(side) if side.mode & MODE_TYPE == MODE_GITLINK => Ok(Rc::new(
-            format!("Subproject commit {}\n", side.id).into_bytes(),
-        )),
-        Some(side) => odb.blob(&side.id),
+impl Change {
+    pub(crate) fn content<P: Pool>(
+        &self,
+        odb: &mut Odb<'_, P>,
+        side: Option<Side>,
+    ) -> Result<Rc<Vec<u8>>, GitError> {
+        match side {
+            None => Ok(Rc::new(Vec::new())),
+            Some(side) if side.mode & MODE_TYPE == MODE_GITLINK => Ok(Rc::new(
+                format!("Subproject commit {}\n", side.id).into_bytes(),
+            )),
+            Some(side) => odb.blob(&side.id).map_err(|error| {
+                let path = self
+                    .renamed
+                    .as_ref()
+                    .filter(|_| self.old == Some(side))
+                    .map_or(&self.path, |rename| &rename.from);
+                error.at_limit(&String::from_utf8_lossy(&quote(path)))
+            }),
+        }
     }
 }
 
@@ -910,8 +950,8 @@ fn file_patch<P: Pool>(
     };
     let old_label = label(old, &a_one);
     let new_label = label(new, &b_two);
-    let old_data = options.renames.noted(content(odb, old))?;
-    let new_data = options.renames.noted(content(odb, new))?;
+    let old_data = change.content(odb, old)?;
+    let new_data = change.content(odb, new)?;
     if is_binary(&old_data) || is_binary(&new_data) {
         out.put(&header)?;
         out.put(b"Binary files ")?;

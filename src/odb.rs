@@ -72,9 +72,7 @@ impl<'a, P: Pool> Odb<'a, P> {
                 Some(stat) if !crate::pool::is_dir(&stat) => {
                     GitError::fatal(format!("cannot change to '{shown}': Not a directory"))
                 }
-                Some(_) => {
-                    GitError::fatal("not a git repository (or any of the parent directories): .git")
-                }
+                Some(_) => crate::layout::not_repository(&io, shown),
             });
         };
         Ok(Self {
@@ -583,7 +581,11 @@ impl<'a, P: Pool> Odb<'a, P> {
     }
 
     // Only names that pass refname_ok are opened, so a symbolic ref cannot leave the repository.
-    fn read_ref(&mut self, name: &str, depth: u32) -> Result<Option<ObjectId>, GitError> {
+    pub(crate) fn read_ref(
+        &mut self,
+        name: &str,
+        depth: u32,
+    ) -> Result<Option<ObjectId>, GitError> {
         if depth > MAX_REF_DEPTH || !refname_ok(name) {
             return Ok(None);
         }

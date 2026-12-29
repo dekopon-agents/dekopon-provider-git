@@ -9,7 +9,7 @@ use crate::error::GitError;
 use crate::format::{self, DateStyle, Field, Pretty};
 use crate::odb::{Commit, Odb};
 use crate::pool::Pool;
-use crate::revs::{Miss, shorthand_base};
+use crate::revs::{Miss, Revisions, shorthand_base};
 
 pub const OUTPUT_CAP: usize = 8 * 1024 * 1024;
 
@@ -17,6 +17,7 @@ pub const OUTPUT_CAP: usize = 8 * 1024 * 1024;
 pub(crate) struct Out<'a> {
     pub(crate) repository: Option<&'a str>,
     pub(crate) bytes: Vec<u8>,
+    pub(crate) notice: String,
     hint: &'static str,
 }
 
@@ -25,6 +26,7 @@ impl<'a> Out<'a> {
         Self {
             repository,
             bytes: Vec::new(),
+            notice: String::new(),
             hint,
         }
     }
@@ -104,7 +106,7 @@ pub(crate) fn rev_parse<P: Pool>(
     }
     let mut singles = Vec::new();
     for arg in revs {
-        if let Some(range) = odb.range(arg, false)? {
+        if let Revisions::Range(range) = odb.range(arg, false)? {
             if range.symmetric {
                 return Err(refuse(
                     "rev-parse",
@@ -161,12 +163,17 @@ pub(crate) fn rev_parse<P: Pool>(
                     out.put(line.as_bytes())?;
                 }
             }
-            Err(miss @ Miss::Relative) => return Err(miss.error(arg, out.repository)),
-            Err(miss @ Miss::Cut { .. }) if verify => return Err(miss.error(arg, out.repository)),
+            Err(miss @ Miss::Relative) => return Err(miss.error(odb, arg, out.repository)),
+            Err(miss @ Miss::Cut { .. }) if verify => {
+                return Err(miss.error(odb, arg, out.repository));
+            }
+            Err(Miss::Unknown) if verify => {
+                return Err(odb.missing(spec, out.repository, GitError::fatal(NEEDED_ONE)));
+            }
             Err(_) if verify => return Err(GitError::fatal(NEEDED_ONE)),
             Err(miss) => {
                 out.put(format!("{arg}\n").as_bytes())?;
-                return Err(miss.error(arg, out.repository));
+                return Err(miss.error(odb, arg, out.repository));
             }
         }
     }
@@ -356,16 +363,22 @@ pub(crate) fn show<P: Pool>(
         }
         let id = match odb.resolve(spec)? {
             Ok(id) => id,
-            Err(Miss::Unknown) if odb.range(spec, false)?.is_some() => {
+            Err(Miss::Unknown) if matches!(odb.range(spec, false)?, Revisions::Range(_)) => {
                 return Err(refuse(
                     "show",
                     spec,
                     "; show takes commits, not a range. List them with git log A..B, then show each",
                 ));
             }
-            Err(miss) => return Err(miss.error(spec, out.repository)),
+            Err(miss) => return Err(miss.error(odb, spec, out.repository)),
         };
-        let object = odb.object(&id)?;
+        let Some(object) = odb.find(&id)? else {
+            return Err(odb.missing(
+                &id.to_string(),
+                out.repository,
+                GitError::fatal(format!("bad object {id}")),
+            ));
+        };
         objects.push(match object.kind {
             Kind::Blob => Shown::Blob(object.data),
             Kind::Tree => Shown::Tree(spec, id),
@@ -445,6 +458,12 @@ fn show_commit<P: Pool>(
             if !look.pretty.is_empty() {
                 out.put(b"\n")?;
             }
+            if options.patch || !options.stat {
+                let git = git_command(out.repository);
+                out.notice.push_str(&format!(
+                    "git show: a merge prints no patch. For what it brought in: {git} diff {id}^1 {id}\n"
+                ));
+            }
             if !options.stat {
                 return Ok(());
             }
@@ -471,7 +490,15 @@ fn show_commit<P: Pool>(
     if commit.parents.len() < 2 {
         out.put(look.before_changes(&options))?;
     }
-    diff::print(odb, &changes, &options, out)
+    diff::print(odb, &changes, &options, out).map_err(|error| {
+        let git = git_command(out.repository);
+        let hint = if parent.is_some() {
+            format!("{git} diff --name-only {id}^1 {id} lists what changed; for a patch, omit --name-only and name the other files after --.")
+        } else {
+            format!("{git} show {id}: lists the root tree; use {git} show {id}:PATH for another file.")
+        };
+        error.at_limit(&hint)
+    })
 }
 
 /// The names `--decorate` prints beside each commit, as native git orders them: the end of a
@@ -712,30 +739,23 @@ impl<P: Pool> Walk<'_, '_, P> {
     }
 }
 
-/// Where a walk came to the end of a shallow clone, with history still behind it.
-pub(crate) struct Cut {
-    commit: ObjectId,
-    /// The commits the walk went through, printed or not.
-    walked: usize,
+pub(crate) fn deepen(repository: Option<&str>, missing: u32, commit: ObjectId) -> String {
+    format!(
+        "{} fetch --deepen {missing} origin {commit}",
+        git_command(repository)
+    )
 }
 
-impl Cut {
-    /// The line `log` writes to stderr, with the command that brings older history.
-    pub(crate) fn notice(&self, repository: Option<&str>) -> String {
-        let Self { commit, walked } = self;
-        let commits = if *walked == 1 { "commit" } else { "commits" };
-        let fetch = deepen(repository, 200, *commit);
-        format!("git log: this clone stops here ({walked} {commits}). For older history: {fetch}\n")
+pub(crate) fn git_command(repository: Option<&str>) -> String {
+    match repository {
+        Some(at) if at.starts_with('-') => format!("git -C {}", shell_word(&format!("./{at}"))),
+        Some(at) if !at.is_empty() => format!("git -C {}", shell_word(at)),
+        _ => "git".to_owned(),
     }
 }
 
-pub(crate) fn deepen(repository: Option<&str>, missing: u32, commit: ObjectId) -> String {
-    let directory = repository.map_or_else(String::new, |at| format!("-C {} ", shell_word(at)));
-    format!("git {directory}fetch --deepen {missing} origin {commit}")
-}
-
 /// `word` as a shell reads it back, quoted when it holds more than plain characters.
-fn shell_word(word: &str) -> String {
+pub(crate) fn shell_word(word: &str) -> String {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte);
     if !word.is_empty() && word.bytes().all(plain) {
         word.to_owned()
@@ -758,7 +778,7 @@ pub(crate) fn log<P: Pool>(
     odb: &mut Odb<'_, P>,
     args: &[String],
     out: &mut Out,
-) -> Result<Option<Cut>, GitError> {
+) -> Result<(), GitError> {
     let mut options = LogOptions {
         max_count: None,
         skip: 0,
@@ -839,7 +859,7 @@ pub(crate) fn log<P: Pool>(
             start.extend(tips.into_iter().map(|id| (id, true)));
             continue;
         }
-        if let Some(range) = walk.odb.range(arg, dashdash)? {
+        if let Some(range) = walk.odb.comparison(arg, dashdash, out.repository)? {
             if range.symmetric {
                 return Err(refuse(
                     "log",
@@ -850,7 +870,12 @@ pub(crate) fn log<P: Pool>(
             let from = walk.odb.peel(range.from, Kind::Commit)?;
             let to = walk.odb.peel(range.to, Kind::Commit)?;
             let (Some(from), Some(to)) = (from, to) else {
-                return Err(GitError::fatal(format!("Invalid revision range {arg}")));
+                let id = if from.is_none() { range.from } else { range.to };
+                return Err(walk.odb.missing(
+                    &id.to_string(),
+                    out.repository,
+                    GitError::fatal(format!("Invalid revision range {arg}")),
+                ));
             };
             start.push((from, false));
             start.push((to, true));
@@ -869,11 +894,15 @@ pub(crate) fn log<P: Pool>(
                     "your current branch does not have any commits yet",
                 ));
             }
-            Err(miss) => return Err(miss.error(arg, out.repository)),
+            Err(miss) => return Err(miss.error(odb, arg, out.repository)),
         };
         let Some(commit) = walk.odb.peel(id, Kind::Commit)? else {
             return Err(match walk.odb.find(&id)? {
-                None => GitError::fatal(format!("bad object {spec}")),
+                None => walk.odb.missing(
+                    &id.to_string(),
+                    out.repository,
+                    GitError::fatal(format!("bad object {spec}")),
+                ),
                 Some(object) => {
                     GitError::fatal(format!("object {id} is a {}, not a commit", object.kind))
                 }
@@ -982,7 +1011,14 @@ pub(crate) fn log<P: Pool>(
         out.put(&text)?;
         text.clear();
     }
-    Ok(cut.map(|commit| Cut { commit, walked }))
+    if let Some(commit) = cut {
+        let commits = if walked == 1 { "commit" } else { "commits" };
+        let fetch = deepen(out.repository, 200, commit);
+        out.notice = format!(
+            "git log: this clone stops here ({walked} {commits}). For older history: {fetch}\n"
+        );
+    }
+    Ok(())
 }
 
 /// The commit each ref points at, by name, then `HEAD`'s. A ref to a tree or blob has none.

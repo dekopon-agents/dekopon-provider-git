@@ -40,7 +40,7 @@ pub const FETCH_LIMITS: Limits = Limits {
     write_bytes: 262_144_000,
     calls: 400_000,
     object_bytes: crate::pack::FETCH_OBJECT_CAP,
-    hint: "; check out fewer paths with checkout REV -- PATH...",
+    hint: "",
 };
 
 fn mib(bytes: u64) -> String {

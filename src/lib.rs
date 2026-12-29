@@ -233,28 +233,22 @@ pub fn read<P: Pool>(pool: &P, input: &ReadInput) -> Outcome {
         Err(error) => (Err(error), Stats::default()),
         Ok(mut odb) => {
             let result = match input.command {
-                ReadCommand::RevParse => {
-                    run::rev_parse(&mut odb, &input.args, &mut out).map(|()| None)
-                }
+                ReadCommand::RevParse => run::rev_parse(&mut odb, &input.args, &mut out),
                 ReadCommand::Log => run::log(&mut odb, &input.args, &mut out),
-                ReadCommand::Show => run::show(&mut odb, &input.args, &mut out).map(|()| None),
-                ReadCommand::Diff => diff::diff(&mut odb, &input.args, &mut out).map(|()| None),
+                ReadCommand::Show => run::show(&mut odb, &input.args, &mut out),
+                ReadCommand::Diff => diff::diff(&mut odb, &input.args, &mut out),
                 ReadCommand::Status => {
                     status::status(&mut odb, &io, location.as_ref(), &input.args, &mut out)
-                        .map(|()| None)
                 }
             };
             (result, odb.io.stats())
         }
     };
-    let (cut, error) = match result {
-        Ok(cut) => (cut, None),
-        Err(error) => (None, Some(error)),
-    };
+
     Outcome {
         stdout: out.bytes,
-        notice: cut.map(|cut| cut.notice(input.repository.as_deref())),
-        error,
+        notice: (result.is_ok() && !out.notice.is_empty()).then_some(out.notice),
+        error: result.err(),
         stats,
     }
 }
