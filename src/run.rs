@@ -253,9 +253,9 @@ fn shortened<P: Pool>(
     }
 }
 
-const SHOW_TAKES: &str = "; git show COMMIT prints the message and the patch, and takes --stat, -p, -s, --oneline, --format=, --date= and --no-renames. For names or exact counts use git diff --name-status COMMIT~1 COMMIT, or --numstat";
-const SHOW_STAT: &str = "; use --stat for native git's summary at 80 columns, or git diff --numstat COMMIT~1 COMMIT for exact per-file counts";
-const LOG_TAKES: &str = "; it takes -n N, --skip=, --oneline, --format=, --date=, --decorate, --all, --first-parent, --merges, --no-merges, --reverse and --abbrev-commit. For a commit's patch or size use git show COMMIT, or git show --stat COMMIT";
+const SHOW_TAKES: &str = "; git show COMMIT [-- PATH...] prints the message and the patch, and takes --stat, -p, -s, --oneline, --format=, --date= and --no-renames";
+const SHOW_STAT: &str = "; use --stat for native git's summary at 80 columns, or git log -1 --numstat COMMIT for exact per-file counts";
+const LOG_TAKES: &str = "; it takes -n N, --skip=, --oneline, --format=, --date=, --decorate, --all, --first-parent, --merges, --no-merges, --reverse, --abbrev-commit, --name-only, --name-status, --numstat, --stat and --no-renames. For a patch use git show COMMIT [-- PATH...]";
 
 /// How `log` and `show` print a commit's header and message.
 struct Look {
@@ -385,17 +385,37 @@ fn tree_of<P: Pool>(odb: &mut Odb<'_, P>, commit: &ObjectId) -> Result<ObjectId,
         .ok_or_else(|| GitError::fatal(format!("bad object {commit}")))
 }
 
+/// Like `log -- PATH`, show skips a commit that took all the selected paths unchanged
+/// from any one parent. This also applies to `-s`, before printing even a separator.
+fn touches<P: Pool>(
+    odb: &mut Odb<'_, P>,
+    commit: &Commit,
+    paths: &Pathspec,
+) -> Result<bool, GitError> {
+    if commit.parents.is_empty() {
+        return diff::differs(odb, None, commit.tree, paths);
+    }
+    for parent in &commit.parents {
+        let old = tree_of(odb, parent)?;
+        if !diff::differs(odb, Some(old), commit.tree, paths)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn show<P: Pool>(
     odb: &mut Odb<'_, P>,
     args: &[String],
     out: &mut Out,
 ) -> Result<(), GitError> {
     let mut specs = Vec::new();
+    let mut paths = Pathspec::default();
     let mut look = Look::new();
     let mut renames = Renames::Find;
     // `None` after `-s`: the message alone, until a later option asks for more.
     let mut changes = Some(Options::new(renames));
-    for arg in args {
+    for (at, arg) in args.iter().enumerate() {
         match arg.as_str() {
             "--no-ext-diff" | "--no-textconv" | "--no-decorate" => {}
             "--no-renames" => renames = Renames::Skip,
@@ -403,10 +423,14 @@ pub(crate) fn show<P: Pool>(
             "--stat" => changes.get_or_insert(Options::new(renames)).stat = true,
             "-p" | "-u" | "--patch" => changes.get_or_insert(Options::new(renames)).patch = true,
             "--" => {
+                paths = Pathspec::parse("show", &args[at + 1..])?;
+                break;
+            }
+            "--name-only" | "--name-status" | "--numstat" => {
                 return Err(refuse(
                     "show",
                     arg,
-                    "; show takes no pathspec. Use git diff COMMIT~1 COMMIT -- PATH for one path of a commit, or git show REV:PATH for a file",
+                    &format!("; use git log -1 {arg} COMMIT"),
                 ));
             }
             _ if look.takes("show", arg)? => {}
@@ -506,6 +530,9 @@ pub(crate) fn show<P: Pool>(
                 }
             }
             Shown::Commit(id, commit) => {
+                if !paths.is_empty() && !touches(odb, &commit, &paths)? {
+                    continue;
+                }
                 if !commits.insert(id) {
                     continue;
                 }
@@ -515,7 +542,7 @@ pub(crate) fn show<P: Pool>(
                 if commits.len() == 1 {
                     look.load_decorations(odb, false)?;
                 }
-                show_commit(odb, id, &commit, &look, changes.as_ref(), out)?;
+                show_commit(odb, id, &commit, &look, changes.as_ref(), &paths, out)?;
             }
         }
         shown_one = true;
@@ -529,6 +556,7 @@ fn show_commit<P: Pool>(
     commit: &Commit,
     look: &Look,
     options: Option<&Options>,
+    paths: &Pathspec,
     out: &mut Out,
 ) -> Result<(), GitError> {
     let mut text = Vec::new();
@@ -567,8 +595,7 @@ fn show_commit<P: Pool>(
             return out.put(b"\n");
         }
     };
-    let everything = Pathspec::default();
-    let changes = diff::review(odb, parent, Some(commit.tree), &everything, &options, out)?;
+    let changes = diff::review(odb, parent, Some(commit.tree), paths, &options, out)?;
     if changes.is_empty() {
         return Ok(());
     }
@@ -646,8 +673,7 @@ struct Walk<'o, 'a, P: Pool> {
     flags: HashMap<ObjectId, u8>,
     commits: HashMap<ObjectId, Commit>,
     first_parent: bool,
-    /// `None` without a `-- PATH`: every commit is listed and every parent followed.
-    paths: Option<Pathspec>,
+    paths: Pathspec,
 }
 
 impl<P: Pool> Walk<'_, '_, P> {
@@ -702,12 +728,12 @@ impl<P: Pool> Walk<'_, '_, P> {
     /// Native git's default history simplification for `-- PATH`: marks a commit that changed
     /// none of the paths, and follows a merge only to the first parent it takes them all from.
     fn simplify(&mut self, id: ObjectId) -> Result<(), GitError> {
-        let (Some(paths), Some(commit)) = (&self.paths, self.commits.get(&id)) else {
+        let Some(commit) = self.commits.get(&id) else {
             return Ok(());
         };
         let (tree, parents) = (commit.tree, commit.parents.clone());
         if parents.is_empty() {
-            if !diff::differs(self.odb, None, tree, paths)? {
+            if !diff::differs(self.odb, None, tree, &self.paths)? {
                 self.set(id, SAME);
             }
             return Ok(());
@@ -725,10 +751,7 @@ impl<P: Pool> Walk<'_, '_, P> {
                     "cannot simplify commit {id} (because of {parent})"
                 )));
             };
-            let Some(paths) = &self.paths else {
-                return Ok(());
-            };
-            if diff::differs(self.odb, Some(old), tree, paths)? {
+            if diff::differs(self.odb, Some(old), tree, &self.paths)? {
                 if relevant {
                     relevant_change = true;
                 } else {
@@ -757,7 +780,7 @@ impl<P: Pool> Walk<'_, '_, P> {
             return Ok(());
         }
         self.set(id, ADDED);
-        if self.flag(&id) & UNINTERESTING == 0 {
+        if !self.paths.is_empty() && self.flag(&id) & UNINTERESTING == 0 {
             self.simplify(id)?;
         }
         let parents = self
@@ -884,16 +907,15 @@ pub(crate) fn log<P: Pool>(
         decorate: false,
         look: Look::new(),
     };
+    let mut summary = Options::new(Renames::Find);
     let mut revs: Vec<&str> = Vec::new();
-    let mut paths = None;
+    let mut paths = Pathspec::default();
     let mut at = 0;
     while at < args.len() {
         let arg = args[at].as_str();
         at += 1;
         if arg == "--" {
-            if at < args.len() {
-                paths = Some(Pathspec::parse("log", &args[at..])?);
-            }
+            paths = Pathspec::parse("log", &args[at..])?;
             break;
         }
         if !arg.starts_with('-') || arg == "-" || arg == "--all" {
@@ -916,6 +938,7 @@ pub(crate) fn log<P: Pool>(
             "--reverse" => options.reverse = true,
             "--decorate" => options.decorate = true,
             "--no-decorate" => options.decorate = false,
+            _ if summary.take_summary(arg) => {}
             _ if options.look.takes("log", arg)? => {}
             _ => {
                 if let Some(value) = arg.strip_prefix("--skip=") {
@@ -924,7 +947,7 @@ pub(crate) fn log<P: Pool>(
                         .map_err(|_| GitError::fatal(format!("'{value}': not an integer")))?;
                 } else {
                     let hint = if diff::is_stat_form(arg) {
-                        "; use git show --stat COMMIT, or git diff --stat BASE HEAD"
+                        diff::STAT_HINT
                     } else if arg.starts_with("--decorate=") {
                         "; use --decorate or --no-decorate"
                     } else {
@@ -935,6 +958,7 @@ pub(crate) fn log<P: Pool>(
             }
         }
     }
+    summary.validate()?;
     let mut walk = Walk {
         odb,
         flags: HashMap::new(),
@@ -1084,23 +1108,57 @@ pub(crate) fn log<P: Pool>(
     }
     let look = &mut options.look;
     look.load_decorations(walk.odb, options.decorate)?;
+    let walked_commit = |id: &ObjectId| {
+        walk.commits
+            .get(id)
+            .ok_or_else(|| GitError::fatal(format!("bad object {id}")))
+    };
+    let mut omitted_list = false;
     let mut text = Vec::new();
     for (index, id) in shown.iter().enumerate() {
         if index > 0 && !look.pretty.terminates() {
             text.push(b'\n');
         }
-        let commit = walk
-            .commits
-            .get(id)
-            .ok_or_else(|| GitError::fatal(format!("bad object {id}")))?;
+        let commit = walked_commit(id)?;
         render(walk.odb, *id, commit, look, &mut text)?;
         text.extend_from_slice(look.end());
         out.put(&text)?;
         text.clear();
+        if !summary.has_summary() {
+            continue;
+        }
+        let parent = match commit.parents.as_slice() {
+            [] if commit.cut => {
+                omitted_list = true;
+                continue;
+            }
+            [] => None,
+            [_, _, ..] if !options.first_parent => continue,
+            [first, ..] => Some(walked_commit(first)?.tree),
+        };
+        let changes = diff::review(
+            walk.odb,
+            parent,
+            Some(commit.tree),
+            &walk.paths,
+            &summary,
+            out,
+        )?;
+        if !changes.is_empty() {
+            out.put(look.before_changes(&summary))?;
+            diff::print(walk.odb, &changes, &summary, out)?;
+        }
     }
     if let Some(commit) = cut {
         let commits = if walked == 1 { "commit" } else { "commits" };
-        out.notice = format!("git log: this clone stops here ({walked} {commits}).");
+        out.notice.push_str(&format!(
+            "git log: this clone stops here ({walked} {commits})."
+        ));
+        if omitted_list {
+            out.notice.push_str(
+                " No changes are listed at the shallow boundary because the parent is missing.",
+            );
+        }
         if let Some(fetch) = deepen(odb, out.repository, 200, commit)? {
             out.notice.push_str(&format!(" For older history: {fetch}"));
         }

@@ -80,6 +80,33 @@ impl Options {
             full_index: false,
         }
     }
+
+    /// File lists shared by `diff` and `log`.
+    pub(crate) fn take_summary(&mut self, arg: &str) -> bool {
+        match arg {
+            "--name-only" => self.name_only = true,
+            "--name-status" => self.name_status = true,
+            "--numstat" => self.numstat = true,
+            "--stat" => self.stat = true,
+            "--no-renames" => self.renames = Renames::Skip,
+            _ => return false,
+        }
+        true
+    }
+
+    pub(crate) fn has_summary(&self) -> bool {
+        self.name_only || self.name_status || self.numstat || self.stat
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), GitError> {
+        let alone = [self.name_only, self.name_status, self.check];
+        if alone.into_iter().filter(|&asked| asked).count() > 1 {
+            return Err(GitError::fatal(
+                "options '--name-only', '--name-status', '--check', and '-s' cannot be used together",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn unbracketed(part: &str) -> Option<&str> {
@@ -174,6 +201,11 @@ impl Pathspec {
         Ok(Self { items })
     }
 
+    /// No path arguments. An explicit `.` selects every path but still filters history.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
     fn everything(&self) -> bool {
         self.items.is_empty() || self.items.iter().any(|(item, _)| item.is_empty())
     }
@@ -217,6 +249,9 @@ fn refuse(arg: &str, hint: &str) -> GitError {
         "error: git diff: '{arg}' is not supported by this provider{hint}"
     ))
 }
+
+pub(crate) const STAT_HINT: &str =
+    "; use --stat for native git's summary at 80 columns, or --numstat for exact per-file counts";
 
 /// Whether `arg` asks for `--stat` in a width or shape this provider doesn't print.
 pub(crate) fn is_stat_form(arg: &str) -> bool {
@@ -350,23 +385,16 @@ pub(crate) fn diff<P: Pool>(
             continue;
         }
         match arg.as_str() {
-            "--name-only" => options.name_only = true,
-            "--name-status" => options.name_status = true,
-            "--numstat" => options.numstat = true,
-            "--stat" => options.stat = true,
+            _ if options.take_summary(arg) => {}
             "--check" => options.check = true,
             "-p" | "-u" | "--patch" => options.patch = true,
             "--full-index" => options.full_index = true,
-            "--no-renames" => options.renames = Renames::Skip,
             "--no-ext-diff" | "--no-textconv" | "--no-color" => {}
             _ if arg.starts_with("-M") || arg.starts_with("--find-renames") => refuse_once(refuse(
                 arg,
                 "; renames are already found, at 50% alike or more. --no-renames turns that off",
             )),
-            _ if is_stat_form(arg) => refuse_once(refuse(
-                arg,
-                "; use --stat for native git's summary at 80 columns, or --numstat for exact per-file counts",
-            )),
+            _ if is_stat_form(arg) => refuse_once(refuse(arg, STAT_HINT)),
             _ => refuse_once(refuse(
                 arg,
                 "; it takes --stat, --numstat, --name-only, --name-status, --check, -p, -U<n>, --full-index, --no-renames and the no-op --no-ext-diff, --no-textconv and --no-color",
@@ -428,12 +456,7 @@ pub(crate) fn diff<P: Pool>(
     if let Some(error) = refused {
         return Err(error);
     }
-    let alone = [options.name_only, options.name_status, options.check];
-    if alone.into_iter().filter(|&asked| asked).count() > 1 {
-        return Err(GitError::fatal(
-            "options '--name-only', '--name-status', '--check', and '-s' cannot be used together",
-        ));
-    }
+    options.validate()?;
     let (old, new) = match (negative.as_slice(), positive.as_slice()) {
         ([old], [new]) | ([], [old, new]) => (*old, *new),
         ([], [] | [_]) => {

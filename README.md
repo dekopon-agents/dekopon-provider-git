@@ -30,11 +30,12 @@ Except where noted below, stdout and exit status match native git under its defa
   - Formats: `--oneline`, `--pretty=`/`--format=` with `oneline`, `short`, `medium` (the default), `full`, `fuller`, or a `format:`/`tformat:` string.
   - `--date=short`, `iso` or `iso-strict` sets the style of every date it prints, `%ad` and `%cd` included.
   - Placeholders: `%H %h %T %t %P %p %D %d %an %ae %ad %at %ai %aI %as`, the same for the committer (`%c…`), `%s %b %B %n %% %xNN`.
-  - Options: `-n N`, `-N`, `--max-count`, `--skip`, `--first-parent`, `--merges`, `--no-merges`, `--reverse`, `--abbrev-commit`.
+  - Options: `--no-renames`, `-n N`, `-N`, `--max-count`, `--skip`, `--first-parent`, `--merges`, `--no-merges`, `--reverse`, `--abbrev-commit`.
   - `--decorate` prints the names of the branches and tags at each commit, and `grafted` where a shallow clone ends. In `git -C repos/app log --format='%H %D %s'`, `%D` prints these names as `HEAD -> main, tag: v1`. `%d` adds a leading space and parentheses, as in `%h%d`. Both print nothing on a commit without names. `--all` starts from every ref and `HEAD`.
-  - With `-- PATH...` it lists the commits that changed those paths, with git's default history simplification. A PATH is as for `diff`. The list stops where a file was moved to its name: `git show` of that commit names the old one.
-  - On a shallow clone the oldest commit is listed for every path it holds, as native git does. When the walk reaches a commit where the clone was cut, one line on stderr says so and gives the command that brings older history: `git log: this clone stops here (1 commit). For older history: git -C repos/app.git fetch --deepen 200 origin SHA`. The count is of the commits walked, printed or not. Stdout and the exit status don't change.
-- **`show [OPTIONS] [COMMIT | REV:PATH]...`** prints a commit's header, message and patch against its first parent, or against the empty tree for a root commit. `REV:PATH` prints a blob, or a tree's listing. Several objects are printed in order; without one, it shows `HEAD`. A merge prints no patch. OPTIONS are:
+  - `git log -5 --oneline --name-only` lists the files changed by each of the last five commits. Use `--name-status` for the kind of change, `--numstat` for line counts or `--stat` for a summary. Use `--format=` for just the lists or `--pretty=format:` to separate them with a blank line. A root commit lists all its files. A merge has no list by default. With `--first-parent` it compares against the first parent.
+  - With `-- PATH...` it lists the commits that changed those paths, with git's default history simplification. File lists cover only those paths. A PATH is as for `diff`. The list stops where a file was moved to its name: `git show` of that commit names the old one.
+  - On a shallow clone the oldest commit is listed for every path it holds, as native git does. When the walk reaches a commit where the clone was cut, one line on stderr says so and gives the command that brings older history: `git log: this clone stops here (1 commit). For older history: git -C repos/app.git fetch --deepen 200 origin SHA`. The count is of the commits walked, printed or not. The commit still prints, but its file list is omitted because the parent is missing.
+- **`show [OPTIONS] [COMMIT | REV:PATH]... [-- PATH...]`** prints a commit's header, message and patch against its first parent, or against the empty tree for a root commit. `REV:PATH` prints a blob, or a tree's listing. Several objects are printed in order; without one, it shows `HEAD`. A merge prints no patch. `-- PATH...` limits a commit's patch or stat to the selected paths, as in `git show --stat --oneline HEAD -- src/`. If none changed, the commit prints nothing and exits 0. OPTIONS are:
   - `--stat`, the size of the change per file; for a merge, against its first parent;
   - `-p` (`-u`, `--patch`), the patch, as without options; with `--stat` it prints both;
   - `-s` (`--no-patch`), only the header and message. It drops a `--stat` or `-p` before it, and one after it applies again;
@@ -49,7 +50,7 @@ Except where noted below, stdout and exit status match native git under its defa
   - `--no-renames`;
   - the no-ops `--no-ext-diff`, `--no-textconv`, `--no-color`.
 
-  `diff` and `show` find renames as native git does by default: at 50% alike or more, and past 1,000 × 1,000 files left to compare only identical files and files whose name is unique on both sides. A path-limited `diff` sees only the paths it names, so a file moved from outside them reads as added. `--no-renames` prints a deletion and an addition.
+  `diff`, `log` and `show` find renames as native git does by default: at 50% alike or more, and past 1,000 × 1,000 files left to compare only identical files and files whose name is unique on both sides. Rename detection sees only the selected paths, so a file moved from outside them reads as added. `--no-renames` prints a deletion and an addition.
 
   `-U0` trims the two files' common tail before diffing, as native git does at zero context, so hunk positions and `--numstat` counts match it there too.
 
@@ -75,15 +76,14 @@ Exit statuses:
 
 Native git accepts each of these. This provider refuses it with exit 129 and a message naming the form:
 
-- `--stat=WIDTH` and the other stat forms, among them `--shortstat` and `--compact-summary` (`--stat` is 80 columns wide, and `diff --numstat` gives exact per-file counts), and `log --stat`;
+- `--stat=WIDTH` and the other stat forms, among them `--shortstat` and `--compact-summary` (`--stat` is 80 columns wide, and `--numstat` on `diff` or `log` gives exact per-file counts);
 - glob pathspecs on read commands (`*`, `?`, `[`, `\`), except a folder or file name wholly in brackets, and pathspec magic (a leading `:`);
 - every other diff option, among them `--color`, a `--no-pager` after the command word (also refused by `log` and `show`, as native git refuses it there), `-U` or `--unified` without a number, `-M`/`--find-renames` (renames are already found), `-z`, `--exit-code` and `--word-diff`;
 - `diff` of two blobs (`diff REV:PATH REV:PATH`); use `diff BASE HEAD -- PATH`;
 - `REV^@`, `REV^!` and `REV^-N` in `log`, `show` and `diff`, and `REV^!` and `REV^-N` in `rev-parse`. Name the revisions instead, as `BASE..HEAD`;
 - `A...B` in `rev-parse` and `log`. `diff A...B` diffs the merge base against `B`, as native git does. With no merge base it exits 128. If the search reached a shallow boundary, it gives the fetch that deepens both histories. With several merge bases it is refused;
 - three or more revisions to `diff`;
-- a pathspec on `show`. Use `diff COMMIT~1 COMMIT -- PATH`;
-- `show` of an annotated tag (use `show 'TAG^{commit}'`) or a range, and its other options, among them `--name-only` and `--numstat`. Use `diff --name-status COMMIT~1 COMMIT`;
+- `show` of an annotated tag (use `show 'TAG^{commit}'`) or a range, and its other options, among them `--name-only` and `--numstat`. Use `git log -1 --name-only COMMIT` or `git log -1 --numstat COMMIT`;
 - `rev-parse` options other than those above, including `rev-parse --git-dir`. Use `--show-toplevel` for the checkout;
 - `status` options other than the three above, among them `-b`, `-z`, `-u`, `--ignored` and `--porcelain=v2`;
 - `--check` in `show`. Use `diff --check COMMIT~1 COMMIT`;
@@ -93,7 +93,7 @@ Other differences:
 
 - `show` of a merge prints the header and message, and with `--stat` the stat. When asked for a patch it suggests `git diff SHA^1 SHA` on stderr. Native git adds a combined diff where the merge differs from every parent.
 - `show` of a shallow clone's oldest commit prints the header, the message and, without `-s`, a line like `This clone is shallow and does not hold this commit's parent, so there is no patch to show. Run git -C repos/app.git fetch --deepen 1 origin SHA, then show it again.` Native git prints the commit's whole tree as added.
-- `log` that reaches the end of a shallow clone says so on stderr. Native git prints nothing there.
+- At a shallow boundary, `log` explains the missing history on stderr and omits the file list. Native git treats the commit as a root and lists the whole tree.
 - A revision that leads past the end of a shallow clone, as `HEAD~1` does in a clone of one commit, is refused with the fetch that brings it: `fatal: This clone is shallow and does not hold the parent of commit SHA. Run git -C repos/app.git fetch --deepen 1 origin SHA, then try again.` Every command that takes a REV says so, `checkout` and `worktree add` too, with native git's exit 128. The number is the fewest commits that can be missing. Native git says `unknown revision`. For a range with a missing end, the advice follows Git's error for the whole range.
 - `log --all` in a linked worktree does not start from another worktree's detached `HEAD`, as native git does.
 - `log -- PATH` never follows a rename (`--follow`), and copies are never looked for.
@@ -124,6 +124,7 @@ The provider places no cumulative byte or call limit on workspace access. The br
 - Finding renames reads every added and deleted file, even for `--name-only`. A refusal there names `--no-renames`, which skips it.
 - `--decorate`, `%D` and `%d` read every ref. Omit all three to skip the decoration scan. `--all` separately reads every ref and what it points at. To skip that walk, name the branches instead.
 - `status` lists directories and reads tracked files whose sizes match the index. Use `git status -- PATH` to check part of the tree.
+- `log` with file lists reads trees for each listed change. `--stat` and `--numstat` also read changed blobs. Limit the work with `-n N`, a range or `-- PATH...`.
 - `log -- PATH` reads the trees on the way to PATH for each commit it walks. Past a limit, use `-n N` or a range.
 - `--stat` or `--numstat` together with a patch reads each changed blob larger than the 1 MiB object cache twice.
 
@@ -143,7 +144,7 @@ The provider places no cumulative byte or call limit on workspace access. The br
   - `--branch NAME` (or `-b NAME`) starts from that branch or tag instead. `HEAD` is on the branch, or detached at the tag's commit. A branch wins over a tag of the same name, and a NAME the remote doesn't have is refused with exit 128 and nothing written.
   - `--revision REV` fetches just the named ref or full 40-digit hexadecimal commit ID. It detaches `HEAD` at the commit and creates no branches, tracking refs or tags. For a pull request, use `git clone --depth 1 --revision=refs/pull/N/head OWNER/REPO DIR`. To compare with `main` later, run `git -C DIR fetch origin main` and `git -C DIR diff origin/main HEAD`.
   - `git clone --filter=blob:limit=100k OWNER/REPO DIR` leaves out files of 100 KiB or more. N is in bytes, or use `k` for KiB and `m` for MiB. The server must support filtering. The clone reports how many paths are missing at its tip, including with `--bare`. Each fetch reuses `remote.origin.partialclonefilter` and downloads the filtered tree again.
-  - Omitted paths stay in the index with Git's skip-worktree bit. Switching revisions removes a clean copy if the file grew to the limit. Restoring an omitted path from `HEAD` fills a gap in the index without replacing an existing entry or local file. Checkout, diff and show name missing files on stderr and continue with the rest. `git show REV:PATH` exits 128 for a missing blob after printing any other requested files. Reads never download it. For text, try `gh repo read-file PATH -R OWNER/REPO --ref REV`. Larger files may exceed its limit.
+  - Omitted paths stay in the index with Git's skip-worktree bit. Switching revisions removes a clean copy if the file grew to the limit. Restoring an omitted path from `HEAD` fills a gap in the index without replacing an existing entry or local file. Checkout, diff, log and show name missing files on stderr and continue with the rest. `git show REV:PATH` exits 128 for a missing blob after printing any other requested files. Reads never download it. For text, try `gh repo read-file PATH -R OWNER/REPO --ref REV`. Larger files may exceed its limit.
 - **`fetch [--depth N | --deepen N] [origin] REV...`**. REV is `HEAD`, a full SHA or a ref such as `pull/1062/head`, `main` or `refs/tags/v1`. `git fetch origin HEAD` updates the default branch under `origin/` and points `origin/HEAD` at it. The repository's `remote.origin.url` must be on the origin.
 - **`checkout REV`** in a working tree checks out the whole revision and moves `HEAD`.
 - **`checkout [REV] -- PATH...`** restores each named file from REV or, without REV, from the index as last staged. Quote the exact name, as in `git checkout -- 'pages/[id].tsx'`. An edited, emptied or deleted file is written again, and your edits to it are lost. Paths are relative to the repository root. `./FILE` names one file, a folder with or without a trailing `/` restores every tracked file under it, and `.` restores the whole tree. `HEAD` and files outside the selection are left alone. `Updated N files` counts only files written.
