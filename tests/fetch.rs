@@ -612,6 +612,7 @@ fn clone_fetch_by_sha_and_ref_and_check_out_match_native_git() {
         &["origin", &fx.head],
     ));
     assert!(out.contains(&format!("{} {head_ref}", fx.head)), "{out}");
+    assert!(out.contains("sending 1 have;"), "{out}");
     assert_eq!(fx.take_requests(), ["GET refs", "POST git-upload-pack"]);
     let total = native_fetch(
         &theirs,
@@ -968,7 +969,7 @@ fn filtered_clones_keep_small_files_and_fetch_a_changed_large_file() {
         assert_eq!(error.status(), 128);
         assert!(error.to_string().contains("HEAD:data/big.txt"));
         assert!(mixed.notice.unwrap().contains("HEAD:gone/only.txt"));
-        assert!(read(&["fetch", "origin", "refs/pull/1/head"]).contains("sending 0 refs as haves"));
+        assert!(read(&["fetch", "origin", "refs/pull/1/head"]).contains("sending 0 haves"));
         missing("origin/pull/1/head:data/big.txt");
         missing("origin/pull/1/head:README.md");
         let names = read(&["diff", "--name-status", "HEAD", &fx.head]);
@@ -1079,6 +1080,11 @@ fn filtered_revision_uses_binary_units_and_counts_only_the_selected_tree() {
                     .starts_with(&format!("1 file of {label} or more is not here."))
             );
         }
+        fx.take_requests();
+        let out = call(&pool, &fx, limit, &["fetch", "origin", "main"]).unwrap();
+        assert!(out.contains("sending 0 haves"), "{out}");
+        assert!(fetched_count(&out) > 0, "{out}");
+        assert_eq!(fx.take_requests(), CLONE_REQUESTS);
     }
 }
 
@@ -1351,11 +1357,40 @@ fn clone_revision_fetches_only_the_requested_history_and_can_fetch_main_later() 
                 assert!(read(&["status"]).starts_with("Not currently on any branch.\n"));
                 assert_eq!(read(&["status", "--short"]), "");
             }
-            read(&["fetch", "origin", "main"]);
+            let out = read(&["fetch", "origin", "main"]);
+            assert_eq!(fx.take_requests(), CLONE_REQUESTS);
+            let whole = ok(&app, &["rev-list", "--objects", "origin/main"])
+                .lines()
+                .count();
+            assert!(
+                fetched_count(&out) < whole,
+                "{whole} objects on main: {out}"
+            );
+            assert!(out.contains("sending 1 have;"), "{out}");
+            ok(&app, &["fsck"]);
             assert_eq!(read(&["rev-parse", "origin/main"]).trim_end(), fx.base);
             assert_eq!(read(&["rev-parse", "HEAD"]), head);
         }
     }
+}
+
+#[test]
+fn fetch_offers_a_detached_head_only_from_its_own_worktree() {
+    let fx = fixture();
+    let root = fx.dir("pool");
+    let pool = Dir::new(&root);
+    let args = ["--revision=refs/pull/1/head", "acme/app", "app"];
+    succeeded(&run(&pool, &fx, None, FetchCommand::Clone, &args));
+    call(&pool, &fx, "app", &["worktree", "add", "../linked", "HEAD"]).unwrap();
+    ok(
+        &root.join("app"),
+        &["symbolic-ref", "HEAD", "refs/heads/unborn"],
+    );
+
+    let out = call(&pool, &fx, "app", &["fetch", "origin", "main"]).unwrap();
+    assert!(out.contains("sending 0 haves"), "{out}");
+    let out = call(&pool, &fx, "linked", &["fetch", "origin", "pull/1/r3"]).unwrap();
+    assert!(out.contains("sending 2 haves"), "{out}");
 }
 
 #[test]

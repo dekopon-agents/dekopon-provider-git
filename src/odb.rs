@@ -64,6 +64,19 @@ fn corrupt(what: impl std::fmt::Display) -> GitError {
 }
 
 impl<'a, P: Pool> Odb<'a, P> {
+    pub(crate) fn open_at(
+        io: &Io<'a, P>,
+        location: &crate::layout::Location,
+        shown: &str,
+    ) -> Result<Self, GitError> {
+        let common = io.at(&location.common);
+        if location.gitdir == location.common {
+            return Self::open(common, shown);
+        }
+        let head = io.at(&location.gitdir).read_file("HEAD")?;
+        Ok(Self::with_head(common, head.unwrap_or_default()))
+    }
+
     pub(crate) fn open(io: Io<'a, P>, shown: &str) -> Result<Self, GitError> {
         let Some(head) = io.read_file("HEAD")? else {
             return Err(match io.stat("")? {

@@ -667,13 +667,19 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 names.push(rev.clone());
             }
         }
-        let mut odb = Odb::open(self.io.at(&location.common), &location.common)?;
+        let mut odb = Odb::open_at(&self.io, &location, &location.common)?;
         // A filtered commit cannot promise every delta base in its tree.
-        let haves: BTreeSet<ObjectId> = if filter.is_some() {
-            BTreeSet::new()
-        } else {
-            odb.refs()?.into_values().collect()
-        };
+        let mut haves = BTreeSet::new();
+        if filter.is_none() {
+            haves.extend(odb.refs()?.into_values());
+            // A --revision clone has no refs under refs/, only a detached HEAD.
+            if odb.head_branch().is_none()
+                && let Some(id) = odb.read_ref("HEAD", 0)?
+                && let Some(commit) = odb.peel(id, Kind::Commit)?
+            {
+                haves.insert(commit);
+            }
+        }
         let shallow = odb.shallow_ids()?;
         let remote = Remote::new(self.transport, url(self.base, &path)?);
         let result = (|| {
@@ -745,12 +751,13 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             repo::write_symref(&common, "refs/remotes/origin/HEAD", &target)?;
         }
         self.out.push_str(&format!(
-            "Fetched {} objects ({} bytes of pack) {} in {} requests, sending {} refs as haves; {} delta bases completed the pack from the repository.\n",
+            "Fetched {} objects ({} bytes of pack) {} in {} requests, sending {} have{}; {} delta bases completed the pack from the repository.\n",
             indexed.received,
             wire,
             depth_text(depth),
             self.traffic.requests,
             haves.len(),
+            if haves.len() == 1 { "" } else { "s" },
             indexed.objects.len() - indexed.received as usize
         ));
         for (id, name) in &wants {
