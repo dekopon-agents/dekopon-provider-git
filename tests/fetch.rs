@@ -328,6 +328,7 @@ fn fixture() -> Fixture {
         &srv,
         &["config", "uploadpack.allowReachableSHA1InWant", "true"],
     );
+    ok(&srv, &["config", "uploadpack.allowFilter", "true"]);
     ok(&srv, &["update-ref", "refs/heads/main", &base]);
     ok(&srv, &["update-ref", "refs/pull/1/head", &head]);
     ok(&srv, &["update-ref", "refs/pull/1/r3", &r3]);
@@ -742,6 +743,421 @@ fn a_non_bare_clone_checks_out_head_and_reads_through_git_read() {
     assert_eq!(read.stdout, native(&theirs, &["log", "--format=%H %s"]).0);
 }
 
+// At 22 bytes, gone/only.txt and data/big.txt are absent from main.
+// The pull request changes the latter and grows README.md to exactly 22.
+const FILTER: &str = "--filter=blob:limit=22";
+
+#[test]
+fn filtered_refetch_keeps_the_pack_under_quota() {
+    let fx = fixture();
+    let root = fx.dir("pool");
+    let pool = Dir::new(&root);
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &[FILTER, "acme/app", "app"],
+    ));
+    let pack = packs(&root.join("app/.git")).pop().unwrap();
+    let room = pack.metadata().unwrap().len();
+    assert!(room < pack.with_extension("idx").metadata().unwrap().len());
+    let used: u64 = files(&root, &[])
+        .values()
+        .map(|bytes| bytes.len() as u64)
+        .sum();
+    let tight = Dir::with_quota(
+        &root,
+        Quota {
+            max_bytes: used + room,
+            ..Quota::DEFAULT
+        },
+    );
+    let fetch = ["fetch", "origin", "main"];
+    let show = || call(&pool, &fx, "app", &["show", "HEAD:README.md"]).unwrap();
+    let fetched = call(&tight, &fx, "app", &fetch);
+    assert_eq!(show(), "# app\n");
+    fetched.unwrap();
+
+    // An interrupted fetch can leave just the pack. Refuse the index once,
+    // then verify that another fetch can finish publishing it.
+    std::fs::remove_file(pack.with_extension("idx")).unwrap();
+    let refused = Dir::hooked(&root, refuse_at("stage", 1));
+    let (status, error) = call(&refused, &fx, "app", &fetch).unwrap_err();
+    assert_eq!(status, 128);
+    assert!(error.contains(".idx'"), "{error}");
+    assert!(pack.exists());
+    call(&pool, &fx, "app", &fetch).unwrap();
+    assert_eq!(show(), "# app\n");
+}
+
+#[test]
+fn filtered_path_checkout_indexes_omissions_in_an_empty_worktree() {
+    let fx = fixture();
+    let root = fx.dir("pool");
+    let pool = Dir::new(&root);
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &[FILTER, "acme/app", "app"],
+    ));
+    call(
+        &pool,
+        &fx,
+        "app",
+        &["worktree", "add", "--no-checkout", "../linked", "HEAD"],
+    )
+    .unwrap();
+    let linked = |args: &[&str]| call(&pool, &fx, "linked", args).unwrap();
+    linked(&["checkout", "HEAD", "--", "data/"]);
+    assert_eq!(linked(&["status", "--short", "--", "data/"]), "");
+    assert!(!root.join("linked/README.md").exists());
+    linked(&["checkout", "HEAD", "--", "."]);
+    assert_eq!(linked(&["status", "--short"]), "");
+    assert_eq!(
+        std::fs::read(root.join("linked/README.md")).unwrap(),
+        b"# app\n"
+    );
+    let local = root.join("linked/data/big.txt");
+    write(&local, b"local");
+    linked(&["checkout", "HEAD", "--", "data/"]);
+    assert_eq!(std::fs::read(local).unwrap(), b"local");
+
+    let work = root.join("linked");
+    ok(&work, &["update-index", "--chmod=+x", "gone/only.txt"]);
+    linked(&["checkout", "HEAD", "--", "gone/"]);
+    let status = ["status", "--short", "--", "gone/"];
+    assert_eq!(linked(&status), "M  gone/only.txt\n");
+    let (code, message) = call(&pool, &fx, "linked", &["checkout", "HEAD"]).unwrap_err();
+    assert_eq!(code, 1);
+    assert!(message.contains("gone/only.txt"), "{message}");
+    assert_eq!(linked(&status), "M  gone/only.txt\n");
+
+    // If the blob is available later, restoring from the index clears the bit.
+    let text = ok(
+        &fx.tmp.0.join("srv/acme/app.git"),
+        &["show", "HEAD:gone/only.txt"],
+    );
+    let text = format!("{text}\n");
+    make_object(&work, &["hash-object", "-w", "--stdin"], &text);
+    linked(&["checkout", "--", "gone/only.txt"]);
+    assert_eq!(
+        std::fs::read_to_string(work.join("gone/only.txt")).unwrap(),
+        text
+    );
+}
+
+#[test]
+fn filtered_check_reports_skipped_paths_alongside_whitespace_errors() {
+    let fx = fixture();
+    let repo = fx.tmp.0.join("srv/acme/app.git");
+    let data = ok(&repo, &["rev-parse", "refs/pull/1/head:data"]);
+    let small = make_object(&repo, &["hash-object", "-w", "--stdin"], "bad \n");
+    let tree = make_object(
+        &repo,
+        &["mktree"],
+        &format!(
+            "040000 tree {data}\tdata\n100644 blob {small}\tsmall\n160000 commit {}\tsub\n",
+            fx.r3
+        ),
+    );
+    let head = make_object(&repo, &["commit-tree", &tree, "-p", &fx.base], "whitespace");
+    ok(&repo, &["update-ref", "HEAD", &head]);
+    let pool = Dir::new(fx.dir("pool"));
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &[FILTER, "--depth=2", "acme/app", "app"],
+    ));
+    let check = git(&pool, Some("app"), &["diff", "--check", "HEAD^", "HEAD"]);
+    pool.finish(true).unwrap();
+    assert_eq!(check.error.unwrap().status(), 2);
+    assert_eq!(check.stdout, b"small:1: trailing whitespace.\n+bad \n");
+    let notice = check.notice.unwrap();
+    assert!(
+        notice.contains("data/big.txt") && notice.contains("gone/only.txt"),
+        "{notice}"
+    );
+    let (_, message) = call(&pool, &fx, "app", &["show", "HEAD:sub"]).unwrap_err();
+    assert!(
+        message.contains("bad object") && !message.contains("--filter"),
+        "{message}"
+    );
+    let input = serde_json::json!({"repository": "app", "command": "diff", "args": ["--check", "HEAD^", "HEAD"]});
+    let (stdout, stderr, status) = component_read(&pool, input);
+    assert_eq!(status, 2);
+    assert_eq!(stdout, check.stdout);
+    assert!(
+        stderr.contains(&notice) && stderr.contains("whitespace errors"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn filtered_clones_keep_small_files_and_fetch_a_changed_large_file() {
+    let fx = fixture();
+    let root = fx.dir("pool");
+    let pool = Dir::new(&root);
+    let full = run(&pool, &fx, None, FetchCommand::Clone, &["acme/app", "full"]);
+    succeeded(&full);
+    assert_eq!(full.notice, None);
+    assert!(root.join("full/data/big.txt").exists());
+    ok(
+        &root.join("full"),
+        &["config", "--add", "remote.origin.url", "unused"],
+    );
+    call(&pool, &fx, "full", &["fetch", "origin", "main"]).unwrap();
+    for (dir, flag) in [("app", "--depth=1"), ("bare", "--bare")] {
+        let app = root.join(dir);
+        let cloned = run(
+            &pool,
+            &fx,
+            None,
+            FetchCommand::Clone,
+            &[flag, FILTER, "acme/app", dir],
+        );
+        succeeded(&cloned);
+        assert!(cloned.traffic.received < full.traffic.received);
+        let notice = cloned.notice.unwrap();
+        assert_eq!(notice.lines().count(), 1);
+        assert!(notice.starts_with(
+            "2 files of 22 bytes or more are not here. git show REV:PATH can't print them."
+        ));
+        assert!(notice.contains("gh repo read-file"));
+        assert_eq!(
+            ok(&app, &["config", "remote.origin.partialclonefilter"]),
+            "blob:limit=22"
+        );
+        let read = |args: &[&str]| call(&pool, &fx, dir, args).unwrap();
+        if dir == "app" {
+            assert_eq!(read(&["status", "--short"]), "");
+            assert_eq!(ok(&app, &["status", "--short"]), "");
+            assert!(!app.join("data/big.txt").exists());
+            assert!(!app.join("gone/only.txt").exists());
+            assert_eq!(
+                std::fs::read(app.join("src/main.rs")).unwrap(),
+                b"fn main() {}\n"
+            );
+        }
+        let missing = |spec: &str| {
+            let (code, message) = call(&pool, &fx, dir, &["show", spec]).unwrap_err();
+            assert_eq!(code, 128);
+            assert!(
+                message.contains(spec) && message.contains(FILTER),
+                "{message}"
+            );
+        };
+        missing("HEAD:data/big.txt");
+        let mixed = git(
+            &pool,
+            Some(dir),
+            &[
+                "show",
+                "HEAD:data/big.txt",
+                "HEAD:README.md",
+                "HEAD:gone/only.txt",
+            ],
+        );
+        pool.finish(true).unwrap();
+        assert_eq!(mixed.stdout, b"# app\n");
+        let error = mixed.error.unwrap();
+        assert_eq!(error.status(), 128);
+        assert!(error.to_string().contains("HEAD:data/big.txt"));
+        assert!(mixed.notice.unwrap().contains("HEAD:gone/only.txt"));
+        assert!(read(&["fetch", "origin", "refs/pull/1/head"]).contains("sending 0 refs as haves"));
+        missing("origin/pull/1/head:data/big.txt");
+        missing("origin/pull/1/head:README.md");
+        let names = read(&["diff", "--name-status", "HEAD", &fx.head]);
+        assert!(names.contains("D\tgone/only.txt"));
+        assert!(names.contains("A\tsrc/new.rs"));
+        let diff = git(&pool, Some(dir), &["diff", "HEAD", &fx.head]);
+        pool.finish(true).unwrap();
+        assert!(diff.error.is_none(), "{:?}", diff.error);
+        assert!(diff.notice.unwrap().contains("data/big.txt"));
+        let patch = String::from_utf8(diff.stdout).unwrap();
+        assert!(patch.contains("+// new") && !patch.contains("-# app"));
+        let check = read(&["diff", "--check", "HEAD", &fx.head]);
+        assert_eq!(check, "");
+        read(&["fetch", "--deepen", "1", "origin", &fx.head]);
+        let show = git(&pool, Some(dir), &["show", "--stat", "-p", &fx.head]);
+        pool.finish(true).unwrap();
+        assert!(show.error.is_none(), "{:?}", show.error);
+        assert!(show.notice.unwrap().contains("data/big.txt"));
+        assert!(String::from_utf8(show.stdout).unwrap().contains("+// new"));
+    }
+}
+
+#[test]
+fn filtered_checkout_only_removes_a_clean_copy_when_a_file_grows() {
+    let fx = fixture();
+    let root = fx.dir("pool");
+    let pool = Dir::new(&root);
+    let app = root.join("app");
+    let file = app.join("README.md");
+    let args = [FILTER, "acme/app", "app"];
+    succeeded(&run(&pool, &fx, None, FetchCommand::Clone, &args));
+    let read = |args: &[&str]| call(&pool, &fx, "app", args).unwrap();
+    read(&["fetch", "origin", "refs/pull/1/head"]);
+    let checkout =
+        |pool: &Dir, args: &[&str]| run(pool, &fx, Some("app"), FetchCommand::Checkout, args);
+    let racing = Dir::hooked(
+        &root,
+        once_at("usage", "", |writer| writer.put("app/README.md", b"edited")),
+    );
+    assert_eq!(
+        conflict(
+            &racing,
+            &fx,
+            Some("app"),
+            FetchCommand::Checkout,
+            &[&fx.head]
+        ),
+        ("/app/README.md".to_owned(), Refusal::Changed)
+    );
+    let (code, error) = failed(&checkout(&pool, &[&fx.head]));
+    assert_eq!(code, 1);
+    assert!(error.contains("README.md"));
+    assert_eq!(std::fs::read(&file).unwrap(), b"edited");
+    assert_eq!(read(&["rev-parse", "HEAD"]).trim(), fx.base);
+    read(&["checkout", "--", "README.md"]);
+    assert_eq!(std::fs::read(&file).unwrap(), b"# app\n");
+    let changed = checkout(&pool, &[&fx.head]);
+    succeeded(&changed);
+    assert!(changed.notice.unwrap().contains("README.md"));
+    assert!(!file.exists());
+    assert_eq!(std::fs::read(app.join("src/new.rs")).unwrap(), b"// new\n");
+    assert_eq!(read(&["status", "--short"]), "");
+    write(&file, b"local");
+    let restore = checkout(&pool, &["--", "README.md"]);
+    succeeded(&restore);
+    assert!(restore.notice.unwrap().contains("README.md"));
+    assert_eq!(failed(&checkout(&pool, &["main"])).0, 1);
+    assert_eq!(std::fs::read(&file).unwrap(), b"local");
+    std::fs::remove_file(&file).unwrap();
+    read(&["checkout", "main"]);
+    assert_eq!(std::fs::read(&file).unwrap(), b"# app\n");
+    assert_eq!(read(&["status", "--short"]), "");
+    read(&["worktree", "add", "../linked", &fx.head]);
+    assert!(!root.join("linked/README.md").exists());
+    assert_eq!(
+        call(&pool, &fx, "linked", &["status", "--short"]).unwrap(),
+        ""
+    );
+}
+
+#[test]
+fn filtered_revision_uses_binary_units_and_counts_only_the_selected_tree() {
+    let fx = fixture();
+    let root = fx.dir("pool");
+    let pool = Dir::new(&root);
+    for (limit, label) in [("100k", "100 KiB"), ("1m", "1 MiB"), ("2m", "")] {
+        let spec = format!("blob:limit={limit}");
+        let args = [
+            "--filter",
+            &spec,
+            "--revision=refs/pull/1/head",
+            "--depth=2",
+            "acme/app",
+            limit,
+        ];
+        let got = run(&pool, &fx, None, FetchCommand::Clone, &args);
+        succeeded(&got);
+        assert_eq!(
+            root.join(limit).join("data/big.txt").exists(),
+            label.is_empty()
+        );
+        if label.is_empty() {
+            assert_eq!(got.notice, None);
+        } else {
+            assert!(
+                got.notice
+                    .unwrap()
+                    .starts_with(&format!("1 file of {label} or more is not here."))
+            );
+        }
+    }
+}
+
+#[test]
+fn filtered_renames_compare_only_available_blobs_and_count_each_path() {
+    let fx = fixture();
+    let repo = fx.tmp.0.join("srv/acme/app.git");
+    let blob = |n| make_object(&repo, &["hash-object", "-w", "--stdin"], &"x".repeat(n));
+    let (small, big) = (blob(1023), blob(1024));
+    let tree = |suffix: &str| {
+        make_object(
+            &repo,
+            &["mktree"],
+            &format!(
+                "100644 blob {small}\tcode-{suffix}\n100644 blob {big}\tlarge-{suffix}\n100644 blob {big}\tduplicate\n"
+            ),
+        )
+    };
+    let base = make_object(&repo, &["commit-tree", &tree("old")], "before");
+    let head = make_object(&repo, &["commit-tree", &tree("new"), "-p", &base], "after");
+    ok(&repo, &["update-ref", "HEAD", &head]);
+    let root = fx.dir("pool");
+    let pool = Dir::new(&root);
+    let args = ["--depth=2", "--filter=blob:limit=1k", "acme/app", "app"];
+    let cloned = run(&pool, &fx, None, FetchCommand::Clone, &args);
+    succeeded(&cloned);
+    assert!(cloned.notice.unwrap().starts_with("2 files of 1 KiB"));
+    let names = call(
+        &pool,
+        &fx,
+        "app",
+        &["diff", "--name-status", "HEAD^", "HEAD"],
+    )
+    .unwrap();
+    assert_eq!(
+        names,
+        "R100\tcode-old\tcode-new\nA\tlarge-new\nD\tlarge-old\n"
+    );
+}
+
+#[test]
+fn filter_refusals_name_the_filter_and_leave_nothing() {
+    let fx = fixture();
+    let root = fx.dir("pool");
+    let pool = Dir::new(&root);
+    let clone = |flag: &str| {
+        run(
+            &pool,
+            &fx,
+            None,
+            FetchCommand::Clone,
+            &[flag, "acme/app", "app"],
+        )
+    };
+    for spec in [
+        "blob:none",
+        "tree:1",
+        "blob:limit=-1",
+        "blob:limit=1kb",
+        "blob:limit=18446744073709551615m",
+    ] {
+        let (code, error) = failed(&clone(&format!("--filter={spec}")));
+        assert_eq!(code, 129);
+        assert!(
+            error.contains(spec) && error.contains("--filter=blob:limit=N"),
+            "{error}"
+        );
+    }
+    assert!(fx.take_requests().is_empty());
+    ok(
+        &fx.tmp.0.join("srv/acme/app.git"),
+        &["config", "uploadpack.allowFilter", "false"],
+    );
+    let (code, error) = failed(&clone(FILTER));
+    assert_eq!(code, 128);
+    assert!(error.contains("Clone without --filter"));
+    assert!(!root.join("app").exists());
+}
+
 /// Eight blobs shared across the tree keep the pack small while the checkout reads and
 /// writes more than 250 MiB. Store them uncompressed to make the read volume predictable.
 #[test]
@@ -1073,17 +1489,19 @@ fn clone_takes_the_branch_as_native_git_spells_it() {
         assert_eq!(head, "ref: refs/heads/topic/one\n", "{flags:?}");
     }
     fx.take_requests();
-    for flag in ["--branch", "-b", "--revision"] {
+    for flag in ["--branch", "-b", "--revision", "--filter"] {
         let args = ["acme/app", "app", flag];
         let (status, message) = failed(&run(&pool, &fx, None, FetchCommand::Clone, &args));
         assert_eq!(status, 2, "{message}");
         assert_eq!(message, format!("error: option `{flag}' requires a value"));
     }
-    let args = ["--filter=blob:none", "acme/app", "app"];
+    let args = ["--unsupported", "acme/app", "app"];
     let (status, message) = failed(&run(&pool, &fx, None, FetchCommand::Clone, &args));
     assert_eq!(status, 129);
     assert!(
-        message.ends_with("it takes --depth N, --branch NAME or --revision REV, and --bare"),
+        message.ends_with(
+            "it takes --depth N, --branch NAME or --revision REV, --filter=blob:limit=N and --bare"
+        ),
         "{message}"
     );
     assert!(fx.take_requests().is_empty(), "refused before any request");

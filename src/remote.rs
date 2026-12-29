@@ -42,6 +42,7 @@ pub(crate) struct Want {
     pub(crate) haves: Vec<ObjectId>,
     pub(crate) shallow: Vec<ObjectId>,
     pub(crate) depth: Depth,
+    pub(crate) blob_limit: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -184,7 +185,7 @@ impl<'a, T: Transport> Remote<'a, T> {
     }
 
     /// The discovery GET: the server must speak protocol v2 with shallow fetches.
-    pub(crate) fn discover(&self) -> Result<(), GitError> {
+    pub(crate) fn discover(&self, filtered: bool) -> Result<(), GitError> {
         let request = Request::new(
             method::GET,
             format!("{}/info/refs?service=git-upload-pack", self.url),
@@ -208,12 +209,14 @@ impl<'a, T: Transport> Remote<'a, T> {
             )));
         }
         let mut shallow = false;
+        let mut filter = false;
         while let Some(pkt) = reader.next()? {
             match pkt.text() {
                 Some(text) if text.starts_with("fetch") => {
-                    shallow = text
-                        .split_once('=')
-                        .is_some_and(|(_, features)| features.split(' ').any(|f| f == "shallow"));
+                    if let Some(features) = text.strip_prefix("fetch=") {
+                        shallow = features.split(' ').any(|f| f == "shallow");
+                        filter = features.split(' ').any(|f| f == "filter");
+                    }
                 }
                 Some(text)
                     if text.starts_with("object-format=") && text != "object-format=sha1" =>
@@ -231,6 +234,11 @@ impl<'a, T: Transport> Remote<'a, T> {
                 "'{}/' does not offer shallow fetches",
                 self.url
             )));
+        }
+        if filtered && !filter {
+            return Err(GitError::fatal(
+                "origin does not offer filters. Clone without --filter",
+            ));
         }
         Ok(())
     }
@@ -304,7 +312,11 @@ impl<'a, T: Transport> Remote<'a, T> {
 
     pub(crate) fn fetch(&self, want: &Want) -> Result<Fetched, GitError> {
         let mut body = Self::command("fetch");
-        pkt::line(&mut body, "thin-pack");
+        if let Some(bytes) = want.blob_limit {
+            pkt::line(&mut body, &format!("filter blob:limit={bytes}"));
+        } else {
+            pkt::line(&mut body, "thin-pack");
+        }
         pkt::line(&mut body, "ofs-delta");
         pkt::line(&mut body, "no-progress");
         for id in &want.shallow {

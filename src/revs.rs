@@ -84,7 +84,7 @@ fn shallow<P: Pool>(
     Ok(note)
 }
 
-pub(crate) type Resolution = Result<ObjectId, Miss>;
+pub(crate) type Resolution<T = ObjectId> = Result<T, Miss>;
 
 pub(crate) fn shorthand_base(arg: &str) -> Option<&str> {
     if path_colon(arg).is_some() || arg.contains("..") {
@@ -229,6 +229,14 @@ impl<P: Pool> Odb<'_, P> {
     }
 
     pub(crate) fn resolve(&mut self, spec: &str) -> Result<Resolution, GitError> {
+        Ok(self.resolve_with_mode(spec)?.map(|(id, _)| id))
+    }
+
+    /// Keep a path's mode so show can distinguish a missing blob from a gitlink.
+    pub(crate) fn resolve_with_mode(
+        &mut self,
+        spec: &str,
+    ) -> Result<Resolution<(ObjectId, Option<u32>)>, GitError> {
         if spec.starts_with(':') {
             return Ok(Err(Miss::Unknown));
         }
@@ -250,14 +258,14 @@ impl<P: Pool> Odb<'_, P> {
                 return Ok(Err(miss()));
             };
             if path.is_empty() {
-                return Ok(Ok(tree));
+                return Ok(Ok((tree, None)));
             }
             return Ok(self
                 .tree_entry(tree, path.as_bytes())?
-                .map(|(_, id)| id)
+                .map(|(mode, id)| (id, Some(mode)))
                 .ok_or_else(miss));
         }
-        self.revision(spec)
+        Ok(self.revision(spec)?.map(|id| (id, None)))
     }
 
     pub(crate) fn revision(&mut self, spec: &str) -> Result<Resolution, GitError> {

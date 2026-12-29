@@ -11,12 +11,16 @@ use crate::pool::{Io, Opened, Pool};
 /// An entry's mode for a submodule's commit.
 pub(crate) const GITLINK: u32 = 0o160_000;
 
-/// One checked-out path: its tree mode, blob id and size.
+const EXTENDED: u16 = 0x4000;
+const SKIP_WORKTREE: [u8; 2] = 0x4000_u16.to_be_bytes();
+
+/// One indexed path, including those omitted by a size filter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Tracked {
     pub(crate) mode: u32,
     pub(crate) id: ObjectId,
     pub(crate) size: u32,
+    pub(crate) skip_worktree: bool,
 }
 
 impl Tracked {
@@ -50,12 +54,18 @@ impl Tracked {
 
 pub(crate) type Entries = BTreeMap<Vec<u8>, Tracked>;
 
-/// A version-2 git index. The workspace keeps no inode data, so every stat field but the size
-/// is zero; native git treats such entries as racily clean and re-reads the file.
+/// A version-2 git index, or version 3 for skip-worktree entries. The workspace keeps
+/// no inode data, so every stat field but the size is zero. Native git treats such
+/// entries as racily clean and re-reads the file.
 pub(crate) fn write(entries: &Entries) -> Result<Vec<u8>, GitError> {
     let mut out = Vec::with_capacity(12 + entries.len() * 80 + 20);
     out.extend_from_slice(b"DIRC");
-    out.extend_from_slice(&2_u32.to_be_bytes());
+    let version = if entries.values().any(|entry| entry.skip_worktree) {
+        3u32
+    } else {
+        2
+    };
+    out.extend_from_slice(&version.to_be_bytes());
     out.extend_from_slice(
         &u32::try_from(entries.len())
             .unwrap_or(u32::MAX)
@@ -69,7 +79,12 @@ pub(crate) fn write(entries: &Entries) -> Result<Vec<u8>, GitError> {
         out.extend_from_slice(&tracked.size.to_be_bytes());
         out.extend_from_slice(tracked.id.as_bytes());
         let flags = u16::try_from(path.len().min(0xfff)).unwrap_or(0xfff);
-        out.extend_from_slice(&flags.to_be_bytes());
+        if tracked.skip_worktree {
+            out.extend_from_slice(&(flags | EXTENDED).to_be_bytes());
+            out.extend_from_slice(&SKIP_WORKTREE);
+        } else {
+            out.extend_from_slice(&flags.to_be_bytes());
+        }
         out.extend_from_slice(path);
         let len = out.len() - start;
         out.extend(std::iter::repeat_n(0, 8 - len % 8));
@@ -88,7 +103,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Entries, GitError> {
         return Err(corrupt());
     }
     let version = be_u32(bytes, 4);
-    if version != 2 {
+    if !matches!(version, 2 | 3) {
         return Err(GitError::fatal(format!(
             "index file version {version} is not read by this provider"
         )));
@@ -102,7 +117,8 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Entries, GitError> {
         let size = be_u32(fixed, 36);
         let id = object_id(&fixed[40..60])?;
         let flags = u16::from_be_bytes([fixed[60], fixed[61]]);
-        if flags & 0x4000 != 0 {
+        let skip_worktree = flags & EXTENDED != 0;
+        if skip_worktree && (version != 3 || bytes.get(at + 62..at + 64) != Some(&SKIP_WORKTREE)) {
             return Err(corrupt());
         }
         // An entry at a merge stage: the rewritten index would keep one stage of the path.
@@ -111,7 +127,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Entries, GitError> {
                 "error: you need to resolve your current index first",
             ));
         }
-        let name_at = at + 62;
+        let name_at = at + if skip_worktree { 64 } else { 62 };
         let end = bytes[name_at..]
             .iter()
             .position(|&byte| byte == 0)
@@ -120,7 +136,15 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Entries, GitError> {
         let path = bytes[name_at..end].to_vec();
         let len = end - at;
         at += len + (8 - len % 8);
-        entries.insert(path, Tracked { mode, id, size });
+        entries.insert(
+            path,
+            Tracked {
+                mode,
+                id,
+                size,
+                skip_worktree,
+            },
+        );
     }
     // Extensions sit between the last entry and the checksum. One whose signature does not
     // start with `A`-`Z` changes what the entries mean (`link`, a split index's shared entries),
@@ -164,7 +188,15 @@ mod tests {
             ("dir/run.sh", 0o100_755),
             ("seven77", 0o120_000),
         ] {
-            entries.insert(path.as_bytes().to_vec(), Tracked { mode, id, size: 7 });
+            entries.insert(
+                path.as_bytes().to_vec(),
+                Tracked {
+                    mode,
+                    id,
+                    size: 7,
+                    skip_worktree: false,
+                },
+            );
         }
         let bytes = write(&entries).unwrap();
         assert_eq!((bytes.len() - 12 - 20) % 8, 0);
@@ -183,6 +215,7 @@ mod tests {
                 mode: 0o100_644,
                 id,
                 size: 0,
+                skip_worktree: false,
             },
         );
         let plain = write(&entries).unwrap();
