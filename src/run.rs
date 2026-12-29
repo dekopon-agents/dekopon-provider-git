@@ -71,41 +71,90 @@ fn count_option(arg: &str, next: Option<&String>) -> Option<(Option<String>, usi
     None
 }
 
+#[derive(Default)]
+struct RevFormat {
+    short: Option<usize>,
+    abbrev_ref: bool,
+}
+
+impl RevFormat {
+    fn print<P: Pool>(
+        &self,
+        odb: &mut Odb<'_, P>,
+        id: ObjectId,
+        spec: &str,
+        negated: bool,
+        out: &mut Out,
+    ) -> Result<(), GitError> {
+        let text = if self.abbrev_ref {
+            // An object expression such as HEAD~1 resolves, but has no ref name.
+            let Some(name) = odb.abbrev_ref(spec, &mut out.notice)? else {
+                return Ok(());
+            };
+            name
+        } else {
+            shortened(odb, id, self.short)?
+        };
+        let caret = if negated { "^" } else { "" };
+        out.put(format!("{caret}{text}\n").as_bytes())
+    }
+}
+
 pub(crate) fn rev_parse<P: Pool>(
     odb: &mut Odb<'_, P>,
+    worktree: Option<&str>,
     args: &[String],
     out: &mut Out,
 ) -> Result<(), GitError> {
     let mut verify = false;
-    let mut short: Option<usize> = None;
-    let mut revs = Vec::new();
-    for arg in args {
-        match arg.as_str() {
-            "--verify" => verify = true,
-            "--short" => {
-                short = Some(0);
-                verify = true;
-            }
-            _ if arg.starts_with("--short=") => {
-                verify = true;
-                let value = &arg["--short=".len()..];
-                let len: usize = value.parse().map_err(|_| {
-                    GitError::fatal(format!("--short expects a numerical value, not '{value}'"))
-                })?;
-                short = Some(len.clamp(4, 40));
-            }
-            _ if arg.starts_with('-') && arg.len() > 1 => {
-                return Err(refuse(
-                    "rev-parse",
-                    arg,
-                    "; it takes revisions with --verify and --short[=N]",
-                ));
-            }
-            _ => revs.push(arg.as_str()),
-        }
-    }
+    let mut format = RevFormat::default();
+    // Only --verify (also implied by --short) defers a revision until the end.
     let mut singles = Vec::new();
-    for arg in revs {
+    for arg in args {
+        let arg = arg.as_str();
+        if arg.starts_with('-') && arg.len() > 1 {
+            match arg {
+                "--is-shallow-repository" => {
+                    let shallow = odb.io.stat("shallow")?.is_some();
+                    out.put(format!("{shallow}\n").as_bytes())?;
+                }
+                "--is-bare-repository" => {
+                    let bare = worktree.is_none() && crate::repo::is_bare(&odb.io)?;
+                    out.put(format!("{bare}\n").as_bytes())?;
+                }
+                "--is-inside-work-tree" => {
+                    out.put(format!("{}\n", worktree.is_some()).as_bytes())?;
+                }
+                "--show-toplevel" => {
+                    let dir = worktree.ok_or_else(|| {
+                        GitError::fatal("this operation must be run in a work tree")
+                    })?;
+                    out.put(format!("/{dir}\n").as_bytes())?;
+                }
+                "--abbrev-ref" => format.abbrev_ref = true,
+                "--verify" => verify = true,
+                "--short" => {
+                    format.short = Some(0);
+                    verify = true;
+                }
+                _ if arg.starts_with("--short=") => {
+                    verify = true;
+                    let value = &arg["--short=".len()..];
+                    let len: usize = value.parse().map_err(|_| {
+                        GitError::fatal(format!("--short expects a numerical value, not '{value}'"))
+                    })?;
+                    format.short = Some(len.clamp(4, 40));
+                }
+                _ => {
+                    return Err(refuse(
+                        "rev-parse",
+                        arg,
+                        "; use --show-toplevel for the checkout, --is-shallow-repository, --is-bare-repository or --is-inside-work-tree, or give revisions with --abbrev-ref, --verify or --short[=N]",
+                    ));
+                }
+            }
+            continue;
+        }
         match odb.range(arg, false)? {
             Revisions::Other => {}
             Revisions::Missing(word, miss) => {
@@ -117,7 +166,7 @@ pub(crate) fn rev_parse<P: Pool>(
                 };
                 return Err(miss.advise(odb, word, out.repository, error));
             }
-            Revisions::Range(range) => {
+            Revisions::Range(range, from, to) => {
                 if range.symmetric {
                     return Err(refuse(
                         "rev-parse",
@@ -125,9 +174,8 @@ pub(crate) fn rev_parse<P: Pool>(
                         "; A...B (merge base) is not resolved",
                     ));
                 }
-                let to = shortened(odb, range.to, short)?;
-                let from = shortened(odb, range.from, short)?;
-                out.put(format!("{to}\n^{from}\n").as_bytes())?;
+                format.print(odb, range.to, to, false, out)?;
+                format.print(odb, range.from, from, true, out)?;
                 continue;
             }
         }
@@ -146,7 +194,7 @@ pub(crate) fn rev_parse<P: Pool>(
                 match (excluded, parents) {
                     (None, Some(parents)) => {
                         for parent in parents {
-                            let text = shortened(odb, parent, short)?;
+                            let text = shortened(odb, parent, format.short)?;
                             out.put(format!("{text}\n").as_bytes())?;
                         }
                         continue;
@@ -166,15 +214,8 @@ pub(crate) fn rev_parse<P: Pool>(
             .strip_prefix('^')
             .map_or((false, arg), |rest| (true, rest));
         match odb.resolve(spec)? {
-            Ok(id) => {
-                let caret = if negated { "^" } else { "" };
-                let line = format!("{caret}{}\n", shortened(odb, id, short)?);
-                if verify {
-                    singles.push(line);
-                } else {
-                    out.put(line.as_bytes())?;
-                }
-            }
+            Ok(id) if verify => singles.push((id, spec, negated)),
+            Ok(id) => format.print(odb, id, spec, negated, out)?,
             Err(miss @ Miss::Relative) => return Err(miss.error(odb, arg, out.repository)),
             Err(miss @ Miss::Cut { .. }) if verify => {
                 return Err(miss.error(odb, arg, out.repository));
@@ -189,10 +230,10 @@ pub(crate) fn rev_parse<P: Pool>(
         }
     }
     if verify {
-        let [line] = singles.as_slice() else {
+        let &[(id, spec, negated)] = singles.as_slice() else {
             return Err(GitError::fatal(NEEDED_ONE));
         };
-        out.put(line.as_bytes())?;
+        format.print(odb, id, spec, negated, out)?;
     }
     Ok(())
 }
@@ -221,14 +262,16 @@ struct Look {
     pretty: Pretty,
     abbrev_commit: bool,
     date: DateStyle,
+    names: HashMap<ObjectId, Vec<String>>,
 }
 
 impl Look {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             pretty: Pretty::Medium,
             abbrev_commit: false,
             date: DateStyle::Normal,
+            names: HashMap::new(),
         }
     }
 
@@ -253,7 +296,6 @@ impl Look {
                     .or_else(|| arg.strip_prefix("--format="))
                 {
                     self.pretty = Pretty::parse(value)?;
-                    self.pretty.check()?;
                 } else if arg == "--date" || arg.starts_with("--date=") {
                     self.date = arg
                         .strip_prefix("--date=")
@@ -271,6 +313,22 @@ impl Look {
             }
         }
         Ok(true)
+    }
+
+    /// Check the final format, after any earlier --format or --pretty has been replaced.
+    fn load_decorations<P: Pool>(
+        &mut self,
+        odb: &mut Odb<'_, P>,
+        decorate: bool,
+    ) -> Result<(), GitError> {
+        if decorate || matches!(self.pretty, Pretty::User { decorate: true, .. }) {
+            self.names = decorations(odb).map_err(|error| {
+                error.at_limit(
+                    "Decorations read every ref. Omit --decorate, %D and %d to skip that scan.",
+                )
+            })?;
+        }
+        Ok(())
     }
 
     /// The end of a message's last line, where the format leaves it to the command.
@@ -472,14 +530,17 @@ pub(crate) fn show<P: Pool>(
                 }
             }
             Shown::Commit(id, commit) => {
-                if !commits.insert(id) {
+                if !paths.is_empty() && !touches(odb, &commit, &paths)? {
                     continue;
                 }
-                if !paths.is_empty() && !touches(odb, &commit, &paths)? {
+                if !commits.insert(id) {
                     continue;
                 }
                 if shown_one && !look.pretty.terminates() {
                     out.put(b"\n")?;
+                }
+                if commits.len() == 1 {
+                    look.load_decorations(odb, false)?;
                 }
                 show_commit(odb, id, &commit, &look, changes.as_ref(), &paths, out)?;
             }
@@ -499,7 +560,7 @@ fn show_commit<P: Pool>(
     out: &mut Out,
 ) -> Result<(), GitError> {
     let mut text = Vec::new();
-    render(odb, id, commit, look, "", &mut text)?;
+    render(odb, id, commit, look, &mut text)?;
     text.extend_from_slice(look.end());
     out.put(&text)?;
     let Some(options) = options else {
@@ -1045,14 +1106,8 @@ pub(crate) fn log<P: Pool>(
     if options.reverse {
         shown.reverse();
     }
-    let names = if options.decorate {
-        decorations(walk.odb).map_err(|error| {
-            error.at_limit("--decorate reads every ref; leave it out to skip that.")
-        })?
-    } else {
-        HashMap::new()
-    };
-    let look = &options.look;
+    let look = &mut options.look;
+    look.load_decorations(walk.odb, options.decorate)?;
     let walked_commit = |id: &ObjectId| {
         walk.commits
             .get(id)
@@ -1065,10 +1120,7 @@ pub(crate) fn log<P: Pool>(
             text.push(b'\n');
         }
         let commit = walked_commit(id)?;
-        let decoration = names
-            .get(id)
-            .map_or_else(String::new, |names| format!(" ({})", names.join(", ")));
-        render(walk.odb, *id, commit, look, &decoration, &mut text)?;
+        render(walk.odb, *id, commit, look, &mut text)?;
         text.extend_from_slice(look.end());
         out.put(&text)?;
         text.clear();
@@ -1135,9 +1187,12 @@ fn render<P: Pool>(
     id: ObjectId,
     commit: &Commit,
     look: &Look,
-    decoration: &str,
     text: &mut Vec<u8>,
 ) -> Result<(), GitError> {
+    let decoration = look
+        .names
+        .get(&id)
+        .map_or_else(String::new, |names| names.join(", "));
     let fields = format::fields(&commit.raw);
     let abbrev = |odb: &mut Odb<'_, P>, id: &ObjectId| -> Result<String, GitError> {
         let len = odb.default_abbrev()?;
@@ -1147,6 +1202,7 @@ fn render<P: Pool>(
         pretty,
         abbrev_commit,
         date,
+        ..
     } = look;
     let id_text = if *abbrev_commit {
         abbrev(odb, &id)?
@@ -1155,10 +1211,12 @@ fn render<P: Pool>(
     };
     let (indent_expand, stop_at_blank) = match pretty {
         Pretty::User { format, .. } => {
-            return user_format(odb, id, commit, &fields, (format, *date), text);
+            return user_format(odb, id, commit, &fields, (format, *date), &decoration, text);
         }
         Pretty::Oneline => {
-            text.extend_from_slice(format!("{id_text}{decoration} ").as_bytes());
+            text.extend_from_slice(id_text.as_bytes());
+            parenthesized(&decoration, text);
+            text.push(b' ');
             let start = text.len();
             format::subject(format::skip_blank_lines(fields.message), b" ", text);
             format::rtrim(text, start);
@@ -1167,7 +1225,9 @@ fn render<P: Pool>(
         Pretty::Short => (false, true),
         Pretty::Medium | Pretty::Full | Pretty::Fuller => (true, false),
     };
-    text.extend_from_slice(format!("commit {id_text}{decoration}\n").as_bytes());
+    text.extend_from_slice(format!("commit {id_text}").as_bytes());
+    parenthesized(&decoration, text);
+    text.push(b'\n');
     let start = text.len();
     if commit.parents.len() > 1 {
         text.extend_from_slice(b"Merge:");
@@ -1214,12 +1274,21 @@ fn render<P: Pool>(
     Ok(())
 }
 
+fn parenthesized(decoration: &str, text: &mut Vec<u8>) {
+    if !decoration.is_empty() {
+        text.extend_from_slice(b" (");
+        text.extend_from_slice(decoration.as_bytes());
+        text.push(b')');
+    }
+}
+
 fn user_format<P: Pool>(
     odb: &mut Odb<'_, P>,
     id: ObjectId,
     commit: &Commit,
     fields: &format::Fields<'_>,
     (format, date): (&[u8], DateStyle),
+    decoration: &str,
     text: &mut Vec<u8>,
 ) -> Result<(), GitError> {
     let mut at = 0;
@@ -1241,6 +1310,8 @@ fn user_format<P: Pool>(
         match field {
             Field::Verbatim => text.push(b'%'),
             Field::Literal(byte) | Field::Hex(byte) => text.push(byte),
+            Field::Decorations => parenthesized(decoration, text),
+            Field::DecorationsBare => text.extend_from_slice(decoration.as_bytes()),
             Field::Newline => text.push(b'\n'),
             Field::Hash => text.extend_from_slice(id.to_hex().to_string().as_bytes()),
             Field::HashAbbrev => text.extend_from_slice(abbrev(odb, &id)?.as_bytes()),

@@ -218,13 +218,7 @@ pub fn read<P: Pool>(pool: &P, input: &ReadInput) -> Outcome {
     let io = pool::Io::new(pool, OBJECT_CAP);
     let (location, opened) = match layout::discover(&io, &gitdir) {
         Ok(Some(location)) => {
-            let opened = if location.gitdir == location.common {
-                odb::Odb::open(io.at(&location.common), shown)
-            } else {
-                io.at(&location.gitdir).read_file("HEAD").map(|head| {
-                    odb::Odb::with_head(io.at(&location.common), head.unwrap_or_default())
-                })
-            };
+            let opened = odb::Odb::open_at(&io, &location, shown);
             (Some(location), opened)
         }
         Ok(None) => (None, odb::Odb::open(io.at(&gitdir), shown)),
@@ -236,7 +230,14 @@ pub fn read<P: Pool>(pool: &P, input: &ReadInput) -> Outcome {
     };
     let mut out = run::Out::new(input.command.narrower(), input.repository.as_deref());
     let result = match input.command {
-        ReadCommand::RevParse => run::rev_parse(&mut odb, &input.args, &mut out),
+        ReadCommand::RevParse => run::rev_parse(
+            &mut odb,
+            location
+                .as_ref()
+                .and_then(|location| location.worktree.as_deref()),
+            &input.args,
+            &mut out,
+        ),
         ReadCommand::Log => run::log(&mut odb, &input.args, &mut out),
         ReadCommand::Show => run::show(&mut odb, &input.args, &mut out),
         ReadCommand::Diff => diff::diff(&mut odb, &input.args, &mut out),

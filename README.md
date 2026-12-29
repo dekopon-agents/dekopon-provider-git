@@ -16,19 +16,22 @@ The agent types git as usual: `git -C repos/app.git diff main topic -- src/`. `-
 
 ## What runs
 
-Except where noted below, stdout and exit status match native git under its default configuration. Reads ignore attributes and consult the origin configuration for fetch advice and the clone's size filter.
+Except where noted below, stdout and exit status match native git under its default configuration. Reads ignore attributes. They consult `core.bare` for a repository directory and the origin configuration for fetch advice and the clone's size filter.
 
-- **`rev-parse REV...`** accepts:
+- **`rev-parse [OPTIONS] [REV...]`** accepts:
   - revisions: refs, `HEAD`, `@`, full ids, unique abbreviations of at least 4 digits;
   - suffixes: `~N`, `^N`, `^{commit|tree|blob|tag|object}`, `^{}`;
   - `REV:PATH`, `A..B`, `^REV`, `REV^@`;
-  - `--verify`, `--short[=N]`.
+  - `--verify`, `--short[=N]`;
+  - `--is-shallow-repository`, `--is-bare-repository` and `--is-inside-work-tree` each print `true` or `false`;
+  - `--show-toplevel` prints the checkout path from the workspace root, with a leading `/` that `-C` accepts. It exits 128 in a bare repository;
+  - `--abbrev-ref` prints short names for the refs that follow. For example, `git -C repos/app rev-parse --is-shallow-repository --abbrev-ref HEAD` prints the shallow status, then the branch name or `HEAD` when detached. Queries and revisions print in argument order, except that `--verify` and `--short` hold their single revision until the end.
 - **`log [OPTIONS] [REV | ^REV | A..B]... [-- PATH...]`** walks commits as git's default date-ordered walk does.
   - Formats: `--oneline`, `--pretty=`/`--format=` with `oneline`, `short`, `medium` (the default), `full`, `fuller`, or a `format:`/`tformat:` string.
   - `--date=short`, `iso` or `iso-strict` sets the style of every date it prints, `%ad` and `%cd` included.
-  - Placeholders: `%H %h %T %t %P %p %an %ae %ad %at %ai %aI %as`, the same for the committer (`%c…`), `%s %b %B %n %% %xNN`.
+  - Placeholders: `%H %h %T %t %P %p %D %d %an %ae %ad %at %ai %aI %as`, the same for the committer (`%c…`), `%s %b %B %n %% %xNN`.
   - Options: `--no-renames`, `-n N`, `-N`, `--max-count`, `--skip`, `--first-parent`, `--merges`, `--no-merges`, `--reverse`, `--abbrev-commit`.
-  - `--decorate` prints the names of the branches and tags at each commit, and `grafted` where a shallow clone ends. `--all` starts from every ref and `HEAD`.
+  - `--decorate` prints the names of the branches and tags at each commit, and `grafted` where a shallow clone ends. In `git -C repos/app log --format='%H %D %s'`, `%D` prints these names as `HEAD -> main, tag: v1`. `%d` adds a leading space and parentheses, as in `%h%d`. Both print nothing on a commit without names. `--all` starts from every ref and `HEAD`.
   - `git log -5 --oneline --name-only` lists the files changed by each of the last five commits. Use `--name-status` for the kind of change, `--numstat` for line counts or `--stat` for a summary. Use `--format=` for just the lists or `--pretty=format:` to separate them with a blank line. A root commit lists all its files. A merge has no list by default. With `--first-parent` it compares against the first parent.
   - With `-- PATH...` it lists the commits that changed those paths, with git's default history simplification. File lists cover only those paths. A PATH is as for `diff`. The list stops where a file was moved to its name: `git show` of that commit names the old one.
   - On a shallow clone the oldest commit is listed for every path it holds, as native git does. When the walk reaches a commit where the clone was cut, one line on stderr says so and gives the command that brings older history: `git log: this clone stops here (1 commit). For older history: git -C repos/app.git fetch --deepen 200 origin SHA`. The count is of the commits walked, printed or not. The commit still prints, but its file list is omitted because the parent is missing.
@@ -81,10 +84,10 @@ Native git accepts each of these. This provider refuses it with exit 129 and a m
 - `A...B` in `rev-parse` and `log`. `diff A...B` diffs the merge base against `B`, as native git does. With no merge base it exits 128. If the search reached a shallow boundary, it gives the fetch that deepens both histories. With several merge bases it is refused;
 - three or more revisions to `diff`;
 - `show` of an annotated tag (use `show 'TAG^{commit}'`) or a range, and its other options, among them `--name-only` and `--numstat`. Use `git log -1 --name-only COMMIT` or `git log -1 --numstat COMMIT`;
-- `rev-parse` options other than `--verify` and `--short`;
+- `rev-parse` options other than those above, including `rev-parse --git-dir`. Use `--show-toplevel` for the checkout;
 - `status` options other than the three above, among them `-b`, `-z`, `-u`, `--ignored` and `--porcelain=v2`;
 - `--check` in `show`. Use `diff --check COMMIT~1 COMMIT`;
-- `log` options other than those above, `--decorate=` with a value, `--date` styles other than the three, and the placeholders `%ar`, `%d`, `%C(…)`, `%G?` and the like.
+- `log` options other than those above, `--decorate=` with a value, `--date` styles other than the three, and the placeholders `%ar`, `%C(…)`, `%G?` and the like.
 
 Other differences:
 
@@ -119,7 +122,7 @@ The provider places no cumulative byte or call limit on workspace access. The br
 - Pack indexes direct range reads. Each `.idx` file takes about 28 bytes per object to read.
 - Pack entries are read by exact extent. Read-ahead grows only while reads run in sequence, as in a commit walk.
 - Finding renames reads every added and deleted file, even for `--name-only`. A refusal there names `--no-renames`, which skips it.
-- `--decorate` and `--all` read every ref and what it points at. Past a limit, leave `--decorate` out, or name the branches instead of `--all`.
+- `--decorate`, `%D` and `%d` read every ref. Omit all three to skip the decoration scan. `--all` separately reads every ref and what it points at. To skip that walk, name the branches instead.
 - `status` lists directories and reads tracked files whose sizes match the index. Use `git status -- PATH` to check part of the tree.
 - `log` with file lists reads trees for each listed change. `--stat` and `--numstat` also read changed blobs. Limit the work with `-n N`, a range or `-- PATH...`.
 - `log -- PATH` reads the trees on the way to PATH for each commit it walks. Past a limit, use `-n N` or a range.
@@ -156,7 +159,7 @@ The repository and the trees these leave are native git's; their progress text i
 - **The credential** is the broker's, injected as `httpBasic` with username `x-access-token`. The guest never sees it. Nothing writes it to the workspace: `config` holds the plain origin URL, without userinfo.
 - **Shallow by default.** `clone` and `fetch` fetch at depth 1 unless given `--depth N` or `--deepen N`. `log BASE..HEAD` prints what is present. If `diff A...B` finds no merge base and reaches a cut commit, it suggests `git fetch --deepen 200 origin SHA_A SHA_B`. Repeat if needed. To compare the tips directly, use `git diff A B`.
 - **Missing revisions.** Reads stay local. For a branch or tag the clone lacks, the error lists up to five branches and suggests a fetch if there is an origin. After `git -C app fetch origin feature`, use `git -C app diff main...origin/feature`. A missing full commit ID gets a fetch by ID, including in `SHA:PATH` and `SHA^1`. A parent may then need a deeper fetch. Without an origin, shallow history is still reported and no fetch is suggested.
-- **Refs are kept.** A fetch by SHA keeps it as `refs/fetched/SHA`; `refs/heads/X` lands as `refs/remotes/origin/X`, `refs/tags/X` as itself, any other `refs/Y` as `refs/remotes/origin/Y`. In an unfiltered clone, every ref is sent as a have on the next fetch, so the server sends only what is new. Refspecs with `:` or `+` are refused (129), and tags are not followed.
+- **Refs are kept.** A fetch by SHA keeps it as `refs/fetched/SHA`; `refs/heads/X` lands as `refs/remotes/origin/X`, `refs/tags/X` as itself, any other `refs/Y` as `refs/remotes/origin/Y`. In an unfiltered clone, the next fetch offers every ref as a have so the server sends only what is new. If the current `HEAD` is detached, fetch also offers its commit. Refspecs with `:` or `+` are refused (129), and tags are not followed.
 - **Incoming data.** Ref names must be valid git ref names and `shallow` lines must be object ids. Before writing, the provider inflates entries, resolves deltas and hashes each object. It rejects truncated packs and invalid compressed data. It trusts the incoming pack checksum and computes a new one when it adds missing bases. A tree entry named `.`, `..`, `.git` or holding `/` or NUL is refused before the checkout writes anything.
 - **Working trees** have no mode bits and no symlinks: an executable is a plain file, and a symlink is a file holding its target, as git writes it under `core.symlinks=false`. The config says so (`core.filemode=false`, `core.symlinks=false`), so native git reads them as clean. The index carries sizes but no timestamps, so native `git status` refreshes it once.
 - **Local changes.** A checkout without paths that would overwrite a modified tracked file is refused with native git's message, exit 1, and writes nothing. So is any checkout that would overwrite an untracked file. A full checkout is also refused when it would replace or remove a staged change, an index entry that differs from `HEAD`. Where the new revision leaves that path as `HEAD` has it, native git keeps the staged change; this provider refuses. A checkout with paths replaces what it names, edited or staged, as native git's does. Where a directory or an untracked file stands in the place of a named file, it is refused; native git deletes them. An unmerged index is refused for every checkout with native git's `error: you need to resolve your current index first`, exit 1, and so is a split index (`core.splitIndex`), which this provider doesn't read, exit 128; both write nothing. Submodules are not checked out: a submodule's path is an empty directory, and a checkout that would remove it or put a file there is refused the same way when anything else is there.
