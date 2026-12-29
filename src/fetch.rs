@@ -15,7 +15,7 @@ use crate::layout::{self, Location};
 use crate::odb::{Odb, refname_ok};
 use crate::pack;
 use crate::pool::{FETCH_LIMITS, Io, Limits, Op, Pool, Stats, is_dir, join, limit_name};
-use crate::remote::{Depth, Remote, Traffic, Transport, Want};
+use crate::remote::{Depth, Remote, RemoteRef, Traffic, Transport, Want};
 use crate::repo;
 use crate::revs::Miss;
 
@@ -282,14 +282,16 @@ enum Source {
     Index,
 }
 
-/// The remote ref a clone starts from, with its name after `refs/heads/` or `refs/tags/`.
+/// What a clone starts from and which refs it keeps.
 enum Start {
     /// The remote's HEAD, and the branch it is on, if any.
     Head(Option<String>),
     /// The branch `--branch` named.
     Branch(String),
-    /// The tag `--branch` named.
+    /// The full ref of the tag `--branch` named.
     Tag(String),
+    /// A ref or full object id to detach at without keeping any refs.
+    Revision(String),
 }
 
 /// The HEAD a full checkout writes, over the one it read.
@@ -404,9 +406,28 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         )))
     }
 
-    /// The object a clone fetches and the ref it stands for: the remote's HEAD, or the branch or
-    /// tag `--branch` named. A branch wins over a tag of the same name.
-    fn start(remote: &Remote<'_, T>, named: Option<String>) -> Result<(ObjectId, Start), GitError> {
+    /// A revision needs only its own lookup. With `--branch`, a branch wins over a tag.
+    fn start(
+        remote: &Remote<'_, T>,
+        named: Option<String>,
+        revision: Option<String>,
+    ) -> Result<(ObjectId, Start), GitError> {
+        if let Some(rev) = revision {
+            let missing = || {
+                GitError::fatal(format!(
+                    "Remote revision {rev} not found in upstream origin"
+                ))
+            };
+            let id = if let Some(id) = full_id(&rev)? {
+                id
+            } else if fetchable(&rev) {
+                let found = remote.ls_refs(&candidates(&rev))?;
+                remote_ref(&found, &rev).ok_or_else(missing)?.id
+            } else {
+                return Err(missing());
+            };
+            return Ok((id, Start::Revision(rev)));
+        }
         let mut prefixes = vec!["HEAD".to_owned()];
         if let Some(name) = &named {
             prefixes.extend(["heads", "tags"].map(|kind| format!("refs/{kind}/{name}")));
@@ -418,7 +439,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             return if let Some(branch) = find(&format!("refs/heads/{name}")) {
                 Ok((branch.id, Start::Branch(name)))
             } else if let Some(tag) = find(&format!("refs/tags/{name}")) {
-                Ok((tag.id, Start::Tag(name)))
+                Ok((tag.id, Start::Tag(tag.name.clone())))
             } else {
                 Err(GitError::fatal(format!(
                     "Remote branch {name} not found in upstream origin"
@@ -434,17 +455,25 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         let (depth, rest) = depth_option(args, false)?;
         let mut bare = false;
         let mut named = None;
+        let mut revision = None;
         let mut positional = Vec::new();
         let mut dashdash = false;
         let mut rest = rest.into_iter();
         while let Some(arg) = rest.next() {
             match arg.as_str() {
                 "--bare" if !dashdash => bare = true,
-                "--branch" | "-b" if !dashdash => {
-                    named =
-                        Some(rest.next().ok_or_else(|| {
-                            usage(format!("error: option `{arg}' requires a value"))
-                        })?);
+                "--branch" | "-b" | "--revision" if !dashdash => {
+                    let value = rest
+                        .next()
+                        .ok_or_else(|| usage(format!("error: option `{arg}' requires a value")))?;
+                    if arg == "--revision" {
+                        revision = Some(value);
+                    } else {
+                        named = Some(value);
+                    }
+                }
+                option if !dashdash && option.starts_with("--revision=") => {
+                    revision = option.strip_prefix("--revision=").map(str::to_owned);
                 }
                 option if !dashdash && option.starts_with("--branch=") => {
                     named = option.strip_prefix("--branch=").map(str::to_owned);
@@ -456,11 +485,16 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 "-q" | "--quiet" | "--no-tags" | "--single-branch" if !dashdash => {}
                 option if option.starts_with('-') && !dashdash => {
                     return Err(GitError::unsupported(format!(
-                        "error: git clone: '{option}' is not supported by this provider; it takes --depth N, --branch NAME and --bare"
+                        "error: git clone: '{option}' is not supported by this provider; it takes --depth N, --branch NAME or --revision REV, and --bare"
                     )));
                 }
                 _ => positional.push(arg),
             }
+        }
+        if named.is_some() && revision.is_some() {
+            return Err(GitError::fatal(
+                "options '--revision' and '--branch' cannot be used together",
+            ));
         }
         let (spec, dir) = match positional.as_slice() {
             [spec] => (spec, None),
@@ -486,7 +520,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         let remote = Remote::new(self.transport, url(self.base, &path)?);
         let fetched = (|| {
             remote.discover()?;
-            let (id, start) = Self::start(&remote, named)?;
+            let (id, start) = Self::start(&remote, named, revision)?;
             let fetched = remote.fetch(&Want {
                 wants: vec![id],
                 depth,
@@ -522,9 +556,10 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         let (head, branch) = match &start {
             Start::Head(branch) => (id, branch.as_deref()),
             Start::Branch(branch) => (id, Some(branch.as_str())),
-            Start::Tag(tag) => {
-                let name = format!("refs/tags/{tag}");
-                repo::write_ref(&gitdir, &name, &id)?;
+            Start::Tag(name) | Start::Revision(name) => {
+                if matches!(start, Start::Tag(_)) {
+                    repo::write_ref(&gitdir, name, &id)?;
+                }
                 let commit = odb.peel(id, Kind::Commit)?.ok_or_else(|| {
                     GitError::fatal(format!(
                         "could not parse {name}: it doesn't stand for a commit"
@@ -610,11 +645,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                     "error: git fetch: refspec '{rev}' is not supported; name the SHA or ref, and the provider keeps it as a ref"
                 )));
             }
-            if rev.len() == 40 && rev.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                let id =
-                    ObjectId::from_hex(rev.to_ascii_lowercase().as_bytes()).map_err(|error| {
-                        GitError::fatal(format!("invalid object name '{rev}': {error}"))
-                    })?;
+            if let Some(id) = full_id(rev)? {
                 shas.push(id);
             } else {
                 if !fetchable(rev) {
@@ -641,12 +672,9 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 }
                 let found = remote.ls_refs(&prefixes)?;
                 for name in &names {
-                    let hit = candidates(name)
-                        .into_iter()
-                        .find_map(|candidate| found.iter().find(|found| found.name == candidate))
-                        .ok_or_else(|| {
-                            GitError::fatal(format!("couldn't find remote ref {name}"))
-                        })?;
+                    let hit = remote_ref(&found, name).ok_or_else(|| {
+                        GitError::fatal(format!("couldn't find remote ref {name}"))
+                    })?;
                     let local = if hit.name == "HEAD" {
                         let branch = hit.branch().ok_or_else(|| {
                             let git = crate::run::git_command(Some(&self.cwd));
@@ -1383,6 +1411,21 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
 
 pub(crate) fn fetchable(name: &str) -> bool {
     !name.starts_with(['-', '+']) && refname_ok(&format!("refs/{name}"))
+}
+
+fn full_id(rev: &str) -> Result<Option<ObjectId>, GitError> {
+    if rev.len() != 40 || !rev.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    ObjectId::from_hex(rev.to_ascii_lowercase().as_bytes())
+        .map(Some)
+        .map_err(|error| GitError::fatal(format!("invalid object name '{rev}': {error}")))
+}
+
+fn remote_ref<'a>(found: &'a [RemoteRef], name: &str) -> Option<&'a RemoteRef> {
+    candidates(name)
+        .into_iter()
+        .find_map(|candidate| found.iter().find(|found| found.name == candidate))
 }
 
 fn candidates(name: &str) -> Vec<String> {

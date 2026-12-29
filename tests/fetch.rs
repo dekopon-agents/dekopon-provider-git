@@ -784,6 +784,106 @@ fn named_fixture() -> Fixture {
 const CLONE_REQUESTS: [&str; 3] = ["GET refs", "POST git-upload-pack", "POST git-upload-pack"];
 
 #[test]
+fn clone_revision_fetches_only_the_requested_history_and_can_fetch_main_later() {
+    let fx = fixture();
+    let root = fx.dir("pool");
+    let pool = Dir::new(&root);
+    let work = fx.tmp.0.join("work");
+    let expected = archive(&work, &fx.head, &fx.dir("tree"));
+    for (revision, requests) in [("refs/pull/1/head", 3), (fx.head.as_str(), 2)] {
+        for bare in [false, true] {
+            let dir = format!("app-{requests}-{bare}");
+            let flag = format!("--revision={revision}");
+            let mut args = vec!["--depth", "1", flag.as_str()];
+            if bare {
+                args.push("--bare");
+            }
+            args.extend(["acme/app", dir.as_str()]);
+            fx.take_requests();
+            succeeded(&run(&pool, &fx, None, FetchCommand::Clone, &args));
+            assert_eq!(fx.take_requests(), CLONE_REQUESTS[..requests]);
+
+            let app = root.join(&dir);
+            let gitdir = app.join(if bare { "" } else { ".git" });
+            let head = format!("{}\n", fx.head);
+            assert_eq!(std::fs::read_to_string(gitdir.join("HEAD")).unwrap(), head);
+            assert_eq!(shallow(&gitdir), head);
+            assert_eq!(refs(&app), "");
+            let reached = ok(&app, &["rev-list", "--objects", "HEAD"]);
+            let reached: BTreeSet<_> = reached.lines().map(|line| &line[..40]).collect();
+            let held = objects(&app);
+            assert_eq!(
+                held.iter().map(|line| &line[..40]).collect::<BTreeSet<_>>(),
+                reached
+            );
+
+            let read = |args: &[&str]| call(&pool, &fx, &dir, args).unwrap();
+            assert_eq!(read(&["rev-parse", "HEAD"]), head);
+            assert_eq!(read(&["log", "--format=%H"]), head);
+            assert!(read(&["show"]).starts_with(&format!("commit {head}")));
+            if !bare {
+                assert_eq!(files(&app, &[".git"]), expected);
+                assert!(read(&["status"]).starts_with("Not currently on any branch.\n"));
+                assert_eq!(read(&["status", "--short"]), "");
+            }
+            read(&["fetch", "origin", "main"]);
+            assert_eq!(read(&["rev-parse", "origin/main"]).trim_end(), fx.base);
+            assert_eq!(read(&["rev-parse", "HEAD"]), head);
+        }
+    }
+}
+
+#[test]
+fn clone_revision_detaches_even_at_a_branch_or_annotated_tag() {
+    let fx = named_fixture();
+    let root = fx.dir("pool");
+    let pool = Dir::new(&root);
+    for (name, id) in [
+        ("refs/heads/topic/one", &fx.r3),
+        ("refs/tags/nested", &fx.head),
+    ] {
+        let args = ["--revision", name, "--depth=2", "acme/app", id];
+        succeeded(&run(&pool, &fx, None, FetchCommand::Clone, &args));
+        assert_eq!(refs(&root.join(id)), "");
+        let log = call(&pool, &fx, id, &["log", "--format=%H"]).unwrap();
+        assert_eq!(log.lines().next(), Some(id.as_str()));
+        assert_eq!(log.lines().count(), 2);
+    }
+}
+
+#[test]
+fn clone_revision_refusals_leave_no_directory() {
+    let fx = named_fixture();
+    let root = fx.dir("pool");
+    let pool = Dir::new(&root);
+    let refuse = |flags: &[&str], message: &str| {
+        let args = [flags, &["acme/app", "app"]].concat();
+        let result = run(&pool, &fx, None, FetchCommand::Clone, &args);
+        assert_eq!(failed(&result), (128, format!("fatal: {message}")));
+        assert!(!root.join("app").exists());
+    };
+    for flags in [
+        &["--branch=main", "--revision=HEAD"][..],
+        &["--revision", "HEAD", "-bmain"],
+    ] {
+        refuse(
+            flags,
+            "options '--revision' and '--branch' cannot be used together",
+        );
+    }
+    assert!(fx.take_requests().is_empty());
+    refuse(
+        &["--revision=refs/pull/1/he"],
+        "Remote revision refs/pull/1/he not found in upstream origin",
+    );
+    assert_eq!(fx.take_requests(), CLONE_REQUESTS[..2]);
+    refuse(
+        &["--bare", "--revision=refs/tags/file"],
+        "could not parse refs/tags/file: it doesn't stand for a commit",
+    );
+}
+
+#[test]
 fn clone_branch_leaves_what_native_git_leaves() {
     let fx = named_fixture();
     let pool_dir = fx.dir("pool");
@@ -864,7 +964,7 @@ fn clone_takes_the_branch_as_native_git_spells_it() {
         assert_eq!(head, "ref: refs/heads/topic/one\n", "{flags:?}");
     }
     fx.take_requests();
-    for flag in ["--branch", "-b"] {
+    for flag in ["--branch", "-b", "--revision"] {
         let args = ["acme/app", "app", flag];
         let (status, message) = failed(&run(&pool, &fx, None, FetchCommand::Clone, &args));
         assert_eq!(status, 2, "{message}");
@@ -874,7 +974,7 @@ fn clone_takes_the_branch_as_native_git_spells_it() {
     let (status, message) = failed(&run(&pool, &fx, None, FetchCommand::Clone, &args));
     assert_eq!(status, 129);
     assert!(
-        message.ends_with("it takes --depth N, --branch NAME and --bare"),
+        message.ends_with("it takes --depth N, --branch NAME or --revision REV, and --bare"),
         "{message}"
     );
     assert!(fx.take_requests().is_empty(), "refused before any request");
