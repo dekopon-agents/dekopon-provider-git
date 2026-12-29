@@ -248,7 +248,12 @@ fn other_git_commands_are_refused_by_name() {
         CommandRunOutcome::Rendered { status, .. } => assert_eq!(status, 2),
         other => panic!("{other:?}"),
     }
-    for words in [&["--help"][..], &["checkout", "--help"], &["log", "-h"]] {
+    for words in [
+        &["--help"][..],
+        &["clone", "--help"],
+        &["checkout", "--help"],
+        &["log", "-h"],
+    ] {
         let CommandRunOutcome::Rendered { status, stdout, .. } = propose(words, false) else {
             panic!("{words:?} prints the help page");
         };
@@ -270,6 +275,7 @@ fn other_git_commands_are_refused_by_name() {
             "git checkout -- 'pages/[id].tsx'",
             "A folder restores every tracked file under it.",
             "HEAD fetches the default branch",
+            "git clone --depth 1 --revision=refs/pull/N/head OWNER/REPO DIR",
             "worktree add",
         ] {
             assert!(stdout.contains(line), "{line}: {stdout}");
