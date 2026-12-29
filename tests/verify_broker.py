@@ -134,35 +134,15 @@ class Peak(threading.Thread):
                 return
 
 
-class Broker:
-    def __init__(self, home, grants, limits=None, extra=None, http=None):
+class BrokerProcess:
+    def __init__(self, home, config_path):
         self.home = home
         self.socket = home / "broker.sock"
         self.log = home / "broker.log"
         self.sequence = 0
-        config = {
-            "apiVersion": "dekopon.dev/brokerd/v1alpha1",
-            "socketPath": str(self.socket),
-            "policiesPath": "policies.cedar",
-            "providers": ["git-provider.wasm"],
-            "strict": True,
-            "identities": [{
-                "uid": os.getuid(),
-                "principal": "gateway",
-                "actor": {"type": "service", "principal": "gateway"},
-                "attestor": {"namespaces": ["drn:slack:*:t0123abc:*"]},
-            }],
-            "principals": {"tester": {"subjects": [SUBJECT]}},
-            "capabilities": {"git": {"constraints": {"timeoutMs": 30000, **({"http": http} if http else {})},
-                                     "capabilities": grants}},
-            "storage": {"rootPath": "storage", **(limits or LIMITS)},
-            **(extra or {}),
-        }
-        (home / "broker.yaml").write_text(json.dumps(config))
-        private(home / "broker.yaml")
         log = open(self.log, "ab")
         self.process = subprocess.Popen(
-            [BROKER, "--config", str(home / "broker.yaml")],
+            [BROKER, "--config", str(config_path)],
             stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "RUST_LOG": "info"},
         )
         log.close()
@@ -249,6 +229,31 @@ class Broker:
         reader.join(timeout=60)
         out_read.close()
         return bytes(captured), response, elapsed
+
+
+class Broker(BrokerProcess):
+    def __init__(self, home, grants, limits=None, extra=None, http=None):
+        config = {
+            "apiVersion": "dekopon.dev/brokerd/v1alpha1",
+            "socketPath": str(home / "broker.sock"),
+            "policiesPath": "policies.cedar",
+            "providers": ["git-provider.wasm"],
+            "strict": True,
+            "identities": [{
+                "uid": os.getuid(),
+                "principal": "gateway",
+                "actor": {"type": "service", "principal": "gateway"},
+                "attestor": {"namespaces": ["drn:slack:*:t0123abc:*"]},
+            }],
+            "principals": {"tester": {"subjects": [SUBJECT]}},
+            "capabilities": {"git": {"constraints": {"timeoutMs": 30000, **({"http": http} if http else {})},
+                                     "capabilities": grants}},
+            "storage": {"rootPath": "storage", **(limits or LIMITS)},
+            **(extra or {}),
+        }
+        (home / "broker.yaml").write_text(json.dumps(config))
+        private(home / "broker.yaml")
+        super().__init__(home, home / "broker.yaml")
 
 
 def read_frame(connection):
@@ -621,6 +626,16 @@ def same_repository(tree, at, theirs, scratch, label):
     return ours, len(packs)
 
 
+def check_ref_requests(origin, basic):
+    requests = [(method, path, query) for method, path, query, _ in origin.requests]
+    assert requests == [
+        ("GET", "/acme/app.git/info/refs", "service=git-upload-pack"),
+        ("POST", "/acme/app.git/git-upload-pack", ""),
+        ("POST", "/acme/app.git/git-upload-pack", ""),
+    ], "expected upload-pack discovery and two upload-pack POSTs"
+    assert all(auth == basic for *_, auth in origin.requests), "credential not injected as httpBasic"
+
+
 def verify_fetch(scratch):
     """git.fetch through the broker, against `git http-backend` on loopback."""
     root, served, base, head, after = fetch_fixture(scratch / "fetch")
@@ -633,10 +648,7 @@ def verify_fetch(scratch):
         broker = fetch_broker(home, origin.authority)
         try:
             out, elapsed = fetch_ok(broker, ["clone", "--bare", "acme/app", "app.git"])
-            assert [(method, path) for method, path, _, _ in origin.requests] == [
-                ("GET", "/acme/app.git/info/refs"), ("POST", "/acme/app.git/git-upload-pack"),
-                ("POST", "/acme/app.git/git-upload-pack")], origin.requests
-            assert all(auth == basic for *_, auth in origin.requests), "credential not injected as httpBasic"
+            check_ref_requests(origin, basic)
             print(f"clone --bare: {elapsed * 1000:.0f} ms, 3 requests, each with the bound httpBasic credential")
             origin.requests.clear()
             out, elapsed = fetch_ok(broker, ["-C", "app.git", "fetch", "origin", base, head])
