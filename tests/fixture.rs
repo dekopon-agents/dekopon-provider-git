@@ -846,7 +846,10 @@ fn repository_paths_stay_in_the_workspace() {
         None,
         &["rev-parse", "HEAD"],
     );
-    assert!(message(&got).contains("not a git repository"));
+    assert_eq!(
+        message(&got),
+        "fatal: not a git repository: the workspace root. Parent directories aren't searched"
+    );
 }
 
 struct Entry<'a> {
@@ -2025,10 +2028,9 @@ fn log_of_a_path_matches_native() {
     }
 }
 
-#[test]
-fn a_shallow_clones_oldest_commit_says_to_deepen() {
-    let (origin, commits) = moves();
-    let repo = tmp().join("fixture/shallow.git");
+fn shallow_clone(name: &str) -> PathBuf {
+    let (origin, _) = moves();
+    let repo = tmp().join("fixture").join(name);
     let _ = std::fs::remove_dir_all(&repo);
     let cloned = native_git()
         .args(["clone", "-q", "--bare", "--depth", "2"])
@@ -2037,6 +2039,13 @@ fn a_shallow_clones_oldest_commit_says_to_deepen() {
         .status()
         .unwrap();
     assert!(cloned.success());
+    repo
+}
+
+#[test]
+fn a_shallow_clones_oldest_commit_says_to_deepen() {
+    let repo = shallow_clone("shallow.git");
+    let (_, commits) = moves();
     let (oldest, newest) = (&commits[commits.len() - 2], &commits[commits.len() - 1]);
     same(&repo, &["show", newest]);
     let message = native(&repo, &["log", "-1", oldest]).stdout;
@@ -2092,12 +2101,12 @@ fn a_shallow_clones_oldest_commit_says_to_deepen() {
 
 #[test]
 fn a_revision_past_the_end_of_a_shallow_clone_says_how_far_to_deepen() {
-    let repo = pr976();
+    let repo = &shallow_clone("edge.git");
     let cut = std::fs::read_to_string(repo.join("shallow")).unwrap();
     let cut = cut.trim_end();
     assert_eq!(cut.len(), 40, "the fixture is cut at one commit");
     for (rev, missing) in [
-        ("HEAD~999".to_owned(), 940),
+        ("HEAD~999".to_owned(), 998),
         (format!("{cut}^"), 1),
         (format!("{}~", &cut[..8]), 1),
         (format!("{cut}^2"), 1),
@@ -2112,7 +2121,7 @@ fn a_revision_past_the_end_of_a_shallow_clone_says_how_far_to_deepen() {
         );
         let root = git(&Dir::new(repo), None, &["diff", &rev, "HEAD"]);
         assert_eq!(message(&root), refusal);
-        let refusal = refusal.replace("git fetch", "git -C pr976.git fetch");
+        let refusal = refusal.replace("git fetch", "git -C edge.git fetch");
         let (not, path) = (format!("^{rev}"), format!("{rev}:README.md"));
         for args in [
             &["rev-parse", &rev][..],
@@ -2130,14 +2139,19 @@ fn a_revision_past_the_end_of_a_shallow_clone_says_how_far_to_deepen() {
         }
     }
 
-    // What is no revision, or a range, or too far for `--deepen`, keeps native git's words.
+    for range in [format!("{cut}~1..HEAD"), format!("HEAD...{cut}^")] {
+        let got = same(repo, &["rev-parse", &range]);
+        let error = message(&got);
+        assert!(error.starts_with(&native(repo, &["rev-parse", &range]).stderr));
+        assert!(error.contains(&format!("git -C edge.git fetch --deepen 1 origin {cut}")));
+    }
+
+    // What is no revision or too far for `--deepen` keeps native git's words.
     for tail in [
         "~1x",
         "~1^{nope}",
         "~1^{blob}",
         "~1^{commit",
-        "~1..HEAD",
-        "~1...HEAD",
         "~1^@",
         "~4294967295^",
         "~99999999999999999999",
@@ -2531,6 +2545,24 @@ fn a_limit_met_while_finding_renames_names_no_renames() {
         &["diff", "--no-renames", "--name-status", "main~3", "main~2"],
     );
     refused(repo, &["show", "main~2"], 128, "--no-renames");
+    let id = native(repo, &["rev-parse", "main~2"]).stdout;
+    let id = std::str::from_utf8(&id).unwrap().trim();
+    refused(
+        repo,
+        &["show", "--no-renames", "main~2"],
+        128,
+        &format!("git -C big-moves.git diff --no-renames --name-only {id}^1 {id}"),
+    );
+    same(
+        repo,
+        &[
+            "diff",
+            "--no-renames",
+            "--name-only",
+            &format!("{id}^1"),
+            id,
+        ],
+    );
     // Sizes far apart settle it before the big file is read.
     same(repo, &["diff", "--name-status", "main~2", "main~1"]);
     let repo = heavy();

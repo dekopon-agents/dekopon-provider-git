@@ -1397,16 +1397,14 @@ fn candidates(name: &str) -> Vec<String> {
 }
 
 /// Where a fetched ref is kept, so the next fetch sends it as a have.
-fn local_name(remote: &str) -> String {
-    if let Some(branch) = remote.strip_prefix("refs/heads/") {
+pub(crate) fn local_name(remote: &str) -> String {
+    let name = remote.strip_prefix("refs/").unwrap_or(remote);
+    if let Some(branch) = name.strip_prefix("heads/") {
         format!("refs/remotes/origin/{branch}")
-    } else if remote.starts_with("refs/tags/") {
-        remote.to_owned()
+    } else if name.starts_with("tags/") {
+        format!("refs/{name}")
     } else {
-        format!(
-            "refs/remotes/origin/{}",
-            remote.strip_prefix("refs/").unwrap_or(remote)
-        )
+        format!("refs/remotes/origin/{name}")
     }
 }
 

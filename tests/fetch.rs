@@ -1336,7 +1336,13 @@ fn missing_revisions_name_the_fetch_or_the_tracking_branch() {
         assert!(at(&args).unwrap_err().1.ends_with(branch));
     }
     for rev in [
-        "+bad", "bad name", "bad.lock", "bad~", "bad*", "../bad", "bad..ref",
+        "+bad",
+        "bad name",
+        "bad.lock",
+        "bad~x",
+        "bad*",
+        "../bad",
+        "bad^{nope}",
     ] {
         assert!(
             !at(&["log", rev]).unwrap_err().1.contains("fetch origin"),
@@ -1377,6 +1383,190 @@ fn missing_revisions_name_the_fetch_or_the_tracking_branch() {
 }
 
 #[test]
+fn missing_range_ends_name_a_branch_even_when_neither_resolves() {
+    let fx = fixture();
+    let srv = fx.tmp.0.join("srv/acme/app.git");
+    ok(&srv, &["branch", "release", &fx.head]);
+    ok(&srv, &["branch", "feature", &fx.r3]);
+    let pool = Dir::new(fx.dir("pool"));
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    let at = |args: &[&str]| call(&pool, &fx, "app", args);
+    let ranges = [
+        ["diff", "release...feature"],
+        ["diff", "release..feature"],
+        ["log", "release..feature"],
+        ["rev-parse", "release..feature"],
+    ];
+    let check = |args: [&str; 2], hint: &str| {
+        let (status, error) = at(&args).unwrap_err();
+        assert_eq!(status, 128);
+        assert!(
+            error.starts_with(&format!("fatal: ambiguous argument '{}':", args[1])),
+            "{error}"
+        );
+        assert!(error.ends_with(hint), "{args:?}: {error}");
+    };
+    let fetch = "git -C app fetch origin release";
+    fx.take_requests();
+    for args in ranges.into_iter().chain([
+        ["diff", "origin/release...origin/feature"],
+        ["diff", "HEAD~1...release"],
+        ["diff", "bad~x...release"],
+        ["log", "release~1..feature"],
+        ["rev-parse", "main..release"],
+    ]) {
+        check(
+            args,
+            &format!(
+                "This clone holds only: main. If release is a branch or tag on the remote: {fetch}"
+            ),
+        );
+    }
+    check(["log", "bad..ref"], "git -C app fetch origin bad");
+    assert!(fx.take_requests().is_empty());
+    paste_fetch(&pool, &fx, fetch);
+    check(
+        ["diff", "origin/release...feature"],
+        "git -C app fetch origin feature",
+    );
+    at(&["fetch", "origin", "feature"]).unwrap();
+    for args in ranges {
+        check(args, "It is here as origin/release.");
+    }
+    check(
+        ["log", "release~1..feature"],
+        "It is here as origin/release.",
+    );
+    for command in ["log", "diff", "rev-parse"] {
+        at(&[command, "origin/release..origin/feature"]).unwrap();
+    }
+    at(&["fetch", "origin", "refs/pull/1/head"]).unwrap();
+    for (name, tracking) in [
+        ("refs/pull/1/head", "origin/pull/1/head"),
+        ("heads/feature", "origin/feature"),
+    ] {
+        check(["show", name], &format!("It is here as {tracking}."));
+        at(&["show", tracking]).unwrap();
+    }
+}
+
+#[test]
+fn missing_commit_paths_distinguish_an_unfetched_tree_from_an_absent_file() {
+    let fx = fixture();
+    let pool = Dir::new(fx.dir("pool"));
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    let at = |args: &[&str]| call(&pool, &fx, "app", args);
+    let sha = &fx.r3;
+    let path = format!("{sha}:README.md");
+    let fetch = format!("git -C app fetch origin {sha}");
+    let hint = format!("This clone doesn't hold {sha}: {fetch}");
+    for command in ["show", "rev-parse"] {
+        assert_eq!(
+            at(&[command, &path]).unwrap_err(),
+            (
+                128,
+                format!("fatal: path 'README.md' does not exist in '{sha}'\n{hint}")
+            )
+        );
+    }
+    for (rev, advice) in [
+        (path.as_str(), hint.as_str()),
+        ("topic:README.md", "git -C app fetch origin topic"),
+    ] {
+        let (status, message) = at(&["rev-parse", "--verify", rev]).unwrap_err();
+        assert_eq!(status, 128);
+        assert!(
+            message.starts_with("fatal: Needed a single revision\n") && message.ends_with(advice),
+            "{message}"
+        );
+    }
+    paste_fetch(&pool, &fx, &fetch);
+    assert_eq!(at(&["show", &path]).unwrap(), "# app\n\nNow with docs.\n");
+    at(&["rev-parse", "--verify", &path]).unwrap();
+    assert_eq!(
+        at(&["show", &format!("{sha}:missing")]).unwrap_err(),
+        (
+            128,
+            format!("fatal: path 'missing' does not exist in '{sha}'")
+        )
+    );
+}
+
+#[test]
+fn missing_commit_suffixes_fetch_the_base_then_deepen_the_parent() {
+    let fx = fixture();
+    let pool = Dir::new(fx.dir("pool"));
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    let at = |args: &[&str]| call(&pool, &fx, "app", args);
+    let sha = &fx.r3;
+    let parent = format!("{sha}^1");
+    let range = format!("{sha}~1..{sha}");
+    let fetch = format!("git -C app fetch origin {sha}");
+    let hint = format!("This clone doesn't hold {sha}: {fetch}");
+    let commands = [
+        &["diff", &parent, sha][..],
+        &["log", &range],
+        &["diff", &range],
+        &["show", &format!("{sha}^")],
+        &["rev-parse", "--verify", &parent],
+        &["show", &format!("{sha}^:README.md")],
+        &["checkout", &parent],
+        &["worktree", "add", "../tree", &parent],
+    ];
+    let peel = format!("{sha}^{{commit}}");
+    fx.take_requests();
+    for args in commands.into_iter().chain([&["show", &peel][..]]) {
+        let (status, error) = at(args).unwrap_err();
+        assert_eq!(status, if args[0] == "checkout" { 1 } else { 128 });
+        let first = match args[0] {
+            "checkout" => {
+                format!("error: pathspec '{parent}' did not match any file(s) known to git")
+            }
+            "worktree" => format!("fatal: invalid reference: {parent}"),
+            "rev-parse" => "fatal: Needed a single revision".to_owned(),
+            "show" if args[1].contains(':') => format!("fatal: invalid object name '{sha}^'."),
+            _ => format!(
+                "fatal: ambiguous argument '{}': unknown revision or path not in the working tree.",
+                args[1]
+            ),
+        };
+        assert_eq!(error.lines().next(), Some(first.as_str()));
+        assert!(error.ends_with(&hint), "{args:?}: {error}");
+    }
+    assert!(fx.take_requests().is_empty());
+    paste_fetch(&pool, &fx, &fetch);
+    at(&["show", &peel]).unwrap();
+    let deepen = format!("git -C app fetch --deepen 1 origin {sha}");
+    for args in commands {
+        let (status, error) = at(args).unwrap_err();
+        assert_eq!(status, 128);
+        assert!(error.contains(&deepen), "{args:?}: {error}");
+    }
+    paste_fetch(&pool, &fx, &deepen);
+    for args in commands {
+        at(args).unwrap();
+    }
+}
+
+#[test]
 fn fetch_advice_quotes_names_and_lists_at_most_five_branches() {
     let fx = fixture();
     let srv = fx.tmp.0.join("srv/acme/app.git");
@@ -1408,6 +1598,13 @@ fn fetch_advice_quotes_names_and_lists_at_most_five_branches() {
     ok(&app, &["remote", "remove", "origin"]);
     assert!(!at("missing").unwrap_err().1.contains("fetch origin"));
     assert!(!at(&fx.r3).unwrap_err().1.contains("fetch origin"));
+    assert!(!at("HEAD^").unwrap_err().1.contains("fetch"));
+    let show = at("HEAD").unwrap();
+    assert!(show.ends_with("so there is no patch to show.\n"));
+    assert_eq!(
+        log_notice(&root, dir, &[]).as_deref(),
+        Some("git log: this clone stops here (1 commit).\n")
+    );
 }
 
 #[test]

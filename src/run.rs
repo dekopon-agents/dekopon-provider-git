@@ -106,18 +106,30 @@ pub(crate) fn rev_parse<P: Pool>(
     }
     let mut singles = Vec::new();
     for arg in revs {
-        if let Revisions::Range(range) = odb.range(arg, false)? {
-            if range.symmetric {
-                return Err(refuse(
-                    "rev-parse",
-                    arg,
-                    "; A...B (merge base) is not resolved",
-                ));
+        match odb.range(arg, false)? {
+            Revisions::Other => {}
+            Revisions::Missing(word, miss) => {
+                let error = if verify {
+                    GitError::fatal(NEEDED_ONE)
+                } else {
+                    out.put(format!("{arg}\n").as_bytes())?;
+                    GitError::ambiguous(arg)
+                };
+                return Err(miss.advise(odb, word, out.repository, error));
             }
-            let to = shortened(odb, range.to, short)?;
-            let from = shortened(odb, range.from, short)?;
-            out.put(format!("{to}\n^{from}\n").as_bytes())?;
-            continue;
+            Revisions::Range(range) => {
+                if range.symmetric {
+                    return Err(refuse(
+                        "rev-parse",
+                        arg,
+                        "; A...B (merge base) is not resolved",
+                    ));
+                }
+                let to = shortened(odb, range.to, short)?;
+                let from = shortened(odb, range.from, short)?;
+                out.put(format!("{to}\n^{from}\n").as_bytes())?;
+                continue;
+            }
         }
         if let Some(base) = shorthand_base(arg) {
             let commit = match odb.revision(base)? {
@@ -167,10 +179,9 @@ pub(crate) fn rev_parse<P: Pool>(
             Err(miss @ Miss::Cut { .. }) if verify => {
                 return Err(miss.error(odb, arg, out.repository));
             }
-            Err(Miss::Unknown) if verify => {
-                return Err(odb.missing(spec, out.repository, GitError::fatal(NEEDED_ONE)));
+            Err(miss) if verify => {
+                return Err(miss.advise(odb, spec, out.repository, GitError::fatal(NEEDED_ONE)));
             }
-            Err(_) if verify => return Err(GitError::fatal(NEEDED_ONE)),
             Err(miss) => {
                 out.put(format!("{arg}\n").as_bytes())?;
                 return Err(miss.error(odb, arg, out.repository));
@@ -363,7 +374,7 @@ pub(crate) fn show<P: Pool>(
         }
         let id = match odb.resolve(spec)? {
             Ok(id) => id,
-            Err(Miss::Unknown) if matches!(odb.range(spec, false)?, Revisions::Range(_)) => {
+            Err(Miss::Unknown) if odb.comparison(spec, false, out.repository)?.is_some() => {
                 return Err(refuse(
                     "show",
                     spec,
@@ -472,14 +483,12 @@ fn show_commit<P: Pool>(
             (Some(tree_of(odb, &first)?), stat)
         }
         Against::NotFetched => {
-            let fetch = deepen(out.repository, 1, id);
             out.put(look.before_changes(&Options::new(options.renames)))?;
-            return out.put(
-                format!(
-                    "This clone is shallow and does not hold this commit's parent, so there is no patch to show. Run {fetch}, then show it again.\n"
-                )
-                .as_bytes(),
-            );
+            out.put(b"This clone is shallow and does not hold this commit's parent, so there is no patch to show.")?;
+            if let Some(fetch) = deepen(odb, out.repository, 1, id)? {
+                out.put(format!(" Run {fetch}, then show it again.").as_bytes())?;
+            }
+            return out.put(b"\n");
         }
     };
     let everything = Pathspec::default();
@@ -493,7 +502,11 @@ fn show_commit<P: Pool>(
     diff::print(odb, &changes, &options, out).map_err(|error| {
         let git = git_command(out.repository);
         let hint = if parent.is_some() {
-            format!("{git} diff --name-only {id}^1 {id} lists what changed; for a patch, omit --name-only and name the other files after --.")
+            let renames = match options.renames {
+                Renames::Find => "",
+                Renames::Skip => " --no-renames",
+            };
+            format!("{git} diff{renames} --name-only {id}^1 {id} lists what changed; for a patch, omit --name-only and name the other files after --.")
         } else {
             format!("{git} show {id}: lists the root tree; use {git} show {id}:PATH for another file.")
         };
@@ -739,11 +752,18 @@ impl<P: Pool> Walk<'_, '_, P> {
     }
 }
 
-pub(crate) fn deepen(repository: Option<&str>, missing: u32, commit: ObjectId) -> String {
-    format!(
-        "{} fetch --deepen {missing} origin {commit}",
-        git_command(repository)
-    )
+pub(crate) fn deepen<P: Pool>(
+    odb: &Odb<'_, P>,
+    repository: Option<&str>,
+    missing: u32,
+    commit: ObjectId,
+) -> Result<Option<String>, GitError> {
+    Ok(crate::repo::has_origin(&odb.io)?.then(|| {
+        format!(
+            "{} fetch --deepen {missing} origin {commit}",
+            git_command(repository)
+        )
+    }))
 }
 
 pub(crate) fn git_command(repository: Option<&str>) -> String {
@@ -1013,10 +1033,11 @@ pub(crate) fn log<P: Pool>(
     }
     if let Some(commit) = cut {
         let commits = if walked == 1 { "commit" } else { "commits" };
-        let fetch = deepen(out.repository, 200, commit);
-        out.notice = format!(
-            "git log: this clone stops here ({walked} {commits}). For older history: {fetch}\n"
-        );
+        out.notice = format!("git log: this clone stops here ({walked} {commits}).");
+        if let Some(fetch) = deepen(odb, out.repository, 200, commit)? {
+            out.notice.push_str(&format!(" For older history: {fetch}"));
+        }
+        out.notice.push('\n');
     }
     Ok(())
 }

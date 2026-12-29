@@ -29,29 +29,59 @@ impl Miss {
         arg: &str,
         repository: Option<&str>,
     ) -> GitError {
-        match self {
-            Self::Unknown => odb.missing(
-                arg.strip_prefix('^').unwrap_or(arg),
-                repository,
-                GitError::ambiguous(arg),
-            ),
-            Self::InvalidName(rev) => odb.missing(
-                &rev,
-                repository,
-                GitError::fatal(format!("invalid object name '{rev}'.")),
-            ),
+        let error = match &self {
+            Self::Unknown => GitError::ambiguous(arg),
+            Self::InvalidName(rev) => GitError::fatal(format!("invalid object name '{rev}'.")),
             Self::NoPath { rev, path } => {
                 GitError::fatal(format!("path '{path}' does not exist in '{rev}'"))
             }
             Self::Relative => {
-                GitError::fatal("relative path syntax can't be used outside working tree")
+                return GitError::fatal("relative path syntax can't be used outside working tree");
             }
-            Self::Cut { commit, missing } => GitError::fatal(format!(
-                "This clone is shallow and does not hold the parent of commit {commit}. Run {}, then try again.",
-                crate::run::deepen(repository, missing, commit)
-            )),
+            Self::Cut { commit, missing } => {
+                return match shallow(odb, repository, *commit, *missing) {
+                    Ok(note) => GitError::fatal(note),
+                    Err(error) => error,
+                };
+            }
+        };
+        self.advise(odb, arg.strip_prefix('^').unwrap_or(arg), repository, error)
+    }
+
+    /// The spelling in the diagnostic can differ from the revision we need to fetch.
+    pub(crate) fn advise<P: Pool>(
+        self,
+        odb: &mut Odb<'_, P>,
+        spec: &str,
+        repository: Option<&str>,
+        error: GitError,
+    ) -> GitError {
+        match self {
+            Self::Unknown => odb.missing(spec, repository, error),
+            Self::InvalidName(rev) | Self::NoPath { rev, .. } => {
+                odb.missing(&rev, repository, error)
+            }
+            Self::Relative => error,
+            Self::Cut { commit, missing } => match shallow(odb, repository, commit, missing) {
+                Ok(note) => error.context(note),
+                Err(cause) => error.context(cause),
+            },
         }
     }
+}
+
+fn shallow<P: Pool>(
+    odb: &Odb<'_, P>,
+    repository: Option<&str>,
+    commit: ObjectId,
+    missing: u32,
+) -> Result<String, GitError> {
+    let mut note =
+        format!("This clone is shallow and does not hold the parent of commit {commit}.");
+    if let Some(fetch) = crate::run::deepen(odb, repository, missing, commit)? {
+        note.push_str(&format!(" Run {fetch}, then try again."));
+    }
+    Ok(note)
 }
 
 pub(crate) type Resolution = Result<ObjectId, Miss>;
@@ -75,7 +105,7 @@ pub(crate) struct Range {
 
 pub(crate) enum Revisions<'a> {
     Range(Range),
-    Missing(&'a str),
+    Missing(&'a str, Miss),
     Other,
 }
 
@@ -97,13 +127,9 @@ impl<P: Pool> Odb<'_, P> {
     }
 
     fn advice(&mut self, word: &str, repository: Option<&str>) -> Result<Option<String>, GitError> {
-        let name = word
-            .strip_prefix("refs/remotes/origin/")
-            .or_else(|| word.strip_prefix("origin/"))
-            .unwrap_or(word);
-        if name == "@" || !crate::fetch::fetchable(name) {
+        let Some((word, name)) = fetch_names(word) else {
             return Ok(None);
-        }
+        };
         let git = git_command(repository);
         if word.len() == 40
             && let Ok(id) = ObjectId::from_hex(word.as_bytes())
@@ -114,16 +140,14 @@ impl<P: Pool> Odb<'_, P> {
             );
         }
         // A checkout can also reject a name it knows if it doesn't stand for a commit.
-        if self.dwim_ref(word)?.is_some() {
+        if self.base(word)?.is_some() {
             return Ok(None);
         }
-        let branch = word.strip_prefix("refs/heads/").unwrap_or(word);
-        let tracking = format!("origin/{branch}");
-        if self
-            .read_ref(&format!("refs/remotes/{tracking}"), 0)?
-            .is_some()
+        let tracking = crate::fetch::local_name(word);
+        if let Some(short) = tracking.strip_prefix("refs/remotes/")
+            && self.read_ref(&tracking, 0)?.is_some()
         {
-            return Ok(Some(format!("It is here as {}.", shell_word(&tracking))));
+            return Ok(Some(format!("It is here as {}.", shell_word(short))));
         }
         if !crate::repo::has_origin(&self.io)? {
             return Ok(None);
@@ -163,8 +187,8 @@ impl<P: Pool> Odb<'_, P> {
     ) -> Result<Option<Range>, GitError> {
         match self.range(arg, dashdash)? {
             Revisions::Range(range) => Ok(Some(range)),
-            Revisions::Missing(word) => {
-                Err(self.missing(word, repository, GitError::ambiguous(arg)))
+            Revisions::Missing(word, miss) => {
+                Err(miss.advise(self, word, repository, GitError::ambiguous(arg)))
             }
             Revisions::Other => Ok(None),
         }
@@ -190,9 +214,16 @@ impl<P: Pool> Odb<'_, P> {
                     symmetric,
                 }),
                 // REV:PATH can contain literal dots. Let resolve try the whole argument.
-                (Err(Miss::Unknown), Ok(_)) if !arg.contains(':') => Revisions::Missing(from),
-                (Ok(_), Err(Miss::Unknown)) if !arg.contains(':') => Revisions::Missing(to),
-                _ => Revisions::Other,
+                _ if arg.contains(':') => Revisions::Other,
+                // Either end can be missing, even when the other is also unknown or cut.
+                (Err(Miss::Unknown), _) if fetch_names(from).is_some() => {
+                    Revisions::Missing(from, Miss::Unknown)
+                }
+                (_, Err(Miss::Unknown)) if fetch_names(to).is_some() => {
+                    Revisions::Missing(to, Miss::Unknown)
+                }
+                (Err(miss), _) => Revisions::Missing(from, miss),
+                (_, Err(miss)) => Revisions::Missing(to, miss),
             },
         )
     }
@@ -230,8 +261,7 @@ impl<P: Pool> Odb<'_, P> {
     }
 
     pub(crate) fn revision(&mut self, spec: &str) -> Result<Resolution, GitError> {
-        let split = spec.find(['^', '~']).unwrap_or(spec.len());
-        let (base, mut rest) = spec.split_at(split);
+        let (base, mut rest) = revision_parts(spec);
         let Some(mut id) = self.base(base)? else {
             return Ok(Err(Miss::Unknown));
         };
@@ -356,6 +386,27 @@ impl<P: Pool> Odb<'_, P> {
     }
 }
 
+/// The local base and the name fetch takes. A malformed suffix names no fetch.
+fn fetch_names(word: &str) -> Option<(&str, &str)> {
+    let (word, mut rest) = revision_parts(word);
+    while !rest.is_empty() {
+        let (_, tail) = suffix(rest)?;
+        rest = tail;
+    }
+    let name = word
+        .strip_prefix("refs/remotes/origin/")
+        .or_else(|| word.strip_prefix("origin/"))
+        .unwrap_or(word);
+    if name == "@" || !crate::fetch::fetchable(name) {
+        return None;
+    }
+    Some((word, name))
+}
+
+fn revision_parts(spec: &str) -> (&str, &str) {
+    spec.split_at(spec.find(['^', '~']).unwrap_or(spec.len()))
+}
+
 /// What follows a revision's name, one step at a time.
 enum Suffix<'s> {
     /// `^{KIND}`
@@ -370,7 +421,8 @@ enum Suffix<'s> {
 fn suffix(rest: &str) -> Option<(Suffix<'_>, &str)> {
     if let Some(peel) = rest.strip_prefix("^{") {
         let (kind, tail) = peel.split_once('}')?;
-        return Some((Suffix::Peel(kind), tail));
+        return matches!(kind, "" | "commit" | "tree" | "blob" | "tag" | "object")
+            .then_some((Suffix::Peel(kind), tail));
     }
     let tail = rest.strip_prefix(['^', '~'])?;
     let digits = tail.bytes().take_while(u8::is_ascii_digit).count();

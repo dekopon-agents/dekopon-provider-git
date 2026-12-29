@@ -390,8 +390,9 @@ pub(crate) fn diff<P: Pool>(
                             GitError::fatal(format!("{arg}: no merge base")),
                         ));
                     }
-                    Bases::Shallow(a, b) if crate::repo::has_origin(&odb.io)? => {
-                        let fetch = crate::run::deepen(out.repository, 200, a);
+                    Bases::Shallow(a, b)
+                        if let Some(fetch) = crate::run::deepen(odb, out.repository, 200, a)? =>
+                    {
                         return Err(GitError::fatal(format!(
                             "{arg}: no merge base in this clone, which is shallow. Run {fetch} {b}, then try again. If it says this again, deepen further."
                         )));
