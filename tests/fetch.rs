@@ -983,6 +983,23 @@ fn filtered_clones_keep_small_files_and_fetch_a_changed_large_file() {
         let check = read(&["diff", "--check", "HEAD", &fx.head]);
         assert_eq!(check, "");
         read(&["fetch", "--deepen", "1", "origin", &fx.head]);
+        let log = git(
+            &pool,
+            Some(dir),
+            &["log", "--name-only", "--format=", &fx.head],
+        );
+        pool.finish(true).unwrap();
+        assert!(log.error.is_none(), "{:?}", log.error);
+        assert!(
+            String::from_utf8(log.stdout)
+                .unwrap()
+                .contains("data/big.txt\n")
+        );
+        let notice = log.notice.unwrap();
+        assert!(
+            notice.contains("data/big.txt") && notice.contains("this clone stops here"),
+            "{notice}"
+        );
         let show = git(&pool, Some(dir), &["show", "--stat", "-p", &fx.head]);
         pool.finish(true).unwrap();
         assert!(show.error.is_none(), "{:?}", show.error);
@@ -2598,6 +2615,13 @@ fn the_component_writes_the_line_to_stderr_and_succeeds() {
             vec![],
             format!(
                 "git log: this clone stops here (1 commit). For older history: git -C app.git fetch --deepen 200 origin {}\n",
+                fx.base
+            ),
+        ),
+        (
+            vec!["--name-only", "--format="],
+            format!(
+                "git log: this clone stops here (1 commit). No changes are listed at the shallow boundary because the parent is missing. For older history: git -C app.git fetch --deepen 200 origin {}\n",
                 fx.base
             ),
         ),

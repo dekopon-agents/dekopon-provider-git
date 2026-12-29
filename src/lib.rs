@@ -71,7 +71,7 @@ fn github() -> Base {
 impl Provider for GitProvider {
     const ID: &'static str = "git";
     const COMMAND_WORDS: &'static [&'static str] = &["git"];
-    const DESCRIPTION: &'static str = "git in the conversation's workspace: rev-parse, log [-- PATH], show COMMIT or REV:PATH, and diff read a repository, and status says what changed in a checkout; clone, fetch, checkout and worktree add bring one in from the owner's origin, shallow by default; hash-object --stdin";
+    const DESCRIPTION: &'static str = "git in the conversation's workspace: rev-parse, log [--name-only] [-- PATH], show COMMIT [-- PATH] or REV:PATH, and diff read a repository, and status says what changed in a checkout; clone, fetch, checkout and worktree add bring one in from the owner's origin, shallow by default; hash-object --stdin";
     type Args = commands::Git;
     type Capabilities = (Read, Hash, Fetch);
 
@@ -83,7 +83,7 @@ impl Provider for GitProvider {
 impl Capability for Read {
     type Provider = GitProvider;
     const NAME: &'static str = "read";
-    const DESCRIPTION: &'static str = "Run git rev-parse, log [-- PATH], show COMMIT or REV:PATH, diff or status on a repository in the workspace, read-only";
+    const DESCRIPTION: &'static str = "Run git rev-parse, log [--name-only] [-- PATH], show COMMIT [-- PATH] or REV:PATH, diff or status on a repository in the workspace, read-only";
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = ReadInput;

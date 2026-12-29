@@ -1,11 +1,11 @@
 {
   "apiVersion": "dekopon.dev/provider/v1alpha1",
   "id": "git",
-  "description": "git in the conversation's workspace: rev-parse, log [-- PATH], show COMMIT or REV:PATH, and diff read a repository, and status says what changed in a checkout; clone, fetch, checkout and worktree add bring one in from the owner's origin, shallow by default; hash-object --stdin",
+  "description": "git in the conversation's workspace: rev-parse, log [--name-only] [-- PATH], show COMMIT [-- PATH] or REV:PATH, and diff read a repository, and status says what changed in a checkout; clone, fetch, checkout and worktree add bring one in from the owner's origin, shallow by default; hash-object --stdin",
   "capabilities": [
     {
       "id": "git.read",
-      "description": "Run git rev-parse, log [-- PATH], show COMMIT or REV:PATH, diff or status on a repository in the workspace, read-only",
+      "description": "Run git rev-parse, log [--name-only] [-- PATH], show COMMIT [-- PATH] or REV:PATH, diff or status on a repository in the workspace, read-only",
       "effect": "read-only",
       "risk": "Low",
       "inputSchema": {

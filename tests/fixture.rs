@@ -290,24 +290,27 @@ fn show_trees_and_errors_match_native() {
         129,
         "git show 'v0.0.976-base^{commit}'",
     );
-    refused(
-        repo,
-        &["show", &http, "--", "x"],
-        129,
-        "git diff COMMIT~1 COMMIT -- PATH",
-    );
+    same(repo, &["show", &http, "--", "x"]);
     refused(repo, &["show", "HEAD~1..HEAD"], 129, "git log A..B");
-    for option in ["--name-only", "--numstat", "-U1", "--decorate"] {
+    for option in ["--name-only", "--name-status", "--numstat"] {
         refused(
             repo,
             &["show", option, HEAD],
             129,
-            "git diff --name-status COMMIT~1 COMMIT",
+            &format!("git log -1 {option} COMMIT"),
+        );
+    }
+    for option in ["-U1", "--decorate"] {
+        refused(
+            repo,
+            &["show", option, HEAD],
+            129,
+            "show COMMIT [-- PATH...]",
         );
     }
     for option in ["--stat=40", "--stat-width=40", "--shortstat"] {
         let got = refused(repo, &["show", option, HEAD], 129, "use --stat for");
-        assert!(message(&got).contains("git diff --numstat COMMIT~1 COMMIT"));
+        assert!(message(&got).contains("git log -1 --numstat COMMIT"));
     }
     refused(repo, &["show", "--format=%ar"], 129, "%ar");
     refused(repo, &["show", "--date=relative"], 129, "--date=iso-strict");
@@ -394,7 +397,10 @@ fn log_matches_native() {
     }
     refused(repo, &["log", &format!("{BASE}...{HEAD}")], 129, "...");
     refused(repo, &["log", "--", "*.rs"], 129, "git log: glob");
-    refused(repo, &["log", "--stat"], 129, "git show --stat COMMIT");
+    for (flag, hint) in [("--shortstat", "use --stat"), ("-p", "git show COMMIT")] {
+        let got = refused(repo, &["log", flag], 129, &format!("'{flag}'"));
+        assert!(message(&got).contains(hint));
+    }
     refused(repo, &["log", "--graph"], 129, "it takes -n N");
     refused(repo, &["log", "--decorate=full"], 129, "use --decorate or");
     for date in ["--date=relative", "--date=iso8601", "--date=", "--date"] {
@@ -1129,6 +1135,15 @@ fn a_missing_subtree_fails_only_walks_that_need_it() -> std::io::Result<()> {
     refused(repo, &["diff", "HEAD~1", "HEAD"], 128, &missing);
     refused(repo, &["diff", "HEAD", "HEAD~1", "--", "z"], 128, &missing);
     refused(repo, &["log", "--", "z"], 128, &missing);
+    same(repo, &["show", "HEAD", "--", "a"]);
+    same(repo, &["log", "--name-only", "--", "a"]);
+
+    // Plain log needs neither the root tree nor any of its subtrees.
+    std::fs::remove_file(loose(&new))?;
+    same(repo, &["log", "--format=%s"]);
+    let got = run(repo, &["log", "--name-only"]);
+    assert_eq!(status(&got), 128);
+    assert!(message(&got).contains(&format!("unable to read tree ({new})")));
 
     std::fs::remove_file(loose(&first))?;
     refused(
@@ -1489,6 +1504,67 @@ fn moves() -> &'static (PathBuf, Vec<String>) {
     })
 }
 
+const LISTS: [&str; 4] = ["--name-only", "--name-status", "--numstat", "--stat"];
+
+fn compare_lists(repo: &Path) {
+    for flag in LISTS {
+        for format in [
+            &[][..],
+            &["--oneline"],
+            &["--format=%s"],
+            &["--format="],
+            &["--pretty=format:"],
+            &["--pretty=format:%s"],
+        ] {
+            same(repo, &[&["log", flag][..], format].concat());
+        }
+    }
+}
+
+#[test]
+fn log_lists_changed_files_as_native() {
+    let (repo, _) = moves();
+    compare_lists(repo);
+    for flag in LISTS {
+        same(repo, &["log", flag, "--format=", "--", "src/"]);
+        same(repo, &["log", flag, "--reverse", "--", "keep", "a.rs"]);
+        same(repo, &["log", "-1", flag, "main~7"]);
+    }
+    same(repo, &["log", "--name-status", "--no-renames"]);
+    same(repo, &["log", "--numstat", "--stat", "--oneline", "-5"]);
+    same(repo, &["log", "--name-status", "--name-only"]);
+}
+
+#[test]
+fn show_of_paths_matches_native() {
+    let (repo, ids) = moves();
+    for flags in [
+        &[][..],
+        &["--stat", "--oneline"],
+        &["-s"],
+        &["-p", "--stat"],
+    ] {
+        for specs in [
+            &[ids[0].as_str(), "--", "src/"][..],
+            &[&ids[1], "--", "keep", "src/a.rs"],
+            &[&ids[2], "--", "src"],
+            &[&ids[2], "--", "src/b.rs"],
+            &[&ids[3], "--", "keep"],
+            &[&ids[3], &ids[1], &ids[2], &ids[0], "--", "keep"],
+            &["--", "link"],
+            &["HEAD", "--", "never"],
+            &["HEAD", "--", "--stat"],
+            &["HEAD", "--"],
+        ] {
+            same(repo, &[&["show"][..], flags, specs].concat());
+        }
+    }
+    same(repo, &["show", "HEAD", "--", ""]);
+    same(repo, &["show", "HEAD", "--", "../outside"]);
+    refused(repo, &["show", "HEAD", "--", "*.rs"], 129, "git show: glob");
+    refused(repo, &["show", "--", ":/src"], 129, "pathspec magic");
+}
+
 #[test]
 fn show_of_a_commit_matches_native() {
     let (repo, commits) = moves();
@@ -1710,6 +1786,13 @@ fn show_prints_what_its_options_ask_for_as_native() {
     let [root, ours, theirs, merge, kept, idle] =
         [root, ours, theirs, merge, kept, idle].map(String::as_str);
     set_ref(repo, "refs/heads/main", idle);
+    compare_lists(repo);
+    same(repo, &["log", "--first-parent", "--stat"]);
+    same(repo, &["log", "--name-status", "--", "f", "dir"]);
+    for path in ["f", "dir", ".", "never"] {
+        same(repo, &["show", merge, "--", path]);
+        same(repo, &["show", "--stat", "--oneline", merge, "--", path]);
+    }
     for args in [
         &["show", merge][..],
         &["show", "-p", merge],
@@ -2026,6 +2109,52 @@ fn shallow_clone(name: &str) -> PathBuf {
         .unwrap();
     assert!(cloned.success());
     repo
+}
+
+#[test]
+fn lists_and_show_use_the_linked_worktrees_head() {
+    let (repo, ids) = moves();
+    let linked = tmp().join("fixture/linked");
+    let gitdir = repo.join("worktrees/linked");
+    write(
+        &linked.join(".git"),
+        b"gitdir: ../moves.git/worktrees/linked\n",
+    );
+    write(&gitdir.join("commondir"), b"../..\n");
+    set_ref(&gitdir, "HEAD", &ids[2]);
+    for flag in LISTS {
+        same(&linked, &["log", flag, "--oneline", "--", "src"]);
+    }
+    same(&linked, &["show", "HEAD", "--", "src"]);
+    same(
+        &linked,
+        &["show", "--stat", "--oneline", "HEAD", "--", "src"],
+    );
+}
+
+#[test]
+fn shallow_log_omits_only_the_unavailable_list() {
+    let repo = shallow_clone("shallow-log.git");
+    let (_, ids) = moves();
+    let oldest = &ids[ids.len() - 2];
+    for flag in LISTS {
+        let got = run(&repo, &["log", flag, "--format=%s"]);
+        assert_eq!(status(&got), 0, "{}", message(&got));
+        let mut expected = native(&repo, &["log", "-1", flag, "--format=%s"]).stdout;
+        expected.extend(native(&repo, &["log", "-1", "--format=%s", oldest]).stdout);
+        assert_eq!(got.stdout, expected);
+        let notice = got.notice.unwrap();
+        assert!(
+            notice.contains("this clone stops here (2 commits)"),
+            "{notice}"
+        );
+        assert!(notice.contains("parent"), "{notice}");
+        assert!(
+            notice.contains(&format!("fetch --deepen 200 origin {oldest}")),
+            "{notice}"
+        );
+    }
+    assert!(same(&repo, &["log", "-1", "--name-only"]).notice.is_none());
 }
 
 #[test]
@@ -2482,6 +2611,9 @@ fn a_patch_names_the_oversized_file_and_how_to_see_the_rest() {
         b"dir/huge\nsmall\n"
     );
     same(repo, &["diff", &base, &last, "--", "small"]);
+    refused(repo, &["log", "--stat"], 128, "dir/huge");
+    same(repo, &["log", "--stat", "--", "small"]);
+    same(repo, &["show", &last, "--", "small"]);
     refused(
         repo,
         &["show", &root],

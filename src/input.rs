@@ -31,7 +31,7 @@ impl ReadCommand {
         match self {
             Self::RevParse => "",
             Self::Log => "; walk fewer commits, with -n N or a range as BASE..HEAD",
-            Self::Show => "; for part of a commit, use git diff COMMIT~1 COMMIT -- PATH",
+            Self::Show => "; for part of a commit, use git show COMMIT -- PATH",
             Self::Diff => "; narrow it, for example with -- PATH",
             Self::Status => "; for part of a checkout, use git status -- PATH",
         }

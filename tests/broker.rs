@@ -261,7 +261,9 @@ fn other_git_commands_are_refused_by_name() {
         assert!(stdout.starts_with("git over repositories"), "{stdout}");
         for line in [
             "hash-object --stdin",
-            "show COMMIT",
+            "show COMMIT [-- PATH...]",
+            "git log -5 --oneline --name-only",
+            "--name-status, --numstat or --stat",
             "log [RANGE] -- PATH...",
             "--no-renames",
             "diff --stat BASE HEAD and show --stat COMMIT",
