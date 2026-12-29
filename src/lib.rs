@@ -236,7 +236,14 @@ pub fn read<P: Pool>(pool: &P, input: &ReadInput) -> Outcome {
     };
     let mut out = run::Out::new(input.command.narrower(), input.repository.as_deref());
     let result = match input.command {
-        ReadCommand::RevParse => run::rev_parse(&mut odb, &input.args, &mut out),
+        ReadCommand::RevParse => run::rev_parse(
+            &mut odb,
+            location
+                .as_ref()
+                .and_then(|location| location.worktree.as_deref()),
+            &input.args,
+            &mut out,
+        ),
         ReadCommand::Log => run::log(&mut odb, &input.args, &mut out),
         ReadCommand::Show => run::show(&mut odb, &input.args, &mut out),
         ReadCommand::Diff => diff::diff(&mut odb, &input.args, &mut out),

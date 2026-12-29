@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -574,13 +575,24 @@ impl<'a, P: Pool> Odb<'a, P> {
         name: &str,
         depth: u32,
     ) -> Result<Option<ObjectId>, GitError> {
-        if depth > MAX_REF_DEPTH || !refname_ok(name) {
+        Ok(self
+            .resolve_ref(Cow::Borrowed(name), depth)?
+            .map(|(_, id)| id))
+    }
+
+    /// Keep the final name as well as the id for symbolic refs such as HEAD and origin/HEAD.
+    fn resolve_ref<'n>(
+        &mut self,
+        name: Cow<'n, str>,
+        depth: u32,
+    ) -> Result<Option<(Cow<'n, str>, ObjectId)>, GitError> {
+        if depth > MAX_REF_DEPTH || !refname_ok(&name) {
             return Ok(None);
         }
         let loose = if name == "HEAD" {
             Some(self.head.clone())
         } else {
-            self.io.read_file(name)?
+            self.io.read_file(&name)?
         };
         if let Some(bytes) = loose {
             let text = String::from_utf8_lossy(&bytes);
@@ -590,40 +602,80 @@ impl<'a, P: Pool> Odb<'a, P> {
                 if !target.starts_with("refs/") {
                     return Ok(None);
                 }
-                return self.read_ref(target, depth + 1);
+                return self.resolve_ref(Cow::Owned(target.to_owned()), depth + 1);
             }
             let hex = text.split_ascii_whitespace().next().unwrap_or_default();
-            return Ok(ObjectId::from_hex(hex.as_bytes()).ok());
+            return Ok(ObjectId::from_hex(hex.as_bytes()).ok().map(|id| (name, id)));
         }
         if name.starts_with("refs/") {
-            return Ok(self.packed_refs()?.get(name).copied());
+            return Ok(self.packed_refs()?.get(name.as_ref()).map(|&id| (name, id)));
         }
         Ok(None)
     }
 
-    pub(crate) fn dwim_ref(&mut self, name: &str) -> Result<Option<ObjectId>, GitError> {
+    fn ref_candidates(name: &str) -> impl Iterator<Item = String> {
         let name = if name == "@" { "HEAD" } else { name };
-        if name.is_empty() {
-            return Ok(None);
-        }
         let top_level = name.starts_with("refs/")
             || name
                 .bytes()
                 .all(|byte| byte.is_ascii_uppercase() || byte == b'_');
-        let candidates = [
+        [
             top_level.then(|| name.to_owned()),
             Some(format!("refs/{name}")),
             Some(format!("refs/tags/{name}")),
             Some(format!("refs/heads/{name}")),
             Some(format!("refs/remotes/{name}")),
             Some(format!("refs/remotes/{name}/HEAD")),
-        ];
-        for candidate in candidates.into_iter().flatten() {
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    pub(crate) fn dwim_ref(&mut self, name: &str) -> Result<Option<ObjectId>, GitError> {
+        for candidate in Self::ref_candidates(name) {
             if let Some(id) = self.read_ref(&candidate, 0)? {
                 return Ok(Some(id));
             }
         }
         Ok(None)
+    }
+
+    /// Shorten a ref only as far as the name still identifies it unambiguously.
+    pub(crate) fn abbrev_ref(
+        &mut self,
+        spec: &str,
+        notice: &mut String,
+    ) -> Result<Option<String>, GitError> {
+        let mut found = None;
+        for candidate in Self::ref_candidates(spec) {
+            if let Some((name, _)) = self.resolve_ref(Cow::Owned(candidate), 0)? {
+                if found.is_some() {
+                    notice.push_str(&format!("warning: refname '{spec}' is ambiguous.\nerror: refname '{spec}' is ambiguous\n"));
+                    return Ok(None);
+                }
+                found = Some(name);
+            }
+        }
+        let Some(name) = found else {
+            return Ok(None);
+        };
+        let Some(relative) = name.strip_prefix("refs/") else {
+            return Ok(Some(name.into_owned()));
+        };
+        let short = relative
+            .strip_prefix("heads/")
+            .or_else(|| relative.strip_prefix("tags/"))
+            .or_else(|| relative.strip_prefix("remotes/"))
+            .unwrap_or(relative);
+        if short == spec {
+            return Ok(Some(short.to_owned()));
+        }
+        for candidate in Self::ref_candidates(short) {
+            if candidate != name && self.read_ref(&candidate, 0)?.is_some() {
+                return Ok(Some(relative.to_owned()));
+            }
+        }
+        Ok(Some(short.to_owned()))
     }
 
     fn shallow(&mut self) -> Result<&HashSet<ObjectId>, GitError> {

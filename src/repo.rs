@@ -86,6 +86,36 @@ pub(crate) fn init<P: Pool>(
     io.write_file("config", config.as_bytes())
 }
 
+fn section<'a>(config: &'a str, header: &str) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let mut active = false;
+    config.lines().filter_map(move |line| {
+        let line = line.trim();
+        if line.starts_with('[') {
+            active = line == header;
+        } else if active && let Some((key, value)) = line.split_once('=') {
+            return Some((key.trim(), value.trim()));
+        }
+        None
+    })
+}
+
+/// When opened directly, a checkout's .git directory is outside the work tree but isn't bare.
+pub(crate) fn is_bare<P: Pool>(io: &Io<'_, P>) -> Result<bool, GitError> {
+    let Some(config) = io.read_file("config")? else {
+        return Ok(true);
+    };
+    let config = String::from_utf8_lossy(&config);
+    let value = section(&config, "[core]")
+        .filter_map(|(key, value)| key.eq_ignore_ascii_case("bare").then_some(value))
+        .last();
+    Ok(value.is_none_or(|value| {
+        !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "false" | "no" | "off" | "0" | ""
+        )
+    }))
+}
+
 #[derive(Default)]
 pub(crate) struct Origin {
     pub(crate) url: Option<String>,
@@ -97,17 +127,11 @@ pub(crate) fn origin<P: Pool>(io: &Io<'_, P>) -> Result<Origin, GitError> {
     let Some(config) = io.read_file("config")? else {
         return Ok(origin);
     };
-    let mut in_origin = false;
-    for line in String::from_utf8_lossy(&config).lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_origin = line == "[remote \"origin\"]";
-        } else if in_origin && let Some((key, value)) = line.split_once('=') {
-            match key.trim() {
-                "url" if origin.url.is_none() => origin.url = Some(value.trim().to_owned()),
-                "partialclonefilter" => origin.filter = Some(BlobLimit::parse(value.trim())?),
-                _ => {}
-            }
+    for (key, value) in section(&String::from_utf8_lossy(&config), "[remote \"origin\"]") {
+        match key {
+            "url" if origin.url.is_none() => origin.url = Some(value.to_owned()),
+            "partialclonefilter" => origin.filter = Some(BlobLimit::parse(value)?),
+            _ => {}
         }
     }
     Ok(origin)

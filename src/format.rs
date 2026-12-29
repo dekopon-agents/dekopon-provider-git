@@ -261,7 +261,11 @@ pub(crate) enum Pretty {
     Medium,
     Full,
     Fuller,
-    User { format: Vec<u8>, terminator: bool },
+    User {
+        format: Vec<u8>,
+        terminator: bool,
+        decorate: bool,
+    },
 }
 
 impl Pretty {
@@ -273,25 +277,33 @@ impl Pretty {
             "full" => Self::Full,
             "fuller" => Self::Fuller,
             _ => {
-                if let Some(format) = value.strip_prefix("format:") {
-                    Self::User {
-                        format: format.as_bytes().to_vec(),
-                        terminator: false,
-                    }
+                let (format, terminator) = if let Some(format) = value.strip_prefix("format:") {
+                    (format, false)
                 } else if let Some(format) = value.strip_prefix("tformat:") {
-                    Self::User {
-                        format: format.as_bytes().to_vec(),
-                        terminator: true,
-                    }
+                    (format, true)
                 } else if value.is_empty() || value.contains('%') {
-                    Self::User {
-                        format: value.as_bytes().to_vec(),
-                        terminator: true,
-                    }
+                    (value, true)
                 } else {
                     return Err(GitError::unsupported(format!(
                         "error: --pretty={value} is not supported by this provider; it prints oneline, short, medium, full, fuller, format: and tformat:"
                     )));
+                };
+                let format = format.as_bytes();
+                let mut decorate = false;
+                let mut at = 0;
+                while at < format.len() {
+                    if format[at] == b'%' {
+                        let (len, field) = placeholder(&format[at + 1..])?;
+                        decorate |= matches!(field, Field::Decorations | Field::DecorationsBare);
+                        at += 1 + len;
+                    } else {
+                        at += 1;
+                    }
+                }
+                Self::User {
+                    format: format.to_vec(),
+                    terminator,
+                    decorate,
                 }
             }
         })
@@ -309,20 +321,6 @@ impl Pretty {
     pub(crate) const fn is_empty(&self) -> bool {
         matches!(self, Self::User { format, .. } if format.is_empty())
     }
-
-    pub(crate) fn check(&self) -> Result<(), GitError> {
-        if let Self::User { format, .. } = self {
-            let mut at = 0;
-            while at < format.len() {
-                if format[at] == b'%' {
-                    at += 1 + placeholder(&format[at + 1..])?.0;
-                } else {
-                    at += 1;
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -335,6 +333,8 @@ pub(crate) enum Field {
     TreeAbbrev,
     Parents,
     ParentsAbbrev,
+    Decorations,
+    DecorationsBare,
     Name(bool),
     Email(bool),
     /// `None` is `%ad`, in the style `--date` names.
@@ -349,7 +349,7 @@ pub(crate) enum Field {
 pub(crate) fn placeholder(rest: &[u8]) -> Result<(usize, Field), GitError> {
     let refuse = |name: &[u8]| {
         Err(GitError::unsupported(format!(
-            "error: the format placeholder %{} is not supported by this provider; it takes %H %h %T %t %P %p %s %b %B %n %% %xNN, and %an %ae %ad %at %ai %aI %as, the same for the committer as %cn",
+            "error: the format placeholder %{} is not supported by this provider; it takes %H %h %T %t %P %p %D %d %s %b %B %n %% %xNN, and %an %ae %ad %at %ai %aI %as, the same for the committer as %cn",
             String::from_utf8_lossy(name)
         )))
     };
@@ -365,6 +365,8 @@ pub(crate) fn placeholder(rest: &[u8]) -> Result<(usize, Field), GitError> {
         b't' => Field::TreeAbbrev,
         b'P' => Field::Parents,
         b'p' => Field::ParentsAbbrev,
+        b'D' => Field::DecorationsBare,
+        b'd' => Field::Decorations,
         b's' => Field::Subject,
         b'b' => Field::Body,
         b'B' => Field::Raw,
@@ -391,8 +393,8 @@ pub(crate) fn placeholder(rest: &[u8]) -> Result<(usize, Field), GitError> {
             };
             return Ok((2, field));
         }
-        b'C' | b'd' | b'D' | b'e' | b'f' | b'g' | b'G' | b'N' | b'm' | b'w' | b'(' | b'<'
-        | b'>' | b'-' | b'+' | b' ' | b'S' | b'k' | b'K' | b'r' | b'l' | b'L' | b'M' => {
+        b'C' | b'e' | b'f' | b'g' | b'G' | b'N' | b'm' | b'w' | b'(' | b'<' | b'>' | b'-'
+        | b'+' | b' ' | b'S' | b'k' | b'K' | b'r' | b'l' | b'L' | b'M' => {
             return refuse(&rest[..1]);
         }
         _ => return Ok((0, Field::Verbatim)),

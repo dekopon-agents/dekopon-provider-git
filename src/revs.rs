@@ -104,7 +104,7 @@ pub(crate) struct Range {
 }
 
 pub(crate) enum Revisions<'a> {
-    Range(Range),
+    Range(Range, &'a str, &'a str),
     Missing(&'a str, Miss),
     Other,
 }
@@ -186,7 +186,7 @@ impl<P: Pool> Odb<'_, P> {
         repository: Option<&str>,
     ) -> Result<Option<Range>, GitError> {
         match self.range(arg, dashdash)? {
-            Revisions::Range(range) => Ok(Some(range)),
+            Revisions::Range(range, ..) => Ok(Some(range)),
             Revisions::Missing(word, miss) => {
                 Err(miss.advise(self, word, repository, GitError::ambiguous(arg)))
             }
@@ -206,26 +206,29 @@ impl<P: Pool> Odb<'_, P> {
             return Ok(Revisions::Other);
         };
         let (symmetric, to) = to.strip_prefix('.').map_or((false, to), |to| (true, to));
-        Ok(
-            match (self.resolve(or_head(from))?, self.resolve(or_head(to))?) {
-                (Ok(from), Ok(to)) => Revisions::Range(Range {
+        let (from_name, to_name) = (or_head(from), or_head(to));
+        Ok(match (self.resolve(from_name)?, self.resolve(to_name)?) {
+            (Ok(from), Ok(to)) => Revisions::Range(
+                Range {
                     from,
                     to,
                     symmetric,
-                }),
-                // REV:PATH can contain literal dots. Let resolve try the whole argument.
-                _ if arg.contains(':') => Revisions::Other,
-                // Either end can be missing, even when the other is also unknown or cut.
-                (Err(Miss::Unknown), _) if fetch_names(from).is_some() => {
-                    Revisions::Missing(from, Miss::Unknown)
-                }
-                (_, Err(Miss::Unknown)) if fetch_names(to).is_some() => {
-                    Revisions::Missing(to, Miss::Unknown)
-                }
-                (Err(miss), _) => Revisions::Missing(from, miss),
-                (_, Err(miss)) => Revisions::Missing(to, miss),
-            },
-        )
+                },
+                from_name,
+                to_name,
+            ),
+            // REV:PATH can contain literal dots. Let resolve try the whole argument.
+            _ if arg.contains(':') => Revisions::Other,
+            // Either end can be missing, even when the other is also unknown or cut.
+            (Err(Miss::Unknown), _) if fetch_names(from).is_some() => {
+                Revisions::Missing(from, Miss::Unknown)
+            }
+            (_, Err(Miss::Unknown)) if fetch_names(to).is_some() => {
+                Revisions::Missing(to, Miss::Unknown)
+            }
+            (Err(miss), _) => Revisions::Missing(from, miss),
+            (_, Err(miss)) => Revisions::Missing(to, miss),
+        })
     }
 
     pub(crate) fn resolve(&mut self, spec: &str) -> Result<Resolution, GitError> {
