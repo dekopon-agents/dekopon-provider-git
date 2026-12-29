@@ -39,7 +39,7 @@ pub use input::{HashInput, ReadCommand, ReadInput};
 #[cfg(not(target_arch = "wasm32"))]
 pub use net::Loopback;
 pub use odb::OBJECT_CAP;
-pub use pool::{CALL_LIMIT, Op, Pool, READ_LIMIT, Stats};
+pub use pool::{Op, Pool};
 pub use remote::Transport;
 pub use run::OUTPUT_CAP;
 
@@ -83,7 +83,7 @@ impl Provider for GitProvider {
 impl Capability for Read {
     type Provider = GitProvider;
     const NAME: &'static str = "read";
-    const DESCRIPTION: &'static str = "Run git rev-parse, log [-- PATH], show COMMIT or REV:PATH, diff or status on a repository in the workspace, read-only, within the per-call workspace read budget";
+    const DESCRIPTION: &'static str = "Run git rev-parse, log [-- PATH], show COMMIT or REV:PATH, diff or status on a repository in the workspace, read-only";
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = ReadInput;
@@ -169,7 +169,6 @@ pub struct Outcome {
     /// What a call that succeeded says on stderr.
     pub notice: Option<String>,
     pub error: Option<GitError>,
-    pub stats: Stats,
 }
 
 #[must_use]
@@ -202,7 +201,6 @@ fn failed(error: GitError) -> Outcome {
         stdout: Vec::new(),
         notice: None,
         error: Some(error),
-        stats: Stats::default(),
     }
 }
 
@@ -212,8 +210,7 @@ pub fn read<P: Pool>(pool: &P, input: &ReadInput) -> Outcome {
         Ok(gitdir) => gitdir,
         Err(error) => return failed(error),
     };
-    let limits = input.command.limits();
-    let io = pool::Io::with_limits(pool, String::new(), limits);
+    let io = pool::Io::new(pool, OBJECT_CAP);
     let (location, opened) = match layout::discover(&io, &gitdir) {
         Ok(Some(location)) => {
             let opened = if location.gitdir == location.common {
@@ -228,20 +225,18 @@ pub fn read<P: Pool>(pool: &P, input: &ReadInput) -> Outcome {
         Ok(None) => (None, odb::Odb::open(io.at(&gitdir), shown)),
         Err(error) => (None, Err(error)),
     };
-    let mut out = run::Out::new(limits.hint, input.repository.as_deref());
-    let (result, stats) = match opened {
-        Err(error) => (Err(error), Stats::default()),
-        Ok(mut odb) => {
-            let result = match input.command {
-                ReadCommand::RevParse => run::rev_parse(&mut odb, &input.args, &mut out),
-                ReadCommand::Log => run::log(&mut odb, &input.args, &mut out),
-                ReadCommand::Show => run::show(&mut odb, &input.args, &mut out),
-                ReadCommand::Diff => diff::diff(&mut odb, &input.args, &mut out),
-                ReadCommand::Status => {
-                    status::status(&mut odb, &io, location.as_ref(), &input.args, &mut out)
-                }
-            };
-            (result, odb.io.stats())
+    let mut odb = match opened {
+        Ok(odb) => odb,
+        Err(error) => return failed(error),
+    };
+    let mut out = run::Out::new(input.command.narrower(), input.repository.as_deref());
+    let result = match input.command {
+        ReadCommand::RevParse => run::rev_parse(&mut odb, &input.args, &mut out),
+        ReadCommand::Log => run::log(&mut odb, &input.args, &mut out),
+        ReadCommand::Show => run::show(&mut odb, &input.args, &mut out),
+        ReadCommand::Diff => diff::diff(&mut odb, &input.args, &mut out),
+        ReadCommand::Status => {
+            status::status(&mut odb, &io, location.as_ref(), &input.args, &mut out)
         }
     };
 
@@ -249,6 +244,5 @@ pub fn read<P: Pool>(pool: &P, input: &ReadInput) -> Outcome {
         stdout: out.bytes,
         notice: (result.is_ok() && !out.notice.is_empty()).then_some(out.notice),
         error: result.err(),
-        stats,
     }
 }

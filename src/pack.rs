@@ -82,10 +82,8 @@ pub(crate) fn index(
     }
     let count = be_u32(&pack, 8);
     let data_end = pack.len() - 20;
+    // Keep the sender's trailer unless completing a thin pack changes the bytes.
     let mut checksum = object_id(&pack[data_end..])?;
-    if sha1(&pack[..data_end])? != checksum {
-        return Err(corrupt("pack is corrupted (SHA1 mismatch)"));
-    }
     let mut entries: Vec<Entry> = Vec::with_capacity(count as usize);
     let mut at = 12_usize;
     for _ in 0..count {
@@ -115,7 +113,7 @@ pub(crate) fn index(
         let offset = pack.len();
         let mut bytes = entry_header(kind, data.len() as u64);
         let mut deflate =
-            gix_zlib::stream::deflate::Write::new(Vec::new(), gix_zlib::Compression::DEFAULT);
+            gix_zlib::stream::deflate::Write::new(Vec::new(), gix_zlib::Compression::BEST_SPEED);
         std::io::Write::write_all(&mut deflate, &data)
             .map_err(|error| corrupt(error.to_string()))?;
         std::io::Write::flush(&mut deflate).map_err(|error| corrupt(error.to_string()))?;
@@ -525,12 +523,30 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_pack_entry_is_refused_before_inflation() {
+        let cap = super::FETCH_OBJECT_CAP;
+        let header = entry_header(Kind::Blob, cap + 1);
+        let Err(error) = parse_entry(&header, 0) else {
+            panic!("accepted an oversized blob");
+        };
+        assert_eq!(error.status(), 128);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "fatal: a pack entry of {} bytes is over the {cap}-byte object limit",
+                cap + 1
+            )
+        );
+    }
+
+    #[test]
     fn a_pack_that_needs_no_base_keeps_its_bytes_and_a_thin_one_gets_a_new_trailer() {
         let (body, objects) = pack();
-        let sent = [&body[..], sha1(&body).unwrap().as_bytes()].concat();
+        // An unchanged pack keeps even a trailer that differs from the hash of its bytes.
+        let sent = [&body[..], &[42; 20]].concat();
         let (kept, indexed) = index(sent.clone(), &mut |_| Ok(None)).unwrap();
         assert_eq!(kept, sent);
-        assert_eq!(indexed.checksum, sha1(&body).unwrap());
+        assert_eq!(indexed.checksum.as_bytes(), &[42; 20]);
         assert_eq!(indexed.objects.len(), objects.len());
 
         // The same delta by id, without the object it names.
@@ -539,6 +555,7 @@ mod tests {
         let mut thin = [&b"PACK"[..], &2_u32.to_be_bytes(), &1_u32.to_be_bytes()].concat();
         thin.extend(delta_header(7, thin_delta.len(), named.as_bytes()));
         thin.extend(deflated(&thin_delta));
+        let base_at = thin.len();
         let trailer = sha1(&thin).unwrap();
         thin.extend_from_slice(trailer.as_bytes());
         let (completed, indexed) = index(thin, &mut |id| {
@@ -546,6 +563,8 @@ mod tests {
         })
         .unwrap();
         let data_end = completed.len() - 20;
+        // After the one-byte blob header, zlib FLEVEL 0 signals fastest compression.
+        assert_eq!(completed[base_at + 2] >> 6, 0);
         assert_eq!(indexed.received, 1);
         assert_eq!(indexed.objects.len(), 2);
         assert_eq!(indexed.checksum, sha1(&completed[..data_end]).unwrap());

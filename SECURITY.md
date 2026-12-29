@@ -32,18 +32,18 @@ imports `dekopon:stdio/streams` and `dekopon:storage/workspace`, and `commandWor
 error. A proposal is authorized by the broker exactly as a direct call.
 
 The security boundary is the validated component plus a correctly configured Dekopon host. The
-host enforces the proposal size, linear memory, fuel, deadline, the pool, read-only access and the
-per-invocation storage budgets. The provider counts its own reads and calls and refuses before the
-host's default 16 MiB and 4,096-call budgets (`status` has the larger ones of `git.fetch`), and bounds output to 8 MiB, one object to 8 MiB and
-hashed stdin to 16 MiB, so an oversized request fails with exit 128 and a message instead of a host
-failure.
+host enforces the proposal size, linear memory, fuel, deadline, HTTP response size, workspace
+quota and read-only grants. The provider caps `git.read` output and individual objects at 8 MiB
+each, `git.fetch` objects at 100 MiB and `git.hash` stdin at 16 MiB.
 
 ## Untrusted repository content
 
 Pack and loose objects are parsed with gix component crates (`gix-pack`, `gix-object`,
 `gix-hash`, `gix-zlib`) and git's delta format is applied by the provider with bounds checks on
 every copy. Inflated sizes are checked against the entry header, delta chains are bounded, and
-decoded objects are cached up to 8 MiB per call. A corrupt repository fails with exit 128.
+decoded objects are cached up to 8 MiB per call. When indexing a pack, the provider hashes each
+object and checks that the entries end at the trailer. It trusts the sender's pack checksum, so
+a change confined to that checksum can go undetected.
 
 ## Supply chain
 
