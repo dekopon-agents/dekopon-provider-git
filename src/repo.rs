@@ -104,7 +104,7 @@ pub(crate) fn origin<P: Pool>(io: &Io<'_, P>) -> Result<Origin, GitError> {
             in_origin = line == "[remote \"origin\"]";
         } else if in_origin && let Some((key, value)) = line.split_once('=') {
             match key.trim() {
-                "url" => origin.url = Some(value.trim().to_owned()),
+                "url" if origin.url.is_none() => origin.url = Some(value.trim().to_owned()),
                 "partialclonefilter" => origin.filter = Some(BlobLimit::parse(value.trim())?),
                 _ => {}
             }

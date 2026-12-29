@@ -367,9 +367,19 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         indexed: &pack::Indexed,
     ) -> Result<(), GitError> {
         let stem = format!("objects/pack/pack-{}", indexed.checksum);
-        gitdir.write_file(&format!("{stem}.pack"), pack)?;
-        if let Err(error) = gitdir.write_file(&format!("{stem}.idx"), &indexed.idx) {
-            return Err(match gitdir.remove(&format!("{stem}.pack")) {
+        let data = format!("{stem}.pack");
+        let index = format!("{stem}.idx");
+        // A filtered fetch can return the very same pack. Only a new pack
+        // belongs to this call to remove if writing the index fails.
+        if gitdir.open(&data)?.is_some() {
+            if gitdir.open(&index)?.is_none() {
+                gitdir.write_file(&index, &indexed.idx)?;
+            }
+            return Ok(());
+        }
+        gitdir.write_file(&data, pack)?;
+        if let Err(error) = gitdir.write_file(&index, &indexed.idx) {
+            return Err(match gitdir.remove(&data) {
                 Ok(()) => error,
                 Err(left) => error.context(format!("its pack was left without an index: {left}")),
             });
@@ -1042,8 +1052,10 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             };
             old.iter()
                 .filter(|(path, was)| {
-                    head.get(*path)
-                        .is_none_or(|then| then.id != was.id || then.mode != was.mode)
+                    // The index is replaced even if the blob is omitted and no
+                    // working file needs to be written or removed.
+                    let differs = |entry: &Tracked| entry.id != was.id || entry.mode != was.mode;
+                    head.get(*path).is_none_or(differs) && target.get(*path).is_none_or(differs)
                 })
                 .map(|(path, _)| path.clone())
                 .collect()
@@ -1063,13 +1075,12 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 }
             }
         }
-        // A missing blob stays in a full index, but never stands for bytes we can
-        // write. A path restore leaves both the old entry and its file alone.
+        // Decide what we can write before planning any writes or removals.
         if let Some(filter) = filter {
             let mut count = 0usize;
             for (path, entry) in &mut target {
-                if entry.mode != GITLINK && !odb.contains(&entry.id)? {
-                    entry.skip_worktree = true;
+                entry.skip_worktree = entry.mode != GITLINK && !odb.contains(&entry.id)?;
+                if entry.skip_worktree {
                     count += 1;
                     if !cloning {
                         filter.notice(&mut self.notice, path)?;
@@ -1090,7 +1101,11 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             if bare {
                 return Ok(Written::default());
             }
-            if partial.is_some() {
+            // Only HEAD can fill gaps in a partial index without staging a change.
+            if partial.is_some()
+                && count > 0
+                && !matches!(source, Source::Commit(id) if Some(id) == self.commit_of(odb, "HEAD")?)
+            {
                 target.retain(|_, entry| !entry.skip_worktree);
             }
         }
@@ -1153,7 +1168,10 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         if fresh {
             new_dirs.extend(&dirs);
         } else {
-            let mut changed = Vec::new();
+            let mut changed: Vec<_> = staged
+                .iter()
+                .map(|path| String::from_utf8_lossy(path).into_owned())
+                .collect();
             let mut untracked = Vec::new();
             let mut tracked_in_way = Vec::new();
             // Directories are made after the removals, so a file where one goes must be a path
@@ -1189,12 +1207,11 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 )));
             }
             for path in writes.iter().chain(&removes) {
+                if staged.contains(path) {
+                    continue;
+                }
                 let host = display(path);
                 match old.get(path).filter(|was| !was.skip_worktree) {
-                    // A staged change would be replaced or removed with the index entry.
-                    Some(_) if staged.contains(path) => {
-                        changed.push(String::from_utf8_lossy(path).into_owned());
-                    }
                     // A named file is replaced whatever is in it, but a directory in its place
                     // could hold somebody's only copy.
                     Some(was)
@@ -1297,26 +1314,35 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             // Each checked-out entry displaces an old one at a directory above it, or beneath
             // it, as in native git's index, so no path is also a directory above another.
             let mut merged = old.clone();
-            for path in target.keys() {
-                for (at, _) in path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
-                    merged.remove(&path[..at]);
-                }
+            for (path, entry) in &target {
+                let mut above = path
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, byte)| **byte == b'/')
+                    .map(|(at, _)| &path[..at]);
                 let mut under = path.clone();
                 under.push(b'/');
-                let beneath: Vec<Vec<u8>> = merged
+                let mut beneath = merged
                     .range(under.clone()..)
                     .take_while(|(old_path, _)| old_path.starts_with(&under))
-                    .map(|(old_path, _)| old_path.clone())
-                    .collect();
+                    .map(|(old_path, _)| old_path.clone());
+                // An omitted path can fill an empty slot, never displace staged work.
+                if entry.skip_worktree {
+                    if !above.any(|prefix| merged.contains_key(prefix)) && beneath.next().is_none()
+                    {
+                        merged.entry(path.clone()).or_insert(*entry);
+                    }
+                    continue;
+                }
+                let beneath: Vec<_> = beneath.collect();
+                for prefix in above {
+                    merged.remove(prefix);
+                }
                 for old_path in beneath {
                     merged.remove(&old_path);
                 }
+                merged.insert(path.clone(), *entry);
             }
-            merged.extend(
-                target
-                    .iter()
-                    .map(|(path, tracked)| (path.clone(), *tracked)),
-            );
             merged
         } else {
             target.clone()

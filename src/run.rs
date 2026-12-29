@@ -364,6 +364,7 @@ pub(crate) fn show<P: Pool>(
         specs.push("HEAD");
     }
     let mut objects = Vec::with_capacity(specs.len());
+    let mut missing = None;
     for spec in specs {
         if shorthand_base(spec).is_some() {
             return Err(refuse(
@@ -372,8 +373,8 @@ pub(crate) fn show<P: Pool>(
                 "; REV^@, REV^! and REV^-N are not expanded. Name the commit, as git show REV",
             ));
         }
-        let id = match odb.resolve(spec)? {
-            Ok(id) => id,
+        let (id, mode) = match odb.resolve_with_mode(spec)? {
+            Ok(entry) => entry,
             Err(Miss::Unknown) if odb.comparison(spec, false, out.repository)?.is_some() => {
                 return Err(refuse(
                     "show",
@@ -384,13 +385,19 @@ pub(crate) fn show<P: Pool>(
             Err(miss) => return Err(miss.error(odb, spec, out.repository)),
         };
         let Some(object) = odb.find(&id)? else {
-            if spec.contains(':')
+            if mode.is_some_and(|mode| mode != crate::index::GITLINK)
                 && let Some(filter) = crate::repo::origin(&odb.io)?.filter
             {
-                return Err(GitError::fatal(format!(
-                    "{spec} is not here because this clone used --filter={}. Clone without --filter to read it.",
-                    filter.spec
-                )));
+                // Report failure for the requested file after printing the others.
+                if missing.is_none() {
+                    missing = Some(GitError::fatal(format!(
+                        "{spec} is not here because this clone used --filter={}. Clone without --filter to read it.",
+                        filter.spec
+                    )));
+                } else {
+                    filter.notice(&mut out.notice, spec.as_bytes())?;
+                }
+                continue;
             }
             return Err(odb.missing(
                 &id.to_string(),
@@ -452,7 +459,7 @@ pub(crate) fn show<P: Pool>(
         }
         shown_one = true;
     }
-    Ok(())
+    missing.map_or(Ok(()), Err)
 }
 
 fn show_commit<P: Pool>(

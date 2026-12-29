@@ -171,7 +171,7 @@ mod export {
 
 pub struct Outcome {
     pub stdout: Vec<u8>,
-    /// What a call that succeeded says on stderr.
+    /// Notices accompanying the output, including findings from `diff --check`.
     pub notice: Option<String>,
     pub error: Option<GitError>,
 }
@@ -245,9 +245,11 @@ pub fn read<P: Pool>(pool: &P, input: &ReadInput) -> Outcome {
         }
     };
 
+    let error = result.err();
+    let keep = error.as_ref().is_none_or(GitError::keeps_output);
     Outcome {
         stdout: out.bytes,
-        notice: (result.is_ok() && !out.notice.is_empty()).then_some(out.notice),
-        error: result.err(),
+        notice: (keep && !out.notice.is_empty()).then_some(out.notice),
+        error,
     }
 }
