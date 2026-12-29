@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-use dekopon_git_provider::{Dir, GitProvider, Outcome, READ_LIMIT, git};
+use dekopon_git_provider::{Dir, GitProvider, Outcome, git};
 use dekopon_provider_sdk::{CommandRunOutcome, provider};
 
 const BASE: &str = "62e4b0bc0d29f132db46e0b7d321be300f64c99f";
@@ -1914,20 +1914,6 @@ fn log_decorates_and_starts_from_every_ref_as_native() {
 }
 
 #[test]
-fn past_the_call_limit_a_log_of_every_ref_says_how_to_read_fewer() {
-    let repo = &bare("many-refs.git");
-    let root = tree(repo, &[file("f", b"f\n")], "");
-    let id = commit(repo, &root, &[], "One\n", "1700000000 +0000");
-    for at in 0..4_200 {
-        set_ref(repo, &format!("refs/heads/b{at}"), &id);
-    }
-    set_ref(repo, "refs/heads/main", &id);
-    refused(repo, &["log", "--all"], 128, "name the branches you want");
-    refused(repo, &["log", "--decorate"], 128, "leave it out");
-    same(repo, &["log"]);
-}
-
-#[test]
 fn of_two_equally_alike_sources_the_one_native_picks_wins() {
     let repo = bare("rename-ties.git");
     let lines = |kept: usize, name: &str| -> Vec<u8> {
@@ -2394,18 +2380,10 @@ fn heavy() -> &'static PathBuf {
 }
 
 #[test]
-fn the_16_mib_read_limit_refuses_and_the_next_call_serves() {
+fn diff_and_show_of_large_binary_changes_match_git() {
     let repo = heavy();
-    let got = refused(repo, &["diff", "main~1", "main"], 128, "16 MiB");
-    assert!(message(&got).contains(&READ_LIMIT.to_string()));
-    assert!(got.stats.read_bytes <= READ_LIMIT);
-    let narrowed = same(repo, &["diff", "main~1", "main", "--", "small.txt"]);
-    assert!(narrowed.stats.read_bytes < 1024 * 1024);
-    same(
-        repo,
-        &["diff", "--numstat", "main~1", "main", "--", "one.bin"],
-    );
-    same(repo, &["log", "--format=%H %s"]);
+    same(repo, &["diff", "main~1", "main"]);
+    same(repo, &["show", "main"]);
 }
 
 fn repack(repo: &Path) {
@@ -2565,46 +2543,6 @@ fn a_limit_met_while_finding_renames_names_no_renames() {
     );
     // Sizes far apart settle it before the big file is read.
     same(repo, &["diff", "--name-status", "main~2", "main~1"]);
-    let repo = heavy();
-    let got = refused(repo, &["show", "main"], 128, "16 MiB");
-    assert!(message(&got).contains("git diff COMMIT~1 COMMIT -- PATH"));
-}
-
-#[test]
-fn a_path_log_past_the_read_limit_says_to_walk_less() {
-    let repo = &bare("wide.git");
-    let id = |text: String| dekopon_git_provider::hash(text.as_bytes());
-    let unchanged: String = (1..20_000)
-        .map(|at| format!("100644 blob {}\tf{at:05}\n", id(at.to_string())))
-        .collect();
-    let mut parent: Option<String> = None;
-    for round in 0..40 {
-        let changed = id(format!("round {round}"));
-        let lines = format!("100644 blob {changed}\tf00000\n{unchanged}");
-        let root = piped(repo, &["mktree", "--missing"], lines.as_bytes(), &[]);
-        let parents: Vec<&str> = parent.iter().map(String::as_str).collect();
-        parent = Some(commit(repo, &root, &parents, "Step\n", "1700000000 +0000"));
-    }
-    set_ref(repo, "refs/heads/main", &parent.unwrap());
-    let args = ["log", "--format=%H", "--", "f00000"];
-    let got = refused(repo, &args, 128, "16 MiB");
-    assert!(message(&got).contains("-n N or a range as BASE..HEAD"));
-    same(repo, &["log", "--format=%H", "-n", "2", "--", "f00000"]);
-    same(
-        repo,
-        &["log", "--format=%H", "main~3..main", "--", "f00000"],
-    );
-}
-
-#[test]
-fn stats_count_every_range_read() {
-    let repo = pr976();
-    let got = run(repo, &refs(&study(&[BASE, HEAD])));
-    assert!(got.error.is_none());
-    assert!(got.stats.read_bytes > 0 && got.stats.read_bytes < READ_LIMIT);
-    assert!(got.stats.reads > 0 && got.stats.calls >= got.stats.reads);
-    let narrow = run(repo, &refs(&study(&[BASE, HEAD, "--", PATHS[8]])));
-    assert!(narrow.stats.read_bytes < got.stats.read_bytes);
 }
 
 /// The study's sweep: `diff c~1 c` for the last 500 first-parent, non-merge commits of main at
@@ -2627,29 +2565,15 @@ fn study_sweep() {
         .map(str::to_owned)
         .collect();
     assert_eq!(commits.len(), 500);
-    let pr = run(&repo, &refs(&study(&[BASE, HEAD])));
-    println!(
-        "pr976 diff: {} bytes out, {} bytes read in {} calls ({} reads)",
-        pr.stdout.len(),
-        pr.stats.read_bytes,
-        pr.stats.calls,
-        pr.stats.reads
-    );
     let mut zero_context = 0;
     let mut identical = 0;
     let mut refusals = Vec::new();
-    let mut worst = (0_u64, 0_u32, String::new());
-    let mut all = Vec::new();
     for commit in &commits {
         let parent = format!("{commit}~1");
         let args = study(&[&parent, commit]);
         let args = refs(&args);
         let expected = native(&repo, &args);
         let got = run(&repo, &args);
-        all.push((got.stats.read_bytes, got.stats.calls));
-        if got.stats.read_bytes > worst.0 {
-            worst = (got.stats.read_bytes, got.stats.calls, commit.clone());
-        }
         for flags in [&["-U0"][..], &["-U0", "--numstat"]] {
             let mut args = study(flags);
             args.extend([parent.clone(), commit.clone()]);
@@ -2677,36 +2601,12 @@ fn study_sweep() {
         "sweep -U0 and -U0 --numstat: {zero_context} of {} byte-identical",
         commits.len()
     );
-    println!(
-        "most read: {} bytes in {} calls, {}",
-        worst.0, worst.1, worst.2
-    );
-    let mut bytes: Vec<u64> = all.iter().map(|(bytes, _)| *bytes).collect();
-    let mut calls: Vec<u32> = all.iter().map(|(_, calls)| *calls).collect();
-    bytes.sort_unstable();
-    calls.sort_unstable();
-    let pick = |len: usize, q: usize| (len * q / 100).min(len - 1);
-    println!(
-        "read bytes p50 {} p95 {} max {}; calls p50 {} p95 {} max {}",
-        bytes[pick(bytes.len(), 50)],
-        bytes[pick(bytes.len(), 95)],
-        bytes[bytes.len() - 1],
-        calls[pick(calls.len(), 50)],
-        calls[pick(calls.len(), 95)],
-        calls[calls.len() - 1]
-    );
     for refusal in &refusals {
         println!("refused {refusal}");
     }
-    let long = same(
+    same(
         &repo,
         &["log", "--format=%H %s", &format!("v0.9.0..{main}")],
-    );
-    println!(
-        "log v0.9.0..main: {} commits, {} bytes read in {} calls",
-        long.stdout.iter().filter(|&&byte| byte == b'\n').count(),
-        long.stats.read_bytes,
-        long.stats.calls
     );
     for args in [
         vec!["log"],
@@ -2722,21 +2622,12 @@ fn study_sweep() {
             "main",
         ],
     ] {
-        let got = same(&repo, &args);
-        println!(
-            "{args:?}: {} bytes out, {} bytes read in {} calls",
-            got.stdout.len(),
-            got.stats.read_bytes,
-            got.stats.calls
-        );
+        same(&repo, &args);
     }
-    let mut blob_bytes = 0;
     for path in PATHS {
         for rev in [BASE, HEAD] {
-            let got = same(&repo, &["show", &format!("{rev}:{path}")]);
-            blob_bytes = blob_bytes.max(got.stats.read_bytes);
+            same(&repo, &["show", &format!("{rev}:{path}")]);
         }
     }
-    println!("24 blobs byte-identical; the most one show read: {blob_bytes} bytes");
     assert_eq!(identical, commits.len());
 }

@@ -5,7 +5,7 @@
   "capabilities": [
     {
       "id": "git.read",
-      "description": "Run git rev-parse, log [-- PATH], show COMMIT or REV:PATH, diff or status on a repository in the workspace, read-only, within the per-call workspace read budget",
+      "description": "Run git rev-parse, log [-- PATH], show COMMIT or REV:PATH, diff or status on a repository in the workspace, read-only",
       "effect": "read-only",
       "risk": "Low",
       "inputSchema": {

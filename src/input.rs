@@ -2,7 +2,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::GitError;
-use crate::pool::{FETCH_LIMITS, Limits, READ_LIMITS};
 
 /// The read-only git commands `git.read` runs.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
@@ -35,23 +34,6 @@ impl ReadCommand {
             Self::Show => "; for part of a commit, use git diff COMMIT~1 COMMIT -- PATH",
             Self::Diff => "; narrow it, for example with -- PATH",
             Self::Status => "; for part of a checkout, use git status -- PATH",
-        }
-    }
-
-    /// What one call may spend. `status` reads every tracked file, as many as a checkout wrote.
-    pub(crate) const fn limits(self) -> Limits {
-        let hint = self.narrower();
-        match self {
-            Self::RevParse | Self::Log | Self::Show | Self::Diff => Limits {
-                hint,
-                ..READ_LIMITS
-            },
-            Self::Status => Limits {
-                read_bytes: FETCH_LIMITS.read_bytes,
-                calls: FETCH_LIMITS.calls,
-                hint,
-                ..READ_LIMITS
-            },
         }
     }
 }

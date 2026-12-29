@@ -389,16 +389,8 @@ fn run(
     args: &[&str],
 ) -> FetchOutcome {
     let outcome = start(pool, &fx.origin(), dir, command, args);
-    let ended = pool
-        .finish(outcome.error.is_none())
+    pool.finish(outcome.error.is_none())
         .expect("the queue applies");
-    if outcome.error.is_none() {
-        assert_eq!(
-            (u64::from(outcome.stats.calls), outcome.stats.write_bytes),
-            (ended.operations, ended.write_bytes),
-            "the provider counts its budget as the broker does"
-        );
-    }
     outcome
 }
 
@@ -750,6 +742,123 @@ fn a_non_bare_clone_checks_out_head_and_reads_through_git_read() {
     assert_eq!(read.stdout, native(&theirs, &["log", "--format=%H %s"]).0);
 }
 
+/// Eight blobs shared across the tree keep the pack small while the checkout reads and
+/// writes more than 250 MiB. Store them uncompressed to make the read volume predictable.
+#[test]
+fn a_large_clone_checks_out_all_its_files() {
+    let fx = fixture();
+    let repo = fx.dir("srv/acme/large.git");
+    ok(&repo, &["init", "-q", "--bare", "-b", "main"]);
+    ok(&repo, &["config", "core.compression", "0"]);
+    let blobs: Vec<_> = ('a'..='h')
+        .map(|c| {
+            make_object(
+                &repo,
+                &["hash-object", "-w", "--stdin"],
+                &c.to_string().repeat(2 * 1024 * 1024),
+            )
+        })
+        .collect();
+    let entries: String = blobs
+        .iter()
+        .cycle()
+        .take(128)
+        .enumerate()
+        .map(|(i, id)| format!("100644 blob {id}\tf{i:03}\n"))
+        .collect();
+    let tree = make_object(&repo, &["mktree"], &entries);
+    let head = make_object(&repo, &["commit-tree", &tree], "large\n");
+    ok(&repo, &["update-ref", "HEAD", &head]);
+
+    let root = fx.dir("pool");
+    let pool = Dir::with_quota(
+        &root,
+        Quota {
+            max_bytes: 320 * 1024 * 1024,
+            ..Quota::DEFAULT
+        },
+    );
+    succeeded(&start(
+        &pool,
+        &fx.origin(),
+        None,
+        FetchCommand::Clone,
+        &["--depth", "1", "acme/large"],
+    ));
+    let ended = pool.finish(true).unwrap();
+    println!(
+        "{} bytes read, {} written",
+        ended.read_bytes, ended.write_bytes
+    );
+    assert!(ended.read_bytes > 250 * 1024 * 1024);
+    assert!(ended.write_bytes > 250 * 1024 * 1024);
+    let app = root.join("large");
+    assert_eq!(ok(&app, &["rev-parse", "HEAD"]), head);
+    assert_eq!(ok(&app, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_damaged_or_truncated_pack_leaves_no_clone() {
+    struct Pack(Vec<u8>);
+    impl Transport for Pack {
+        fn send(&self, request: Request) -> Result<Response, HttpError> {
+            if !request
+                .body
+                .get(4..)
+                .is_some_and(|body| body.starts_with(b"command=fetch"))
+            {
+                return Loopback::new().send(request);
+            }
+            // Keep the sideband framing valid even when the pack is short.
+            let mut body = format!("000dpackfile\n{:04x}\x01", self.0.len() + 5).into_bytes();
+            body.extend(&self.0);
+            body.extend(b"0000");
+            Ok(Response {
+                status: 200,
+                headers: vec![],
+                body,
+            })
+        }
+    }
+
+    let fx = fixture();
+    let repo = fx.dir("srv/acme/tiny.git");
+    ok(&repo, &["init", "-q", "-b", "main"]);
+    write(&repo.join("file"), b"content\n");
+    commit_all(&repo, "tiny", 1_700_000_000);
+    let (mut pack, _, status) = native(&repo, &["pack-objects", "--stdout", "--all"]);
+    assert_eq!(status, 0);
+    let mut damaged = pack.clone();
+    // Set the reserved DEFLATE block type just past the first object's zlib header.
+    let first = gix_pack::data::Entry::from_bytes(&pack[12..], 12, gix_hash::Kind::Sha1).unwrap();
+    damaged[12 + first.header_size() + 2] |= 0b110;
+    pack.pop();
+
+    let root = fx.dir("pool");
+    let pool = Dir::new(&root);
+    let input = FetchInput {
+        repository: None,
+        command: FetchCommand::Clone,
+        args: vec!["acme/tiny".into()],
+    };
+    for bytes in [damaged, pack] {
+        let outcome = run_fetch(
+            &pool,
+            &Pack(bytes),
+            &Base::parse(&fx.origin()).unwrap(),
+            &input,
+        );
+        let (code, message) = failed(&outcome);
+        assert_eq!(code, 128);
+        assert!(
+            message.starts_with("fatal: index-pack: inflate returned"),
+            "{message}"
+        );
+        assert_eq!(pool.finish(false).unwrap().write_bytes, 0);
+        assert!(pool_entries(&root).is_empty());
+    }
+}
+
 /// The fixture with branches and tags for `clone --branch`. `v1` is a tag that begins another
 /// tag's name, `both` a branch and a tag on different commits, and `file` a tag on a blob.
 fn named_fixture() -> Fixture {
@@ -945,13 +1054,8 @@ fn the_fetch_that_show_names_brings_the_patch() {
     let show = || {
         let got = git(&pool, Some("app.git"), &["show", &fx.head]);
         assert!(got.error.is_none(), "{:?}", got.error);
-        // Each command is its own call, and the pool counts one call at a time.
         let ended = pool.finish(true).expect("the read ends");
-        assert_eq!(
-            (u64::from(got.stats.calls), 0),
-            (ended.operations, ended.write_bytes),
-            "a read counts its budget as the broker does, and writes nothing"
-        );
+        assert_eq!(ended.write_bytes, 0);
         String::from_utf8(got.stdout).unwrap()
     };
     let before = show();
@@ -1716,7 +1820,7 @@ fn http_refusals_show_only_a_plain_reason_and_the_wait() {
             },
         );
         assert_eq!(result.traffic.requests, 1);
-        assert_eq!(result.stats.writes, 0);
+        assert_eq!(pool.finish(false).unwrap().write_bytes, 0);
         failed(&result)
     };
     let plain = "Text/Plain; charset=utf-8";
@@ -4200,18 +4304,17 @@ fn proof_of_concept() {
         } else {
             run_fetch(&pool, &loopback, &base_url, &input)
         };
-        pool.finish(outcome.error.is_none()).unwrap();
+        let ended = pool.finish(outcome.error.is_none()).unwrap();
         let elapsed = started.elapsed();
         let out = succeeded(&outcome);
         println!(
-            "git {command:?} {args:?}: {:.0} ms; {} requests, {} bytes received; workspace: {} calls, {} bytes read, {} bytes written in {} writes\n  {}",
+            "git {command:?} {args:?}: {:.0} ms; {} requests, {} bytes received; workspace: {} calls, {} bytes read, {} bytes written\n  {}",
             elapsed.as_secs_f64() * 1000.0,
             outcome.traffic.requests,
             outcome.traffic.received,
-            outcome.stats.calls,
-            outcome.stats.read_bytes,
-            outcome.stats.write_bytes,
-            outcome.stats.writes,
+            ended.operations,
+            ended.read_bytes,
+            ended.write_bytes,
             out.trim_end().replace('\n', "\n  ")
         );
         out
@@ -4835,9 +4938,8 @@ fn a_restore_of_a_directory_writes_only_what_was_edited() {
         assert!(out.starts_with("Updated 2 files "), "{out}");
         println!(
             "{} workspace calls, {} bytes read",
-            ended.operations, outcome.stats.read_bytes
+            ended.operations, ended.read_bytes
         );
-        assert_eq!(u64::from(outcome.stats.calls), ended.operations);
         assert!(ended.operations < 4_096, "{}", ended.operations);
         let wrote =
             [edited[0], edited[1], ".git/index"].map(|path| ("write", format!("app/{path}")));
@@ -5134,10 +5236,8 @@ fn status_refuses_a_bare_repository_and_names_what_it_takes() {
     assert!(message.contains("git status: glob"), "{message}");
 }
 
-/// A checkout past `git.read`'s own 16 MiB and 4,096 calls is read whole. One file past what a
-/// call may read is refused before any of it is read, and the refusal's way out works.
 #[test]
-fn status_reads_a_large_checkout_and_names_a_part_of_one_too_large() {
+fn status_reads_a_large_checkout_or_part_of_it() {
     let tmp = TempDir::new("large");
     let app = tmp.0.join("app");
     std::fs::create_dir_all(&app).unwrap();
@@ -5157,37 +5257,9 @@ fn status_reads_a_large_checkout_and_names_a_part_of_one_too_large() {
     let got = status(&[]);
     assert!(got.error.is_none(), "{:?}", got.error);
     assert_eq!(got.stdout, b" M src/d7/f47.rs\n");
-    println!("{:?}", got.stats);
-    assert!(got.stats.read_bytes > dekopon_git_provider::READ_LIMIT);
-    assert!(got.stats.calls > dekopon_git_provider::CALL_LIMIT);
-    let part = status(&["--", "src/d7"]);
-    assert_eq!(part.stdout, b" M src/d7/f47.rs\n");
-    assert!(part.stats.calls < got.stats.calls / 10);
-
-    let size = 262_144_001;
-    let huge = std::fs::File::create(app.join("huge")).unwrap();
-    huge.set_len(size).unwrap();
-    // The index entry's size is right, so only the bytes could tell whether it was edited.
-    let blob = ok(&app, &["rev-parse", "HEAD:src/d0/f0.rs"]);
-    let entry = format!("100644,{blob},huge");
-    ok(&app, &["update-index", "--add", "--cacheinfo", &entry]);
-    let index = app.join(".git/index");
-    let mut bytes = std::fs::read(&index).unwrap();
-    let name = bytes.windows(5).position(|at| at == b"huge\0").unwrap();
-    bytes[name - 26..name - 22].copy_from_slice(&u32::try_from(size).unwrap().to_be_bytes());
-    std::fs::write(&index, bytes).unwrap();
-    let got = status(&["--", "huge"]);
-    let error = got.error.expect("past the limit");
-    assert_eq!(error.status(), 128);
-    assert!(!error.keeps_output());
-    assert_eq!(
-        error.to_string(),
-        format!(
-            "fatal: reading {size} bytes of 'app/huge' would take this git call past the 250 MiB (262144000 bytes) one invocation may read from the workspace ({} read so far); for part of a checkout, use git status -- PATH",
-            got.stats.read_bytes
-        )
-    );
-    assert_eq!(status(&["--", "src/d7"]).stdout, b" M src/d7/f47.rs\n");
+    let part = status(&["--", "src/d0"]);
+    assert!(part.error.is_none(), "{:?}", part.error);
+    assert!(part.stdout.is_empty());
 }
 
 /// `-C /repo` is `-C repo`, for a read and for a fetch, typed as `git.read` and `git.fetch` take

@@ -1,6 +1,3 @@
-use std::cell::Cell;
-use std::rc::Rc;
-
 use dekopon_provider_sdk::provider::workspace::{
     self, DirEntry, EntryKind, EntryStat, Expect, Failure, File, Listing, PoolUsage, QuotaLimit,
     StageFrom, StagedFile, StorageError,
@@ -9,43 +6,9 @@ use dekopon_provider_sdk::provider::{Storage, Workspace};
 
 use crate::error::GitError;
 
-pub const READ_LIMIT: u64 = 16 * 1024 * 1024;
-pub const CALL_LIMIT: u32 = 4_096;
 const READ_CALL_BYTES: u64 = 256 * 1024;
 const WRITE_CALL_BYTES: usize = 1024 * 1024;
 const LIST_ENTRIES: u32 = 1_024;
-
-/// What one invocation may spend on the workspace. `git.read` keeps the broker's defaults;
-/// `git.fetch` takes the pool-sized caps the owner set for clones (D2), and `status` reads as
-/// much as a checkout wrote.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Limits {
-    pub read_bytes: u64,
-    pub write_bytes: u64,
-    pub calls: u32,
-    pub object_bytes: u64,
-    pub(crate) hint: &'static str,
-}
-
-pub const READ_LIMITS: Limits = Limits {
-    read_bytes: READ_LIMIT,
-    write_bytes: 0,
-    calls: CALL_LIMIT,
-    object_bytes: crate::odb::OBJECT_CAP,
-    hint: "",
-};
-
-pub const FETCH_LIMITS: Limits = Limits {
-    read_bytes: 262_144_000,
-    write_bytes: 262_144_000,
-    calls: 400_000,
-    object_bytes: crate::pack::FETCH_OBJECT_CAP,
-    hint: "",
-};
-
-fn mib(bytes: u64) -> String {
-    format!("{} MiB ({bytes} bytes)", bytes / 1024 / 1024)
-}
 
 /// A change the broker holds until the call exits 0: then every queued change applies, or none
 /// does. The SDK's own `Op`, over any [`Pool`]'s file handle.
@@ -65,22 +28,14 @@ pub enum Op<F> {
 }
 
 impl<F> Op<F> {
-    fn path(&self) -> &str {
+    /// Space in the batch for the path and any file contents.
+    fn cost(&self) -> usize {
         match self {
             Self::CreateDirectory(path)
             | Self::PruneDirectory(path)
-            | Self::Remove { path, .. }
-            | Self::Write { path, .. } => path,
+            | Self::Remove { path, .. } => path.len(),
+            Self::Write { path, bytes, .. } => path.len() + bytes.len(),
         }
-    }
-
-    /// What the change takes from the call's write budget: its path beside its bytes.
-    fn cost(&self) -> usize {
-        self.path().len()
-            + match self {
-                Self::Write { bytes, .. } => bytes.len(),
-                Self::CreateDirectory(_) | Self::PruneDirectory(_) | Self::Remove { .. } => 0,
-            }
     }
 }
 
@@ -182,21 +137,11 @@ impl Pool for Storage<Workspace> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Stats {
-    pub read_bytes: u64,
-    pub calls: u32,
-    pub reads: u32,
-    pub write_bytes: u64,
-    pub writes: u32,
-}
-
 // Every path read is the repository directory joined to a path built from git's layout or a ref name that passed refname_ok.
 pub(crate) struct Io<'a, P: Pool> {
     pool: &'a P,
     gitdir: String,
-    stats: Rc<Cell<Stats>>,
-    limits: Limits,
+    pub(crate) object_cap: u64,
 }
 
 /// A file's handle and the bytes read through it.
@@ -216,48 +161,23 @@ pub(crate) fn join(dir: &str, rel: &str) -> String {
 }
 
 impl<'a, P: Pool> Io<'a, P> {
-    pub(crate) fn with_limits(pool: &'a P, gitdir: String, limits: Limits) -> Self {
+    pub(crate) fn new(pool: &'a P, object_cap: u64) -> Self {
         Self {
             pool,
-            gitdir,
-            stats: Rc::new(Cell::new(Stats::default())),
-            limits,
+            gitdir: String::new(),
+            object_cap,
         }
     }
 
-    /// The same pool and budget, rooted at another directory.
     pub(crate) fn at(&self, dir: &str) -> Self {
         Self {
-            pool: self.pool,
             gitdir: dir.to_owned(),
-            stats: Rc::clone(&self.stats),
-            limits: self.limits,
+            ..*self
         }
-    }
-
-    pub(crate) fn stats(&self) -> Stats {
-        self.stats.get()
-    }
-
-    pub(crate) const fn limits(&self) -> Limits {
-        self.limits
     }
 
     pub(crate) fn path(&self, rel: &str) -> String {
         join(&self.gitdir, rel)
-    }
-
-    fn call(&self, path: &str) -> Result<(), GitError> {
-        let mut stats = self.stats.get();
-        if stats.calls >= self.limits.calls {
-            return Err(GitError::limit(format!(
-                "reading '{path}' would take this git call past the {} workspace calls one invocation may make{}",
-                self.limits.calls, self.limits.hint
-            )));
-        }
-        stats.calls += 1;
-        self.stats.set(stats);
-        Ok(())
     }
 
     fn failed(path: &str, error: &StorageError) -> GitError {
@@ -271,7 +191,6 @@ impl<'a, P: Pool> Io<'a, P> {
     /// `DIR/FILE` where its tree turns the file `DIR` into a directory.
     pub(crate) fn stat(&self, rel: &str) -> Result<Option<EntryStat>, GitError> {
         let path = self.path(rel);
-        self.call(&path)?;
         match self.pool.stat(&path) {
             Ok(stat) => Ok(stat),
             Err(StorageError {
@@ -284,7 +203,6 @@ impl<'a, P: Pool> Io<'a, P> {
 
     pub(crate) fn open(&self, rel: &str) -> Result<Option<Opened<P::File>>, GitError> {
         let path = self.path(rel);
-        self.call(&path)?;
         let file = match self.pool.open(&path) {
             Ok(file) => file,
             Err(StorageError {
@@ -293,7 +211,6 @@ impl<'a, P: Pool> Io<'a, P> {
             }) => return Ok(None),
             Err(error) => return Err(Self::failed(&path, &error)),
         };
-        self.call(&path)?;
         let size = self
             .pool
             .size(&file)
@@ -308,7 +225,6 @@ impl<'a, P: Pool> Io<'a, P> {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, GitError> {
-        self.affords(rel, len)?;
         let mut out = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
         self.read_each(file, rel, offset, len, &mut |chunk| {
             out.extend_from_slice(chunk);
@@ -325,20 +241,14 @@ impl<'a, P: Pool> Io<'a, P> {
         len: u64,
         each: &mut dyn FnMut(&[u8]),
     ) -> Result<(), GitError> {
-        self.affords(rel, len)?;
+        let path = self.path(rel);
         let mut done = 0;
         while done < len {
-            let path = self.path(rel);
-            self.call(&path)?;
             let want = (len - done).min(READ_CALL_BYTES);
             let chunk = self
                 .pool
                 .read_at(file, offset + done, u32::try_from(want).unwrap_or(u32::MAX))
                 .map_err(|error| Self::failed(&path, &error))?;
-            let mut stats = self.stats.get();
-            stats.read_bytes += chunk.len() as u64;
-            stats.reads += 1;
-            self.stats.set(stats);
             if chunk.is_empty() {
                 return Err(GitError::fatal(format!(
                     "'{path}' ended at {} bytes, before {} were read",
@@ -348,20 +258,6 @@ impl<'a, P: Pool> Io<'a, P> {
             }
             each(&chunk);
             done += chunk.len() as u64;
-        }
-        Ok(())
-    }
-
-    // The budget is checked before the host call so the refusal names the limit instead of the host failing the invocation.
-    fn affords(&self, rel: &str, len: u64) -> Result<(), GitError> {
-        let used = self.stats.get().read_bytes;
-        if used.saturating_add(len) > self.limits.read_bytes {
-            return Err(GitError::limit(format!(
-                "reading {len} bytes of '{}' would take this git call past the {} one invocation may read from the workspace ({used} read so far){}",
-                self.path(rel),
-                mib(self.limits.read_bytes),
-                self.limits.hint
-            )));
         }
         Ok(())
     }
@@ -385,7 +281,6 @@ impl<'a, P: Pool> Io<'a, P> {
         let mut entries = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
-            self.call(&path)?;
             let page = match self.pool.list(&path, cursor.as_deref()) {
                 Ok(page) => page,
                 Err(StorageError {
@@ -400,22 +295,6 @@ impl<'a, P: Pool> Io<'a, P> {
                 None => return Ok(Some(entries)),
             }
         }
-    }
-
-    fn spend_write(&self, path: &str, len: u64) -> Result<(), GitError> {
-        let used = self.stats.get().write_bytes;
-        if used.saturating_add(len) > self.limits.write_bytes {
-            return Err(GitError::limit(format!(
-                "writing {len} bytes to '{path}' would take this git call past the {} one invocation may write to the workspace ({used} written so far){}",
-                mib(self.limits.write_bytes),
-                self.limits.hint
-            )));
-        }
-        let mut stats = self.stats.get();
-        stats.write_bytes += len;
-        stats.writes += 1;
-        self.stats.set(stats);
-        Ok(())
     }
 
     /// Writes a whole file through a staged write, published at once. Any failure discards the
@@ -459,28 +338,20 @@ impl<'a, P: Pool> Io<'a, P> {
     /// Stages `bytes` at `rel`. Any failure discards the staged bytes.
     fn stage_whole(&self, rel: &str, bytes: &[u8]) -> Result<P::Staged, GitError> {
         let path = self.path(rel);
-        self.call(&path)?;
         let staged = self
             .pool
             .stage(&path)
             .map_err(|error| write_failed(&error))?;
-        let written = (|| {
-            for (at, chunk) in bytes.chunks(WRITE_CALL_BYTES).enumerate() {
-                self.call(&path)?;
-                self.spend_write(&path, chunk.len() as u64)?;
-                self.pool
-                    .write_at(&staged, (at * WRITE_CALL_BYTES) as u64, chunk)
-                    .map_err(|error| write_failed(&error))?;
-            }
-            self.call(&path)
-        })();
-        match written {
-            Ok(()) => Ok(staged),
-            Err(error) => {
+        for (at, chunk) in bytes.chunks(WRITE_CALL_BYTES).enumerate() {
+            if let Err(error) = self
+                .pool
+                .write_at(&staged, (at * WRITE_CALL_BYTES) as u64, chunk)
+            {
                 self.pool.discard(staged);
-                Err(error)
+                return Err(write_failed(&error));
             }
         }
+        Ok(staged)
     }
 
     /// Creates the directory and any missing parents; an existing directory is fine.
@@ -497,7 +368,6 @@ impl<'a, P: Pool> Io<'a, P> {
                     "cannot create directory '{path}': a file is in the way"
                 )));
             }
-            self.call(&path)?;
             match self.pool.create_directory(&path) {
                 Ok(())
                 | Err(StorageError {
@@ -513,7 +383,6 @@ impl<'a, P: Pool> Io<'a, P> {
     /// Creates one directory whose parent exists.
     pub(crate) fn create_directory(&self, rel: &str) -> Result<(), GitError> {
         let path = self.path(rel);
-        self.call(&path)?;
         self.pool
             .create_directory(&path)
             .map_err(|error| write_failed(&error))
@@ -521,7 +390,6 @@ impl<'a, P: Pool> Io<'a, P> {
 
     pub(crate) fn remove(&self, rel: &str) -> Result<(), GitError> {
         let path = self.path(rel);
-        self.call(&path)?;
         match self.pool.remove(&path) {
             Ok(())
             | Err(StorageError {
@@ -532,9 +400,8 @@ impl<'a, P: Pool> Io<'a, P> {
         }
     }
 
-    pub(crate) fn usage(&self) -> Result<PoolUsage, GitError> {
-        self.call("")?;
-        Ok(self.pool.usage())
+    pub(crate) fn usage(&self) -> PoolUsage {
+        self.pool.usage()
     }
 }
 
@@ -561,14 +428,12 @@ impl<P: Pool> Batch<'_, '_, P> {
                 expect,
             } if cost > WRITE_CALL_BYTES => {
                 let staged = self.io.at("").stage_whole(&path, &bytes)?;
-                self.io.spend_write(&path, path.len() as u64)?;
                 self.io
                     .pool
                     .commit(staged, expect)
                     .map_err(|error| write_failed(&error))
             }
             op => {
-                self.io.spend_write(op.path(), cost as u64)?;
                 self.size += cost;
                 self.ops.push(op);
                 Ok(())
@@ -577,12 +442,9 @@ impl<P: Pool> Batch<'_, '_, P> {
     }
 
     pub(crate) fn flush(&mut self) -> Result<(), GitError> {
-        let Some(first) = self.ops.first() else {
+        if self.ops.is_empty() {
             return Ok(());
-        };
-        // The SDK asks the pool for its limit on one call, then queues.
-        self.io.call(first.path())?;
-        self.io.call(first.path())?;
+        }
         self.size = 0;
         self.io
             .pool

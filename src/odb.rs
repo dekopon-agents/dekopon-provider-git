@@ -9,7 +9,7 @@ use crate::error::GitError;
 use crate::pool::{Io, Pool};
 
 pub const OBJECT_CAP: u64 = 8 * 1024 * 1024;
-// Read-ahead grows only on sequential reads: fixed read-ahead pushed scattered blob reads past the 16 MiB budget.
+// Read-ahead grows only on sequential reads to avoid extra work on scattered blobs.
 const AHEAD_MIN: u64 = 4 * 1024;
 const AHEAD_MAX: u64 = 64 * 1024;
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -283,10 +283,7 @@ impl<'a, P: Pool> Odb<'a, P> {
             } else {
                 0
             };
-            let mut want = (len + pack.ahead).min(pack.data_end - at);
-            if io.stats().read_bytes + want > io.limits().read_bytes {
-                want = len;
-            }
+            let want = (len + pack.ahead).min(pack.data_end - at);
             let window = io.read(&pack.file, &pack.rel, at, want)?;
             pack.last = (at, at + want);
             if pack.windows.len() == WINDOWS {
@@ -316,11 +313,7 @@ impl<'a, P: Pool> Odb<'a, P> {
                 Header::OfsDelta { base_distance } => {
                     chain.push((
                         at,
-                        inflate(
-                            &data,
-                            entry.decompressed_size,
-                            self.io.limits().object_bytes,
-                        )?,
+                        inflate(&data, entry.decompressed_size, self.io.object_cap)?,
                     ));
                     at = entry
                         .checked_base_pack_offset(base_distance)
@@ -331,11 +324,7 @@ impl<'a, P: Pool> Odb<'a, P> {
                 Header::RefDelta { base_id } => {
                     chain.push((
                         at,
-                        inflate(
-                            &data,
-                            entry.decompressed_size,
-                            self.io.limits().object_bytes,
-                        )?,
+                        inflate(&data, entry.decompressed_size, self.io.object_cap)?,
                     ));
                     if depth >= MAX_BASE_DEPTH {
                         return Err(corrupt("delta bases nest too deeply"));
@@ -350,11 +339,7 @@ impl<'a, P: Pool> Odb<'a, P> {
                         .ok_or_else(|| corrupt(format_args!("entry at {at}")))?;
                     let object = Object {
                         kind,
-                        data: Rc::new(inflate(
-                            &data,
-                            entry.decompressed_size,
-                            self.io.limits().object_bytes,
-                        )?),
+                        data: Rc::new(inflate(&data, entry.decompressed_size, self.io.object_cap)?),
                     };
                     self.remember(pack, at, &object);
                     break object;
@@ -370,7 +355,7 @@ impl<'a, P: Pool> Odb<'a, P> {
                 data: Rc::new(apply_delta_capped(
                     &object.data,
                     &delta,
-                    self.io.limits().object_bytes,
+                    self.io.object_cap,
                 )?),
             };
             self.remember(pack, at, &object);
@@ -413,7 +398,7 @@ impl<'a, P: Pool> Odb<'a, P> {
         let whole = inflate(
             &bytes,
             header as u64 + size,
-            self.io.limits().object_bytes + header as u64,
+            self.io.object_cap + header as u64,
         )?;
         Ok(Some(Object {
             kind,
