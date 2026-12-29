@@ -218,13 +218,7 @@ pub fn read<P: Pool>(pool: &P, input: &ReadInput) -> Outcome {
     let io = pool::Io::new(pool, OBJECT_CAP);
     let (location, opened) = match layout::discover(&io, &gitdir) {
         Ok(Some(location)) => {
-            let opened = if location.gitdir == location.common {
-                odb::Odb::open(io.at(&location.common), shown)
-            } else {
-                io.at(&location.gitdir).read_file("HEAD").map(|head| {
-                    odb::Odb::with_head(io.at(&location.common), head.unwrap_or_default())
-                })
-            };
+            let opened = odb::Odb::open_at(&io, &location, shown);
             (Some(location), opened)
         }
         Ok(None) => (None, odb::Odb::open(io.at(&gitdir), shown)),
