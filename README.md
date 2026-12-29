@@ -126,6 +126,8 @@ The provider places no cumulative byte or call limit on workspace access. The br
 
 ## Fetching
 
+[Try a restricted clone offline](examples/fetch/README.md). Start with an empty workspace, clone `acme/app` in three authenticated requests and see the broker refuse `acme/other` before HTTP.
+
 `git.fetch` brings a repository in from one origin, the owner's, over git's smart-HTTP protocol version 2, and checks revisions out into working trees in the workspace.
 
 ```json

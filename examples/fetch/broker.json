@@ -1,0 +1,44 @@
+{
+  "apiVersion": "dekopon.dev/brokerd/v1alpha1",
+  "socketPath": "broker.sock",
+  "policiesPath": "policies.cedar",
+  "secretMapPath": "secrets.json",
+  "providers": ["git-provider.wasm"],
+  "strict": true,
+  "identities": [{
+    "uid": 1000,
+    "principal": "gateway",
+    "actor": {"type": "service", "principal": "gateway"},
+    "attestor": {"namespaces": ["drn:slack:user:t0123abc:*"]}
+  }],
+  "principals": {"tester": {"subjects": ["drn:slack:user:t0123abc:u9xyz"]}},
+  "agents": {"reviewer": {"credentials": {"git": ["drn:secret:git/app"]}}},
+  "providerSettings": {"git": {"baseUrl": "http://127.0.0.1:8080"}},
+  "storage": {
+    "rootPath": "storage",
+    "maxRootBytes": 2147483648,
+    "maxNamespaceBytes": 67108864,
+    "maxFileBytes": 16777216,
+    "maxOpenHandles": 256
+  },
+  "capabilities": {
+    "git": {
+      "capabilities": {
+        "git.fetch": {
+          "constraints": {
+            "timeoutMs": 30000,
+            "storage": {"interface": "workspace", "access": "read-write", "scope": "shared-conversation"},
+            "http": {
+              "allowedHosts": ["127.0.0.1:8080"],
+              "allowPlaintextLoopback": true,
+              "allowedMethods": ["GET", "POST"],
+              "maxRequests": 3,
+              "maxRequestBytes": 1048576,
+              "maxResponseBytes": 4194304
+            }
+          }
+        }
+      }
+    }
+  }
+}
