@@ -16,19 +16,22 @@ The agent types git as usual: `git -C repos/app.git diff main topic -- src/`. `-
 
 ## What runs
 
-Except where noted below, stdout and exit status match native git under its default configuration. Reads ignore attributes and consult the origin configuration for fetch advice and the clone's size filter.
+Except where noted below, stdout and exit status match native git under its default configuration. Reads ignore attributes. They consult `core.bare` for a repository directory and the origin configuration for fetch advice and the clone's size filter.
 
-- **`rev-parse REV...`** accepts:
+- **`rev-parse [OPTIONS] [REV...]`** accepts:
   - revisions: refs, `HEAD`, `@`, full ids, unique abbreviations of at least 4 digits;
   - suffixes: `~N`, `^N`, `^{commit|tree|blob|tag|object}`, `^{}`;
   - `REV:PATH`, `A..B`, `^REV`, `REV^@`;
-  - `--verify`, `--short[=N]`.
+  - `--verify`, `--short[=N]`;
+  - `--is-shallow-repository`, `--is-bare-repository` and `--is-inside-work-tree` each print `true` or `false`;
+  - `--show-toplevel` prints the checkout path from the workspace root, with a leading `/` that `-C` accepts. It exits 128 in a bare repository;
+  - `--abbrev-ref` prints short names for the refs that follow. For example, `git -C repos/app rev-parse --is-shallow-repository --abbrev-ref HEAD` prints the shallow status, then the branch name or `HEAD` when detached. Queries and revisions print in argument order, except that `--verify` and `--short` hold their single revision until the end.
 - **`log [OPTIONS] [REV | ^REV | A..B]... [-- PATH...]`** walks commits as git's default date-ordered walk does.
   - Formats: `--oneline`, `--pretty=`/`--format=` with `oneline`, `short`, `medium` (the default), `full`, `fuller`, or a `format:`/`tformat:` string.
   - `--date=short`, `iso` or `iso-strict` sets the style of every date it prints, `%ad` and `%cd` included.
-  - Placeholders: `%H %h %T %t %P %p %an %ae %ad %at %ai %aI %as`, the same for the committer (`%c…`), `%s %b %B %n %% %xNN`.
+  - Placeholders: `%H %h %T %t %P %p %D %d %an %ae %ad %at %ai %aI %as`, the same for the committer (`%c…`), `%s %b %B %n %% %xNN`.
   - Options: `-n N`, `-N`, `--max-count`, `--skip`, `--first-parent`, `--merges`, `--no-merges`, `--reverse`, `--abbrev-commit`.
-  - `--decorate` prints the names of the branches and tags at each commit, and `grafted` where a shallow clone ends. `--all` starts from every ref and `HEAD`.
+  - `--decorate` prints the names of the branches and tags at each commit, and `grafted` where a shallow clone ends. In `git -C repos/app log --format='%H %D %s'`, `%D` prints these names as `HEAD -> main, tag: v1`. `%d` adds a leading space and parentheses, as in `%h%d`. Both print nothing on a commit without names. `--all` starts from every ref and `HEAD`.
   - With `-- PATH...` it lists the commits that changed those paths, with git's default history simplification. A PATH is as for `diff`. The list stops where a file was moved to its name: `git show` of that commit names the old one.
   - On a shallow clone the oldest commit is listed for every path it holds, as native git does. When the walk reaches a commit where the clone was cut, one line on stderr says so and gives the command that brings older history: `git log: this clone stops here (1 commit). For older history: git -C repos/app.git fetch --deepen 200 origin SHA`. The count is of the commits walked, printed or not. Stdout and the exit status don't change.
 - **`show [OPTIONS] [COMMIT | REV:PATH]...`** prints a commit's header, message and patch against its first parent, or against the empty tree for a root commit. `REV:PATH` prints a blob, or a tree's listing. Several objects are printed in order; without one, it shows `HEAD`. A merge prints no patch. OPTIONS are:
@@ -81,10 +84,10 @@ Native git accepts each of these. This provider refuses it with exit 129 and a m
 - three or more revisions to `diff`;
 - a pathspec on `show`. Use `diff COMMIT~1 COMMIT -- PATH`;
 - `show` of an annotated tag (use `show 'TAG^{commit}'`) or a range, and its other options, among them `--name-only` and `--numstat`. Use `diff --name-status COMMIT~1 COMMIT`;
-- `rev-parse` options other than `--verify` and `--short`;
+- `rev-parse` options other than those above, including `rev-parse --git-dir`. Use `--show-toplevel` for the checkout;
 - `status` options other than the three above, among them `-b`, `-z`, `-u`, `--ignored` and `--porcelain=v2`;
 - `--check` in `show`. Use `diff --check COMMIT~1 COMMIT`;
-- `log` options other than those above, `--decorate=` with a value, `--date` styles other than the three, and the placeholders `%ar`, `%d`, `%C(…)`, `%G?` and the like.
+- `log` options other than those above, `--decorate=` with a value, `--date` styles other than the three, and the placeholders `%ar`, `%C(…)`, `%G?` and the like.
 
 Other differences:
 
@@ -119,7 +122,7 @@ The provider places no cumulative byte or call limit on workspace access. The br
 - Pack indexes direct range reads. Each `.idx` file takes about 28 bytes per object to read.
 - Pack entries are read by exact extent. Read-ahead grows only while reads run in sequence, as in a commit walk.
 - Finding renames reads every added and deleted file, even for `--name-only`. A refusal there names `--no-renames`, which skips it.
-- `--decorate` and `--all` read every ref and what it points at. Past a limit, leave `--decorate` out, or name the branches instead of `--all`.
+- `--decorate`, `%D` and `%d` read every ref. Omit all three to skip the decoration scan. `--all` separately reads every ref and what it points at. To skip that walk, name the branches instead.
 - `status` lists directories and reads tracked files whose sizes match the index. Use `git status -- PATH` to check part of the tree.
 - `log -- PATH` reads the trees on the way to PATH for each commit it walks. Past a limit, use `-n N` or a range.
 - `--stat` or `--numstat` together with a patch reads each changed blob larger than the 1 MiB object cache twice.

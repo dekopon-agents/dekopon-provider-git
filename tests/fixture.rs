@@ -99,7 +99,20 @@ fn written(outcome: &Outcome) -> &[u8] {
 
 #[track_caller]
 fn same(repo: &Path, args: &[&str]) -> Outcome {
-    let expected = native(repo, args);
+    let mut expected = native(repo, args);
+    if args.first() == Some(&"rev-parse") && args.contains(&"--show-toplevel") {
+        // Native git prints the host path. The provider's / is the workspace passed to run.
+        let root = repo.parent().unwrap().canonicalize().unwrap();
+        expected.stdout = expected
+            .stdout
+            .split_inclusive(|&byte| byte == b'\n')
+            .flat_map(|line| {
+                line.strip_prefix(root.as_os_str().as_encoded_bytes())
+                    .unwrap_or(line)
+            })
+            .copied()
+            .collect();
+    }
     let got = run(repo, args);
     assert_eq!(
         status(&got),
@@ -250,6 +263,177 @@ fn rev_parse_matches_native() {
         same(repo, &args);
     }
     refused(repo, &["rev-parse", "--all"], 129, "--all");
+}
+
+#[test]
+fn rev_parse_describes_the_checkout_as_native() {
+    let (origin, _) = moves();
+    let root = tmp().join("fixture/queries");
+    if root.exists() {
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    std::fs::create_dir_all(&root).unwrap();
+    let url = format!("file://{}", origin.display());
+    piped(&root, &["clone", "-q", &url, "repo"], b"", &[]);
+    piped(&root, &["clone", "-q", "--bare", &url, "bare"], b"", &[]);
+    piped(
+        &root,
+        &["clone", "-q", "--depth=2", &url, "shallow"],
+        b"",
+        &[],
+    );
+    let repo = root.join("repo");
+    piped(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--relative-paths",
+            "-b",
+            "topic",
+            "../linked",
+            "HEAD~1",
+        ],
+        b"",
+        &[],
+    );
+    let queries = [
+        "rev-parse",
+        "--is-shallow-repository",
+        "HEAD",
+        "--is-bare-repository",
+        "--abbrev-ref",
+        "HEAD",
+        "--is-inside-work-tree",
+    ];
+    same(&repo.join(".git"), &queries);
+    for name in ["repo", "bare", "shallow", "linked"] {
+        let checkout = root.join(name);
+        same(&checkout, &queries);
+        same(&checkout, &["log", "--format=%H %D %s"]);
+        let top = same(&checkout, &["rev-parse", "--show-toplevel"]);
+        let mixed = [
+            "rev-parse",
+            "HEAD",
+            "--show-toplevel",
+            "--abbrev-ref",
+            "HEAD",
+        ];
+        same(&checkout, &mixed);
+        if name == "bare" {
+            assert_eq!(
+                message(&top),
+                "fatal: this operation must be run in a work tree"
+            );
+            continue;
+        }
+        let path = std::str::from_utf8(&top.stdout)
+            .unwrap()
+            .strip_suffix('\n')
+            .unwrap();
+        let argv = ["-C", path, "log", "-1"].map(str::to_owned);
+        let CommandRunOutcome::Proposed {
+            capability, input, ..
+        } = provider::command::<GitProvider>(&argv, false)
+        else {
+            panic!("git -C {path} log -1");
+        };
+        assert_eq!(capability.as_str(), "git.read");
+        let got =
+            dekopon_git_provider::read(&Dir::new(&root), &serde_json::from_value(input).unwrap());
+        assert_eq!(status(&got), 0, "{}", message(&got));
+        assert_eq!(got.stdout, native(&checkout, &["log", "-1"]).stdout);
+    }
+    same(
+        &repo,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "@",
+            "origin/HEAD",
+            "origin/main",
+        ],
+    );
+    let unnamed = same(&repo, &["log", "-1", "--format=%D%d", "HEAD~2"]);
+    assert_eq!(unnamed.stdout, b"\n");
+    let top = git(&Dir::new(&repo), None, &["rev-parse", "--show-toplevel"]);
+    assert_eq!(top.stdout, b"/\n");
+    piped(&repo, &["checkout", "-q", "--detach"], b"", &[]);
+    same(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    same(&repo, &["log", "-1", "--format=%h%d"]);
+    let error = refused(&repo, &["rev-parse", "--git-dir"], 129, "--git-dir");
+    assert!(message(&error).contains("--show-toplevel"));
+}
+
+#[test]
+fn abbreviated_refs_and_log_decorations_match_native() {
+    let repo = shallow_clone("names.git");
+    for tag in ["v1", "v2"] {
+        piped(&repo, &["tag", tag], b"", &[]);
+    }
+    for args in [
+        &["rev-parse", "--abbrev-ref", "v1"][..],
+        &[
+            "rev-parse",
+            "HEAD",
+            "--abbrev-ref",
+            "HEAD",
+            "v1",
+            "refs/tags/v2",
+            "HEAD~1",
+        ],
+        &["rev-parse", "--abbrev-ref", "v1..HEAD"],
+        &[
+            "rev-parse",
+            "--verify",
+            "HEAD",
+            "--abbrev-ref",
+            "--is-shallow-repository",
+        ],
+        &["rev-parse", "--abbrev-ref", "missing"],
+        &["log", "--format=%H %D %s"],
+        &["log", "--no-decorate", "--pretty=format:%h%d|%D"],
+        &["log", "--decorate", "--format=%D%d"],
+        &["show", "-s", "--format=%D%d"],
+    ] {
+        same(&repo, args);
+    }
+    let head = same(&repo, &["log", "-1", "--format=%D"]);
+    assert_eq!(head.stdout, b"HEAD -> main, tag: v2, tag: v1\n");
+    piped(&repo, &["tag", "main"], b"", &[]);
+    let ambiguous = [
+        "rev-parse",
+        "--abbrev-ref",
+        "HEAD",
+        "main",
+        "refs/tags/main",
+    ];
+    let got = same(&repo, &ambiguous);
+    assert_eq!(
+        got.notice.as_deref(),
+        Some(native(&repo, &ambiguous).stderr.as_str())
+    );
+    refused(
+        &repo,
+        &["log", "--simplify-by-decoration"],
+        129,
+        "--simplify-by-decoration",
+    );
+    let error = refused(&repo, &["log", "--format=%ar"], 129, "%ar");
+    assert!(message(&error).contains("%D %d"));
+}
+
+#[test]
+fn only_requested_decorations_read_unrelated_tags() {
+    let repo = shallow_clone("tag-scan.git");
+    let id = "1".repeat(40);
+    set_ref(&repo, "refs/tags/broken", &id);
+    write(&repo.join("objects/11").join(&id[2..]), b"broken");
+    same(&repo, &["log", "--format=%D", "--format=%%D %%d %s"]);
+    for option in ["--format=%D", "--format=%d", "--decorate", "--all"] {
+        refused(&repo, &["log", option], 128, "corrupt");
+    }
 }
 
 #[test]
@@ -1880,6 +2064,8 @@ fn log_decorates_and_starts_from_every_ref_as_native() {
         &["--pretty=fuller"],
         &["--abbrev-commit"],
         &["--format=%h %ad %cd %ai %as"],
+        &["--format=%H %D %s"],
+        &["--pretty=format:%h%d %s"],
         &["--format="],
         &["--pretty=format:"],
     ];
