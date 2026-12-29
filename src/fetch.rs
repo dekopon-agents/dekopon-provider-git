@@ -14,7 +14,7 @@ use crate::index::{self, Entries, GITLINK, Tracked};
 use crate::layout::{self, Location};
 use crate::odb::{Odb, refname_ok};
 use crate::pack;
-use crate::pool::{FETCH_LIMITS, Io, Op, Pool, Stats, is_dir, join, limit_name};
+use crate::pool::{FETCH_LIMITS, Io, Limits, Op, Pool, Stats, is_dir, join, limit_name};
 use crate::remote::{Depth, Remote, Traffic, Transport, Want};
 use crate::repo;
 use crate::revs::Miss;
@@ -33,6 +33,17 @@ pub enum FetchCommand {
 }
 
 impl FetchCommand {
+    const fn limits(self) -> Limits {
+        let hint = match self {
+            Self::Checkout => "; check out fewer paths with checkout REV -- PATH...",
+            Self::Clone | Self::Fetch | Self::Worktree => "",
+        };
+        Limits {
+            hint,
+            ..FETCH_LIMITS
+        }
+    }
+
     pub(crate) fn parse(word: &str) -> Option<Self> {
         Some(match word {
             "clone" => Self::Clone,
@@ -84,7 +95,7 @@ pub fn run<P: Pool, T: Transport>(
     input: &FetchInput,
 ) -> FetchOutcome {
     let cwd = crate::input::directory(input.repository.as_deref());
-    let io = Io::with_limits(pool, String::new(), FETCH_LIMITS);
+    let io = Io::with_limits(pool, String::new(), input.command.limits());
     let mut ctx = Ctx {
         io,
         transport,
@@ -329,7 +340,10 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
 
     fn locate(&self) -> Result<Location, GitError> {
         layout::discover(&self.io, &self.cwd)?.ok_or_else(|| {
-            GitError::fatal("not a git repository (or any of the parent directories): .git")
+            layout::not_repository(
+                &self.io.at(&self.cwd),
+                if self.cwd.is_empty() { "." } else { &self.cwd },
+            )
         })
     }
 
@@ -412,12 +426,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             };
         }
         let head = find("HEAD").ok_or_else(|| GitError::fatal("You appear to have cloned an empty repository; this provider clones a repository with a HEAD"))?;
-        let branch = head
-            .symref_target
-            .as_deref()
-            .and_then(|target| target.strip_prefix("refs/heads/"))
-            .filter(|branch| refname_ok(&format!("refs/heads/{branch}")))
-            .map(str::to_owned);
+        let branch = head.branch().map(str::to_owned);
         Ok((head.id, Start::Head(branch)))
     }
 
@@ -608,12 +617,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                     })?;
                 shas.push(id);
             } else {
-                let full = if rev.starts_with("refs/") {
-                    rev.clone()
-                } else {
-                    format!("refs/{rev}")
-                };
-                if !refname_ok(&full) {
+                if !fetchable(rev) {
                     return Err(GitError::fatal(format!("invalid refspec '{rev}'")));
                 }
                 names.push(rev.clone());
@@ -629,6 +633,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 .iter()
                 .map(|id| (*id, format!("refs/fetched/{id}")))
                 .collect();
+            let mut default_branch = None;
             if !names.is_empty() {
                 let mut prefixes = Vec::new();
                 for name in &names {
@@ -642,7 +647,21 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                         .ok_or_else(|| {
                             GitError::fatal(format!("couldn't find remote ref {name}"))
                         })?;
-                    wants.push((hit.id, local_name(&hit.name)));
+                    let local = if hit.name == "HEAD" {
+                        let branch = hit.branch().ok_or_else(|| {
+                            let git = crate::run::git_command(Some(&self.cwd));
+                            GitError::fatal(format!(
+                                "remote HEAD does not name a branch. Run {git} fetch origin {}",
+                                hit.id
+                            ))
+                        })?;
+                        let tracking = format!("refs/remotes/origin/{branch}");
+                        default_branch = Some(tracking.clone());
+                        tracking
+                    } else {
+                        local_name(&hit.name)
+                    };
+                    wants.push((hit.id, local));
                 }
             }
             let fetched = remote.fetch(&Want {
@@ -656,10 +675,10 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 shallow: shallow.clone(),
                 depth,
             })?;
-            Ok::<_, GitError>((wants, fetched))
+            Ok::<_, GitError>((wants, default_branch, fetched))
         })();
         self.note(&remote);
-        let (wants, fetched) = result?;
+        let (wants, default_branch, fetched) = result?;
         let wire = fetched.pack.len();
         let (pack_bytes, indexed) = pack::index(fetched.pack, &mut |id| {
             Ok(odb
@@ -674,6 +693,9 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         repo::update_shallow(&common, &shallow, &fetched.shallow, &fetched.unshallow)?;
         for (id, name) in &wants {
             repo::write_ref(&common, name, id)?;
+        }
+        if let Some(target) = default_branch {
+            repo::write_symref(&common, "refs/remotes/origin/HEAD", &target)?;
         }
         self.out.push_str(&format!(
             "Fetched {} objects ({} bytes of pack) {} in {} requests, sending {} refs as haves; {} delta bases completed the pack from the repository.\n",
@@ -695,7 +717,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             Ok(id) => odb.peel(id, Kind::Commit),
             Err(miss @ Miss::Cut { .. }) => {
                 let repository = (!self.cwd.is_empty()).then_some(self.cwd.as_str());
-                Err(miss.error(rev, repository))
+                Err(miss.error(odb, rev, repository))
             }
             Err(_) => Ok(None),
         }
@@ -750,7 +772,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         // even where a tag of the same name resolves first as a revision.
         let local = format!("refs/heads/{rev}");
         let branch = if paths.is_empty() && refname_ok(&local) {
-            odb.refs()?.get(&local).copied()
+            odb.read_ref(&local, 0)?
         } else {
             None
         };
@@ -759,9 +781,10 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             None => self.commit_of(&mut odb, rev)?,
         }
         .ok_or_else(|| {
-            GitError::exit1(format!(
+            let error = GitError::exit1(format!(
                 "error: pathspec '{rev}' did not match any file(s) known to git"
-            ))
+            ));
+            odb.missing(rev, Some(&self.cwd), error)
         })?;
         let raw = odb
             .commit(&commit)?
@@ -792,6 +815,12 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             ));
         }
         self.report(&written, &worktree);
+        if paths.is_empty() && written.files == 0 && written.removed == 0 {
+            let git = crate::run::git_command(Some(&self.cwd));
+            self.out.push_str(&format!(
+                "Files you edited or deleted stay as they are: {git} status lists them, {git} checkout -- FILE restores one.\n"
+            ));
+        }
         Ok(())
     }
 
@@ -841,9 +870,13 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             .read_file("HEAD")?
             .unwrap_or_default();
         let mut odb = Odb::with_head(self.io.at(&location.common), head);
-        let commit = self
-            .commit_of(&mut odb, &rev)?
-            .ok_or_else(|| GitError::fatal(format!("invalid reference: {rev}")))?;
+        let commit = self.commit_of(&mut odb, &rev)?.ok_or_else(|| {
+            odb.missing(
+                &rev,
+                Some(&self.cwd),
+                GitError::fatal(format!("invalid reference: {rev}")),
+            )
+        })?;
         let raw = odb
             .commit(&commit)?
             .map(|commit| commit.raw)
@@ -1348,8 +1381,12 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
     }
 }
 
+pub(crate) fn fetchable(name: &str) -> bool {
+    !name.starts_with(['-', '+']) && refname_ok(&format!("refs/{name}"))
+}
+
 fn candidates(name: &str) -> Vec<String> {
-    if name.starts_with("refs/") {
+    if name == "HEAD" || name.starts_with("refs/") {
         return vec![name.to_owned()];
     }
     vec![
@@ -1360,16 +1397,14 @@ fn candidates(name: &str) -> Vec<String> {
 }
 
 /// Where a fetched ref is kept, so the next fetch sends it as a have.
-fn local_name(remote: &str) -> String {
-    if let Some(branch) = remote.strip_prefix("refs/heads/") {
+pub(crate) fn local_name(remote: &str) -> String {
+    let name = remote.strip_prefix("refs/").unwrap_or(remote);
+    if let Some(branch) = name.strip_prefix("heads/") {
         format!("refs/remotes/origin/{branch}")
-    } else if remote.starts_with("refs/tags/") {
-        remote.to_owned()
+    } else if name.starts_with("tags/") {
+        format!("refs/{name}")
     } else {
-        format!(
-            "refs/remotes/origin/{}",
-            remote.strip_prefix("refs/").unwrap_or(remote)
-        )
+        format!("refs/remotes/origin/{name}")
     }
 }
 
@@ -1377,6 +1412,23 @@ fn local_name(remote: &str) -> String {
 mod tests {
     use super::{local_name, repository_path};
     use dekopon_provider_sdk::provider::endpoint::Base;
+
+    #[test]
+    fn only_a_checkout_limit_suggests_fewer_paths() {
+        use super::{FetchCommand::*, Io};
+        let pool = crate::Dir::new(".");
+        for command in [Clone, Fetch, Checkout, Worktree] {
+            let mut limits = command.limits();
+            limits.calls = 0;
+            let io = Io::with_limits(&pool, String::new(), limits);
+            let error = io.stat("app").unwrap_err().to_string();
+            assert!(error.contains("workspace calls"));
+            assert_eq!(
+                error.contains("checkout REV -- PATH..."),
+                command == Checkout
+            );
+        }
+    }
 
     #[test]
     fn repositories_are_owner_and_name_on_the_configured_origin() {

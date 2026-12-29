@@ -26,6 +26,16 @@ pub struct RemoteRef {
     pub symref_target: Option<String>,
 }
 
+impl RemoteRef {
+    pub(crate) fn branch(&self) -> Option<&str> {
+        self.symref_target
+            .as_deref()
+            .filter(|target| crate::odb::refname_ok(target))
+            .and_then(|target| target.strip_prefix("refs/heads/"))
+            .filter(|branch| *branch != "HEAD")
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Want {
     pub(crate) wants: Vec<ObjectId>,
@@ -97,20 +107,74 @@ impl<'a, T: Transport> Remote<'a, T> {
         let mut traffic = self.traffic.get();
         traffic.received += response.body.len() as u64;
         self.traffic.set(traffic);
-        match response.status {
-            200 => Ok(response.body),
-            404 => Err(GitError::fatal(format!(
-                "repository '{}/' not found",
+        if response.status == 200 {
+            return Ok(response.body);
+        }
+        Err(self.refusal(&response))
+    }
+
+    fn refusal(&self, response: &Response) -> GitError {
+        let status = response.status;
+        let mut message = match status {
+            404 => format!(
+                "repository '{}/' not found, or this command's credential can't see it",
                 self.url
-            ))),
-            401 => Err(GitError::fatal(format!(
-                "Authentication failed for '{}/'",
-                self.url
-            ))),
-            status => Err(GitError::fatal(format!(
+            ),
+            401 => format!("Authentication failed for '{}/'", self.url),
+            _ => format!(
                 "unable to access '{}/': The requested URL returned error: {status}",
                 self.url
-            ))),
+            ),
+        };
+        let header = |name: &str| {
+            response
+                .headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case(name))
+                .map(|h| h.value.trim_ascii())
+        };
+        if !matches!(status, 401 | 404)
+            && header("content-type").is_some_and(|value| {
+                value
+                    .split(|&b| b == b';')
+                    .next()
+                    .is_some_and(|mime| mime.trim_ascii().eq_ignore_ascii_case(b"text/plain"))
+            })
+        {
+            let end = response
+                .body
+                .iter()
+                .position(|b| matches!(b, b'\r' | b'\n'))
+                .unwrap_or(response.body.len());
+            let line = String::from_utf8_lossy(&response.body[..end]);
+            let mut chars = line
+                .chars()
+                .take_while(|c| !matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}'))
+                .filter(|c| !c.is_control());
+            let mut reason: String = chars.by_ref().take(200).collect();
+            if chars.next().is_some() {
+                reason.push('…');
+            }
+            if !reason.is_empty() {
+                message.push('\n');
+                message.push_str(&reason);
+            }
+        }
+        let retry = header("retry-after");
+        if let Some(value) = retry
+            && let Ok(wait) = std::str::from_utf8(value)
+        {
+            if let Ok(seconds) = wait.parse::<u64>() {
+                let unit = if seconds == 1 { "second" } else { "seconds" };
+                message.push_str(&format!("\nTry again after {seconds} {unit}."));
+            } else if let Ok(date) = wait.parse::<httpdate::HttpDate>() {
+                message.push_str(&format!("\nTry again after {date}."));
+            }
+        }
+        if status == 429 || retry.is_some() {
+            GitError::temporary(message)
+        } else {
+            GitError::fatal(message)
         }
     }
 

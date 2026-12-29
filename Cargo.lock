@@ -767,6 +767,7 @@ dependencies = [
  "gix-object",
  "gix-pack",
  "gix-zlib",
+ "httpdate",
  "schemars",
  "serde",
  "serde_json",

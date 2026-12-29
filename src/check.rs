@@ -1,6 +1,6 @@
 use gix_imara_diff::{Algorithm, Diff, InternedInput, sources::byte_lines};
 
-use crate::diff::{self, Change, Renames};
+use crate::diff::{self, Change};
 use crate::error::GitError;
 use crate::format::is_space;
 use crate::odb::Odb;
@@ -15,7 +15,6 @@ const MARKER: usize = 7;
 pub(crate) fn check<P: Pool>(
     odb: &mut Odb<'_, P>,
     changes: &[Change],
-    renames: Renames,
     out: &mut Out,
 ) -> Result<(), GitError> {
     let before = out.bytes.len();
@@ -24,12 +23,12 @@ pub(crate) fn check<P: Pool>(
         if change.new.is_none() || change.old.map(|old| old.id) == change.new.map(|new| new.id) {
             continue;
         }
-        let new = renames.noted(diff::content(odb, change.new))?;
+        let new = change.content(odb, change.new)?;
         // Only the new side counts: lines added to what was binary are checked.
         if diff::is_binary(&new) {
             continue;
         }
-        let old = renames.noted(diff::content(odb, change.old))?;
+        let old = change.content(odb, change.old)?;
         file(&change.path, &old, &new, out)?;
     }
     if out.bytes.len() > before {

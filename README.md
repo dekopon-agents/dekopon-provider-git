@@ -16,7 +16,7 @@ The agent types git as usual: `git -C repos/app.git diff main topic -- src/`. `-
 
 ## What runs
 
-Output matches native git byte for byte, and so does the exit status. Git configuration and attributes are never read, so the output is native git's under default configuration.
+Except where noted below, stdout and exit status match native git under its default configuration. Reads ignore attributes and consult configuration only to check for an origin when suggesting a fetch.
 
 - **`rev-parse REV...`** accepts:
   - revisions: refs, `HEAD`, `@`, full ids, unique abbreviations of at least 4 digits;
@@ -63,6 +63,7 @@ Exit statuses:
 | Status | When |
 |---|---|
 | 0 | Success. |
+| 75 | The server returned 429 or sent `Retry-After` with a refusal. The provider reports the wait if given and never retries. |
 | 128 | Native git's fatal errors, with its messages; also the limits below. |
 | 129 | A form this provider refuses, named in the message. |
 | 2 | Usage errors from the command line, among them every git command this page doesn't name. Also `diff --check` that found something. |
@@ -76,7 +77,7 @@ Native git accepts each of these. This provider refuses it with exit 129 and a m
 - every other diff option, among them `--color`, a `--no-pager` after the command word (also refused by `log` and `show`, as native git refuses it there), `-U` or `--unified` without a number, `-M`/`--find-renames` (renames are already found), `-z`, `--exit-code` and `--word-diff`;
 - `diff` of two blobs (`diff REV:PATH REV:PATH`); use `diff BASE HEAD -- PATH`;
 - `REV^@`, `REV^!` and `REV^-N` in `log`, `show` and `diff`, and `REV^!` and `REV^-N` in `rev-parse`. Name the revisions instead, as `BASE..HEAD`;
-- `A...B` in `rev-parse` and `log`. `diff A...B` diffs the merge base against `B`, as native git does; with no merge base, as over a shallow fetch, it fails with native's `no merge base` (exit 128), and with several it is refused;
+- `A...B` in `rev-parse` and `log`. `diff A...B` diffs the merge base against `B`, as native git does. With no merge base it exits 128. If the search reached a shallow boundary, it gives the fetch that deepens both histories. With several merge bases it is refused;
 - three or more revisions to `diff`;
 - a pathspec on `show`. Use `diff COMMIT~1 COMMIT -- PATH`;
 - `show` of an annotated tag (use `show 'TAG^{commit}'`) or a range, and its other options, among them `--name-only` and `--numstat`. Use `diff --name-status COMMIT~1 COMMIT`;
@@ -87,10 +88,10 @@ Native git accepts each of these. This provider refuses it with exit 129 and a m
 
 Other differences:
 
-- `show` of a merge prints the header and message, and with `--stat` the stat. Native git adds a combined diff where the merge differs from every parent.
+- `show` of a merge prints the header and message, and with `--stat` the stat. When asked for a patch it suggests `git diff SHA^1 SHA` on stderr. Native git adds a combined diff where the merge differs from every parent.
 - `show` of a shallow clone's oldest commit prints the header, the message and, without `-s`, a line like `This clone is shallow and does not hold this commit's parent, so there is no patch to show. Run git -C repos/app.git fetch --deepen 1 origin SHA, then show it again.` Native git prints the commit's whole tree as added.
 - `log` that reaches the end of a shallow clone says so on stderr. Native git prints nothing there.
-- A revision that leads past the end of a shallow clone, as `HEAD~1` does in a clone of one commit, is refused with the fetch that brings it: `fatal: This clone is shallow and does not hold the parent of commit SHA. Run git -C repos/app.git fetch --deepen 1 origin SHA, then try again.` Every command that takes a REV says so, `checkout` and `worktree add` too, with native git's exit 128. The number is the fewest commits that can be missing. Native git says `unknown revision`. A range (`A..B`) with such an end still gets native git's words.
+- A revision that leads past the end of a shallow clone, as `HEAD~1` does in a clone of one commit, is refused with the fetch that brings it: `fatal: This clone is shallow and does not hold the parent of commit SHA. Run git -C repos/app.git fetch --deepen 1 origin SHA, then try again.` Every command that takes a REV says so, `checkout` and `worktree add` too, with native git's exit 128. The number is the fewest commits that can be missing. Native git says `unknown revision`. For a range with a missing end, the advice follows Git's error for the whole range.
 - `log --all` in a linked worktree does not start from another worktree's detached `HEAD`, as native git does.
 - `log -- PATH` never follows a rename (`--follow`), and copies are never looked for.
 - Past the rename limit native git also warns on stderr; this provider doesn't.
@@ -141,7 +142,7 @@ How the budget is spent:
 `command` is `clone`, `fetch`, `checkout` or `worktree`; `repository` and `args` are as for `git.read`.
 
 - **`clone [--depth N] [--branch NAME] [--bare] REPO DIR`**. REPO is `OWNER/REPO` or the origin's URL of it (`https://github.com/OWNER/REPO[.git]`). DIR is a new directory under the `-C` directory. A non-bare clone checks out the remote's `HEAD` into DIR, with the repository in `DIR/.git`. `--branch NAME` (or `-b NAME`) starts from that branch or tag instead: `HEAD` is on the branch, or detached at the tag's commit. A branch wins over a tag of the same name, and a NAME the remote doesn't have is refused with exit 128 and nothing written.
-- **`fetch [--depth N | --deepen N] [origin] REV...`**. REV is a full SHA or a ref such as `pull/1062/head`, `main` or `refs/tags/v1`. The repository's `remote.origin.url` must be on the origin.
+- **`fetch [--depth N | --deepen N] [origin] REV...`**. REV is `HEAD`, a full SHA or a ref such as `pull/1062/head`, `main` or `refs/tags/v1`. `git fetch origin HEAD` updates the default branch under `origin/` and points `origin/HEAD` at it. The repository's `remote.origin.url` must be on the origin.
 - **`checkout REV`** in a working tree checks out the whole revision and moves `HEAD`.
 - **`checkout [REV] -- PATH...`** restores each named file from REV or, without REV, from the index as last staged. Quote the exact name, as in `git checkout -- 'pages/[id].tsx'`. An edited, emptied or deleted file is written again, and your edits to it are lost. Paths are relative to the repository root. `./FILE` names one file, a folder with or without a trailing `/` restores every tracked file under it, and `.` restores the whole tree. `HEAD` and files outside the selection are left alone. `Updated N files` counts only files written.
 - **`worktree add [--no-checkout] PATH REV`** adds a working tree at PATH, relative to the `-C` directory and inside the workspace, with a detached `HEAD`. For part of a large tree, use `--no-checkout`, then `checkout REV -- PATH...` in it.
@@ -153,7 +154,8 @@ The repository and the trees these leave are native git's; their progress text i
 - **`providerSettings.git.baseUrl`** is the one origin `git.fetch` reaches, by default `https://github.com`. It follows provider-gh's `baseUrl` rules: `http` or `https`, no userinfo, query or fragment, one trailing slash trimmed. No argument names a host: a REPO URL on another origin, or a repository whose `remote.origin.url` was changed to one, is refused before any request.
 - **Requests.** A fetch by SHA makes two requests (the discovery `GET /OWNER/REPO.git/info/refs?service=git-upload-pack`, then `POST /OWNER/REPO.git/git-upload-pack` with `command=fetch`). A fetch by ref, and a clone, make three (the discovery, `ls-refs`, then `fetch`). No other path is requested, and `git-receive-pack` never is. A credential binding for `git.fetch` therefore needs `allowedPaths` of exactly those two paths per repository, `allowedMethods: [GET, POST]`, `allowQuery: true` and `maxInjections: 3`.
 - **The credential** is the broker's, injected as `httpBasic` with username `x-access-token`. The guest never sees it. Nothing writes it to the workspace: `config` holds the plain origin URL, without userinfo.
-- **Shallow by default.** `clone` and `fetch` fetch at depth 1 unless given `--depth N` or `--deepen N`. Reads over a shallow repository answer as native git does over the same repository: `log BASE..HEAD` prints what is present, and `diff A...B` fails with `no merge base`. The review diff is `diff BASE HEAD`.
+- **Shallow by default.** `clone` and `fetch` fetch at depth 1 unless given `--depth N` or `--deepen N`. `log BASE..HEAD` prints what is present. If `diff A...B` finds no merge base and reaches a cut commit, it suggests `git fetch --deepen 200 origin SHA_A SHA_B`. Repeat if needed. To compare the tips directly, use `git diff A B`.
+- **Missing revisions.** Reads stay local. For a branch or tag the clone lacks, the error lists up to five branches and suggests a fetch if there is an origin. After `git -C app fetch origin feature`, use `git -C app diff main...origin/feature`. A missing full commit ID gets a fetch by ID, including in `SHA:PATH` and `SHA^1`. A parent may then need a deeper fetch. Without an origin, shallow history is still reported and no fetch is suggested.
 - **Refs are kept.** A fetch by SHA keeps it as `refs/fetched/SHA`; `refs/heads/X` lands as `refs/remotes/origin/X`, `refs/tags/X` as itself, any other `refs/Y` as `refs/remotes/origin/Y`. Every ref is sent as a have on the next fetch, so the server sends only what is new. Refspecs with `:` or `+` are refused (129), and tags are not followed.
 - **What the server sends is checked.** Ref names must be valid git ref names, `shallow` lines must be object ids, and the pack is verified end to end before anything is written; it is stored under its own checksum. A tree entry named `.`, `..`, `.git` or holding `/` or NUL is refused before the checkout writes anything.
 - **Working trees** have no mode bits and no symlinks: an executable is a plain file, and a symlink is a file holding its target, as git writes it under `core.symlinks=false`. The config says so (`core.filemode=false`, `core.symlinks=false`), so native git reads them as clean. The index carries sizes but no timestamps, so native `git status` refreshes it once.

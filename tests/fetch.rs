@@ -26,10 +26,11 @@ use dekopon_capability::{
 };
 use dekopon_core::{Actor, TraceId};
 use dekopon_git_provider::{
-    FetchCommand, FetchInput, FetchOutcome, Loopback, Pool, git, run_fetch,
+    FetchCommand, FetchInput, FetchOutcome, Loopback, Pool, Transport, git, run_fetch,
 };
 use dekopon_provider_sdk::provider::endpoint::Base;
 use dekopon_provider_sdk::provider::workspace::{Failure, QuotaLimit, QuotaRefusal, StorageError};
+use dekopon_provider_sdk::provider::{Header, HttpError, Request, Response};
 use dekopon_storage_host::{Failure as Refusal, StorageHostError};
 
 mod pool;
@@ -1225,7 +1226,6 @@ fn shallow_reads_answer_as_native_git_does() {
             "--format=%H %s".to_owned(),
             format!("{}..{}", fx.base, fx.head),
         ],
-        vec!["diff".to_owned(), format!("{}...{}", fx.base, fx.head)],
         vec![
             "diff".to_owned(),
             "--name-status".to_owned(),
@@ -1253,6 +1253,515 @@ fn shallow_reads_answer_as_native_git_does() {
             );
         }
     }
+    pool.finish(true).unwrap();
+    let srv = fx.tmp.0.join("srv/acme/app.git");
+    ok(&srv, &["branch", "feature", &fx.r3]);
+    let at = |args: &[&str]| call(&pool, &fx, "app.git", args);
+    at(&["fetch", "origin", "feature"]).unwrap();
+    let diff = ["diff", "main...origin/feature"];
+    let (status, error) = at(&diff).unwrap_err();
+    assert_eq!(status, 128);
+    assert_eq!(
+        error,
+        format!(
+            "fatal: main...origin/feature: no merge base in this clone, which is shallow. Run git -C app.git fetch --deepen 200 origin {} {}, then try again. If it says this again, deepen further.",
+            fx.base, fx.r3
+        )
+    );
+    let command = error
+        .split_once("Run ")
+        .unwrap()
+        .1
+        .split_once(", then")
+        .unwrap()
+        .0;
+    paste_fetch(&pool, &fx, command);
+    let expected = native(&srv, &["diff", "main...feature"]);
+    assert_eq!(expected.2, 0);
+    assert!(!expected.0.is_empty());
+    assert_eq!(at(&diff).unwrap().as_bytes(), expected.0);
+}
+
+#[test]
+fn missing_revisions_name_the_fetch_or_the_tracking_branch() {
+    let fx = fixture();
+    let srv = fx.tmp.0.join("srv/acme/app.git");
+    ok(&srv, &["branch", "feature", &fx.head]);
+    let root = fx.dir("pool");
+    let pool = Dir::new(&root);
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    let at = |args: &[&str]| call(&pool, &fx, "app", args);
+    fn commands<'a>(rev: &'a str, tree: &'a str) -> [Vec<&'a str>; 5] {
+        [
+            vec!["diff", "main", rev],
+            vec!["log", rev],
+            vec!["show", rev],
+            vec!["checkout", rev],
+            vec!["worktree", "add", tree, rev],
+        ]
+    }
+    let check = |rev: &str, hint: &str| {
+        fx.take_requests();
+        for args in commands(rev, "../tree") {
+            let (code, message) = at(&args).unwrap_err();
+            let first = match args[0] {
+                "checkout" => {
+                    format!("error: pathspec '{rev}' did not match any file(s) known to git")
+                }
+                "worktree" => format!("fatal: invalid reference: {rev}"),
+                _ if rev == fx.r3 => format!("fatal: bad object {rev}"),
+                _ => format!(
+                    "fatal: ambiguous argument '{rev}': unknown revision or path not in the working tree."
+                ),
+            };
+            assert_eq!(code, if args[0] == "checkout" { 1 } else { 128 });
+            assert_eq!(message.lines().next().unwrap(), first, "{args:?}");
+            assert_eq!(message.lines().last().unwrap(), hint, "{args:?}");
+        }
+        assert!(fx.take_requests().is_empty());
+    };
+    let branch = "This clone holds only: main. If feature is a branch or tag on the remote: git -C app fetch origin feature";
+    check("feature", branch);
+    for args in [
+        ["diff", "main...feature"],
+        ["log", "feature..main"],
+        ["diff", "main...origin/feature"],
+    ] {
+        assert!(at(&args).unwrap_err().1.ends_with(branch));
+    }
+    for rev in [
+        "+bad",
+        "bad name",
+        "bad.lock",
+        "bad~x",
+        "bad*",
+        "../bad",
+        "bad^{nope}",
+    ] {
+        assert!(
+            !at(&["log", rev]).unwrap_err().1.contains("fetch origin"),
+            "{rev}"
+        );
+    }
+    paste_fetch(&pool, &fx, branch.rsplit_once(": ").unwrap().1);
+    check("feature", "It is here as origin/feature.");
+    assert!(
+        at(&["diff", "main...feature"])
+            .unwrap_err()
+            .1
+            .ends_with("It is here as origin/feature.")
+    );
+    let sha = format!(
+        "This clone doesn't hold {0}: git -C app fetch origin {0}",
+        fx.r3
+    );
+    check(&fx.r3, &sha);
+    for args in [
+        ["diff", &format!("main...{}", fx.r3)],
+        ["log", &format!("{}..main", fx.r3)],
+    ] {
+        assert!(at(&args).unwrap_err().1.ends_with(&sha));
+    }
+    paste_fetch(&pool, &fx, sha.split_once(": ").unwrap().1);
+    for (rev, tree, expected) in [
+        ("origin/feature", "../topic", &fx.head),
+        (&fx.r3, "../tree", &fx.r3),
+    ] {
+        for args in commands(rev, tree) {
+            at(&args).unwrap();
+        }
+        for path in [root.join("app"), root.join("app").join(tree)] {
+            assert_eq!(ok(&path, &["rev-parse", "HEAD"]), *expected);
+        }
+    }
+}
+
+#[test]
+fn missing_range_ends_name_a_branch_even_when_neither_resolves() {
+    let fx = fixture();
+    let srv = fx.tmp.0.join("srv/acme/app.git");
+    ok(&srv, &["branch", "release", &fx.head]);
+    ok(&srv, &["branch", "feature", &fx.r3]);
+    let pool = Dir::new(fx.dir("pool"));
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    let at = |args: &[&str]| call(&pool, &fx, "app", args);
+    let ranges = [
+        ["diff", "release...feature"],
+        ["diff", "release..feature"],
+        ["log", "release..feature"],
+        ["rev-parse", "release..feature"],
+    ];
+    let check = |args: [&str; 2], hint: &str| {
+        let (status, error) = at(&args).unwrap_err();
+        assert_eq!(status, 128);
+        assert!(
+            error.starts_with(&format!("fatal: ambiguous argument '{}':", args[1])),
+            "{error}"
+        );
+        assert!(error.ends_with(hint), "{args:?}: {error}");
+    };
+    let fetch = "git -C app fetch origin release";
+    fx.take_requests();
+    for args in ranges.into_iter().chain([
+        ["diff", "origin/release...origin/feature"],
+        ["diff", "HEAD~1...release"],
+        ["diff", "bad~x...release"],
+        ["log", "release~1..feature"],
+        ["rev-parse", "main..release"],
+    ]) {
+        check(
+            args,
+            &format!(
+                "This clone holds only: main. If release is a branch or tag on the remote: {fetch}"
+            ),
+        );
+    }
+    check(["log", "bad..ref"], "git -C app fetch origin bad");
+    assert!(fx.take_requests().is_empty());
+    paste_fetch(&pool, &fx, fetch);
+    check(
+        ["diff", "origin/release...feature"],
+        "git -C app fetch origin feature",
+    );
+    at(&["fetch", "origin", "feature"]).unwrap();
+    for args in ranges {
+        check(args, "It is here as origin/release.");
+    }
+    check(
+        ["log", "release~1..feature"],
+        "It is here as origin/release.",
+    );
+    for command in ["log", "diff", "rev-parse"] {
+        at(&[command, "origin/release..origin/feature"]).unwrap();
+    }
+    at(&["fetch", "origin", "refs/pull/1/head"]).unwrap();
+    for (name, tracking) in [
+        ("refs/pull/1/head", "origin/pull/1/head"),
+        ("heads/feature", "origin/feature"),
+    ] {
+        check(["show", name], &format!("It is here as {tracking}."));
+        at(&["show", tracking]).unwrap();
+    }
+}
+
+#[test]
+fn missing_commit_paths_distinguish_an_unfetched_tree_from_an_absent_file() {
+    let fx = fixture();
+    let pool = Dir::new(fx.dir("pool"));
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    let at = |args: &[&str]| call(&pool, &fx, "app", args);
+    let sha = &fx.r3;
+    let path = format!("{sha}:README.md");
+    let fetch = format!("git -C app fetch origin {sha}");
+    let hint = format!("This clone doesn't hold {sha}: {fetch}");
+    for command in ["show", "rev-parse"] {
+        assert_eq!(
+            at(&[command, &path]).unwrap_err(),
+            (
+                128,
+                format!("fatal: path 'README.md' does not exist in '{sha}'\n{hint}")
+            )
+        );
+    }
+    for (rev, advice) in [
+        (path.as_str(), hint.as_str()),
+        ("topic:README.md", "git -C app fetch origin topic"),
+    ] {
+        let (status, message) = at(&["rev-parse", "--verify", rev]).unwrap_err();
+        assert_eq!(status, 128);
+        assert!(
+            message.starts_with("fatal: Needed a single revision\n") && message.ends_with(advice),
+            "{message}"
+        );
+    }
+    paste_fetch(&pool, &fx, &fetch);
+    assert_eq!(at(&["show", &path]).unwrap(), "# app\n\nNow with docs.\n");
+    at(&["rev-parse", "--verify", &path]).unwrap();
+    assert_eq!(
+        at(&["show", &format!("{sha}:missing")]).unwrap_err(),
+        (
+            128,
+            format!("fatal: path 'missing' does not exist in '{sha}'")
+        )
+    );
+}
+
+#[test]
+fn missing_commit_suffixes_fetch_the_base_then_deepen_the_parent() {
+    let fx = fixture();
+    let pool = Dir::new(fx.dir("pool"));
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    let at = |args: &[&str]| call(&pool, &fx, "app", args);
+    let sha = &fx.r3;
+    let parent = format!("{sha}^1");
+    let range = format!("{sha}~1..{sha}");
+    let fetch = format!("git -C app fetch origin {sha}");
+    let hint = format!("This clone doesn't hold {sha}: {fetch}");
+    let commands = [
+        &["diff", &parent, sha][..],
+        &["log", &range],
+        &["diff", &range],
+        &["show", &format!("{sha}^")],
+        &["rev-parse", "--verify", &parent],
+        &["show", &format!("{sha}^:README.md")],
+        &["checkout", &parent],
+        &["worktree", "add", "../tree", &parent],
+    ];
+    let peel = format!("{sha}^{{commit}}");
+    fx.take_requests();
+    for args in commands.into_iter().chain([&["show", &peel][..]]) {
+        let (status, error) = at(args).unwrap_err();
+        assert_eq!(status, if args[0] == "checkout" { 1 } else { 128 });
+        let first = match args[0] {
+            "checkout" => {
+                format!("error: pathspec '{parent}' did not match any file(s) known to git")
+            }
+            "worktree" => format!("fatal: invalid reference: {parent}"),
+            "rev-parse" => "fatal: Needed a single revision".to_owned(),
+            "show" if args[1].contains(':') => format!("fatal: invalid object name '{sha}^'."),
+            _ => format!(
+                "fatal: ambiguous argument '{}': unknown revision or path not in the working tree.",
+                args[1]
+            ),
+        };
+        assert_eq!(error.lines().next(), Some(first.as_str()));
+        assert!(error.ends_with(&hint), "{args:?}: {error}");
+    }
+    assert!(fx.take_requests().is_empty());
+    paste_fetch(&pool, &fx, &fetch);
+    at(&["show", &peel]).unwrap();
+    let deepen = format!("git -C app fetch --deepen 1 origin {sha}");
+    for args in commands {
+        let (status, error) = at(args).unwrap_err();
+        assert_eq!(status, 128);
+        assert!(error.contains(&deepen), "{args:?}: {error}");
+    }
+    paste_fetch(&pool, &fx, &deepen);
+    for args in commands {
+        at(args).unwrap();
+    }
+}
+
+#[test]
+fn fetch_advice_quotes_names_and_lists_at_most_five_branches() {
+    let fx = fixture();
+    let srv = fx.tmp.0.join("srv/acme/app.git");
+    let branch = "topic/it's$here";
+    ok(&srv, &["branch", branch, &fx.head]);
+    let root = fx.dir("pool");
+    let pool = Dir::new(&root);
+    let dir = "my app";
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", dir],
+    ));
+    let app = root.join(dir);
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        ok(&app, &["branch", name]);
+    }
+    ok(&app, &["tag", "skip"]);
+    let at = |rev: &str| call(&pool, &fx, dir, &["show", rev]);
+    let error = at(branch).unwrap_err().1;
+    assert!(
+        error.contains("This clone holds only: a, b, c, d, e, and 2 more."),
+        "{error}"
+    );
+    paste_fetch(&pool, &fx, error.rsplit_once(": ").unwrap().1);
+    at(&format!("origin/{branch}")).unwrap();
+    ok(&app, &["remote", "remove", "origin"]);
+    assert!(!at("missing").unwrap_err().1.contains("fetch origin"));
+    assert!(!at(&fx.r3).unwrap_err().1.contains("fetch origin"));
+    assert!(!at("HEAD^").unwrap_err().1.contains("fetch"));
+    let show = at("HEAD").unwrap();
+    assert!(show.ends_with("so there is no patch to show.\n"));
+    assert_eq!(
+        log_notice(&root, dir, &[]).as_deref(),
+        Some("git log: this clone stops here (1 commit).\n")
+    );
+}
+
+#[test]
+fn fetch_head_follows_the_remote_default_and_leaves_local_branches_alone() {
+    let fx = fixture();
+    let srv = fx.tmp.0.join("srv/acme/app.git");
+    let root = fx.dir("pool");
+    let pool = Dir::new(&root);
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    ok(&srv, &["branch", "topic", &fx.head]);
+    ok(&srv, &["symbolic-ref", "HEAD", "refs/heads/topic"]);
+    let app = root.join("app");
+    for id in [&fx.head, &fx.r3] {
+        ok(&srv, &["update-ref", "refs/heads/topic", id]);
+        call(&pool, &fx, "app", &["fetch", "origin", "HEAD"]).unwrap();
+        assert_eq!(
+            ok(&app, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+            "refs/remotes/origin/topic"
+        );
+        assert_eq!(ok(&app, &["rev-parse", "origin/HEAD"]), *id);
+        assert_eq!(ok(&app, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+        assert_eq!(ok(&app, &["rev-parse", "main"]), fx.base);
+        assert_eq!(ok(&app, &["branch", "--list"]), "* main");
+        call(&pool, &fx, "app", &["show", "origin/HEAD"]).unwrap();
+    }
+    // A detached remote HEAD has no branch for origin/HEAD to track.
+    ok(&srv, &["update-ref", "--no-deref", "HEAD", &fx.base]);
+    let (status, error) = call(&pool, &fx, "app", &["fetch", "origin", "HEAD"]).unwrap_err();
+    assert_eq!(status, 128);
+    let command = error
+        .strip_prefix("fatal: remote HEAD does not name a branch. Run ")
+        .unwrap();
+    assert_eq!(command, format!("git -C app fetch origin {}", fx.base));
+    paste_fetch(&pool, &fx, command);
+    assert_eq!(ok(&app, &["rev-parse", "origin/HEAD"]), fx.r3);
+}
+
+#[test]
+fn the_repository_and_the_checkout_that_restores_an_edit_are_named() {
+    let fx = fixture();
+    let root = fx.dir("pool");
+    let pool = Dir::new(&root);
+    succeeded(&run(
+        &pool,
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &["acme/app", "app"],
+    ));
+    for args in [
+        &["log"][..],
+        &["fetch", "origin", "HEAD"],
+        &["checkout", "HEAD"],
+    ] {
+        assert_eq!(call(&pool, &fx, "app/src", args).unwrap_err(),
+            (128, "fatal: not a git repository: app/src. Parent directories aren't searched; use git -C app".to_owned()));
+    }
+    let file = root.join("app/README.md");
+    write(&file, b"edited");
+    let at = |args: &[&str]| call(&pool, &fx, "app", args).unwrap();
+    let out = at(&["checkout", "HEAD"]);
+    assert!(out.contains("Updated 0 files"));
+    assert!(out.ends_with("Files you edited or deleted stay as they are: git -C app status lists them, git -C app checkout -- FILE restores one.\n"));
+    assert_eq!(std::fs::read(&file).unwrap(), b"edited");
+    assert!(at(&["status"]).contains("README.md"));
+    assert!(!at(&["checkout", "--", "README.md"]).contains("stay as they are"));
+    assert_eq!(std::fs::read(&file).unwrap(), b"# app\n");
+}
+
+#[test]
+fn http_refusals_show_only_a_plain_reason_and_the_wait() {
+    struct Refusal(Response);
+    impl Transport for Refusal {
+        fn send(&self, _: Request) -> Result<Response, HttpError> {
+            Ok(self.0.clone())
+        }
+    }
+    let fx = fixture();
+    let pool = Dir::new(fx.dir("pool"));
+    let origin = Base::parse(&fx.origin()).unwrap();
+    let url = fx.url();
+    let refusal = |status, mime: &str, wait: Option<&str>, body: &str| {
+        let mut headers = vec![
+            Header::text("Content-Type", mime).unwrap(),
+            Header::text("Other", "hidden").unwrap(),
+        ];
+        if let Some(wait) = wait {
+            headers.push(Header::text("RETRY-after", wait).unwrap());
+        }
+        let transport = Refusal(Response {
+            status,
+            headers,
+            body: body.as_bytes().to_vec(),
+        });
+        let result = run_fetch(
+            &pool,
+            &transport,
+            &origin,
+            &FetchInput {
+                repository: None,
+                command: FetchCommand::Clone,
+                args: vec!["acme/app".into()],
+            },
+        );
+        assert_eq!(result.traffic.requests, 1);
+        assert_eq!(result.stats.writes, 0);
+        failed(&result)
+    };
+    let plain = "Text/Plain; charset=utf-8";
+    let access = format!("fatal: unable to access '{url}/': The requested URL returned error: ");
+    assert_eq!(
+        refusal(404, plain, None, "hidden"),
+        (
+            128,
+            format!(
+                "fatal: repository '{url}/' not found, or this command's credential can't see it"
+            )
+        )
+    );
+    assert_eq!(
+        refusal(401, plain, None, "hidden"),
+        (128, format!("fatal: Authentication failed for '{url}/'"))
+    );
+    assert_eq!(
+        refusal(429, plain, Some("60"), "slow\t down\u{7f}\r\nhidden"),
+        (
+            75,
+            format!("{access}429\nslow down\nTry again after 60 seconds.")
+        )
+    );
+    assert_eq!(
+        refusal(429, plain, None, "slow down"),
+        (75, format!("{access}429\nslow down"))
+    );
+    assert_eq!(
+        refusal(403, plain, None, &"é".repeat(201)),
+        (128, format!("{access}403\n{}…", "é".repeat(200)))
+    );
+    assert_eq!(
+        refusal(503, "text/html", None, "<p>hidden</p>"),
+        (128, format!("{access}503"))
+    );
+    assert_eq!(
+        refusal(503, plain, Some("invalid"), "busy"),
+        (75, format!("{access}503\nbusy"))
+    );
+    let date = "Wed, 21 Oct 2015 07:28:00 GMT";
+    assert_eq!(
+        refusal(503, plain, Some(date), "busy"),
+        (75, format!("{access}503\nbusy\nTry again after {date}."))
+    );
 }
 
 /// The words of a command line as `sh` splits it, without the leading `git`.
