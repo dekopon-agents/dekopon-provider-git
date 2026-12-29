@@ -276,6 +276,8 @@ fn other_git_commands_are_refused_by_name() {
             "A folder restores every tracked file under it.",
             "HEAD fetches the default branch",
             "git clone --depth 1 --revision=refs/pull/N/head OWNER/REPO DIR",
+            "git clone --filter=blob:limit=100k OWNER/REPO DIR",
+            "leaves out files of 100 KiB or more",
             "worktree add",
         ] {
             assert!(stdout.contains(line), "{line}: {stdout}");

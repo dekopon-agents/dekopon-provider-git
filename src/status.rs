@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use gix_object::Kind;
 
-use crate::diff::{self, MODE_TYPE, Pathspec, Renames, Side};
+use crate::diff::{self, MODE_TYPE, Pathspec, Side};
 use crate::error::GitError;
 use crate::index::{self, Entries, GITLINK};
 use crate::layout::Location;
@@ -103,7 +103,7 @@ pub(crate) fn status<P: Pool>(
     };
     let mut found = Found {
         staged: staged(
-            diff::changes(odb, None, head, &pathspec, Renames::Skip)?,
+            diff::changes(odb, None, head, &pathspec)?,
             &tracked,
             &pathspec,
         ),
@@ -153,9 +153,9 @@ impl<P: Pool> Tree<'_, '_, P> {
         // Every tracked file is gone until the walk meets it.
         found.unstaged = self
             .tracked
-            .keys()
-            .filter(|path| self.pathspec.file(path))
-            .map(|path| (path.clone(), Change::Deleted))
+            .iter()
+            .filter(|(path, entry)| !entry.skip_worktree && self.pathspec.file(path))
+            .map(|(path, _)| (path.clone(), Change::Deleted))
             .collect();
         let mut dirs = vec![String::new()];
         while let Some(dir) = dirs.pop() {

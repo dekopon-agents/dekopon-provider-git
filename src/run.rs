@@ -384,6 +384,14 @@ pub(crate) fn show<P: Pool>(
             Err(miss) => return Err(miss.error(odb, spec, out.repository)),
         };
         let Some(object) = odb.find(&id)? else {
+            if spec.contains(':')
+                && let Some(filter) = crate::repo::origin(&odb.io)?.filter
+            {
+                return Err(GitError::fatal(format!(
+                    "{spec} is not here because this clone used --filter={}. Clone without --filter to read it.",
+                    filter.spec
+                )));
+            }
             return Err(odb.missing(
                 &id.to_string(),
                 out.repository,
@@ -492,7 +500,7 @@ fn show_commit<P: Pool>(
         }
     };
     let everything = Pathspec::default();
-    let changes = diff::changes(odb, parent, Some(commit.tree), &everything, options.renames)?;
+    let changes = diff::review(odb, parent, Some(commit.tree), &everything, &options, out)?;
     if changes.is_empty() {
         return Ok(());
     }

@@ -63,6 +63,7 @@ pub struct FetchInput {
 
 pub struct FetchOutcome {
     pub stdout: Vec<u8>,
+    pub notice: Option<String>,
     pub error: Option<GitError>,
     pub traffic: Traffic,
 }
@@ -73,6 +74,7 @@ struct Ctx<'a, P: Pool, T: Transport> {
     base: &'a Base,
     cwd: String,
     out: String,
+    notice: String,
     traffic: Traffic,
 }
 
@@ -90,6 +92,7 @@ pub fn run<P: Pool, T: Transport>(
         base,
         cwd: cwd.as_ref().cloned().unwrap_or_default(),
         out: String::new(),
+        notice: String::new(),
         traffic: Traffic::default(),
     };
     let result = cwd.and_then(|_| {
@@ -103,6 +106,7 @@ pub fn run<P: Pool, T: Transport>(
     });
     FetchOutcome {
         stdout: ctx.out.into_bytes(),
+        notice: (result.is_ok() && !ctx.notice.is_empty()).then_some(ctx.notice),
         error: result.err(),
         traffic: ctx.traffic,
     }
@@ -253,8 +257,9 @@ fn checked_path(prefix: &[u8], name: &[u8]) -> Result<Vec<u8>, GitError> {
 
 /// What a checkout writes, and into what.
 enum Scope<'a, F> {
-    /// A commit into a clone's or a new worktree's directory, which this call queued and nobody
-    /// else sees.
+    /// A clone counts omitted paths even when bare.
+    Clone(ObjectId, Option<&'a repo::BlobLimit>, bool),
+    /// A new worktree in a directory only this call sees.
     Fresh(ObjectId),
     /// A commit into all of a worktree, moving its HEAD.
     Full(ObjectId, Head<F>),
@@ -443,21 +448,27 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         let mut bare = false;
         let mut named = None;
         let mut revision = None;
+        let mut filter = None;
         let mut positional = Vec::new();
         let mut dashdash = false;
         let mut rest = rest.into_iter();
         while let Some(arg) = rest.next() {
             match arg.as_str() {
                 "--bare" if !dashdash => bare = true,
-                "--branch" | "-b" | "--revision" if !dashdash => {
+                "--branch" | "-b" | "--revision" | "--filter" if !dashdash => {
                     let value = rest
                         .next()
                         .ok_or_else(|| usage(format!("error: option `{arg}' requires a value")))?;
-                    if arg == "--revision" {
+                    if arg == "--filter" {
+                        filter = Some(repo::BlobLimit::parse(&value)?);
+                    } else if arg == "--revision" {
                         revision = Some(value);
                     } else {
                         named = Some(value);
                     }
+                }
+                option if !dashdash && option.starts_with("--filter=") => {
+                    filter = Some(repo::BlobLimit::parse(&option["--filter=".len()..])?);
                 }
                 option if !dashdash && option.starts_with("--revision=") => {
                     revision = option.strip_prefix("--revision=").map(str::to_owned);
@@ -472,7 +483,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 "-q" | "--quiet" | "--no-tags" | "--single-branch" if !dashdash => {}
                 option if option.starts_with('-') && !dashdash => {
                     return Err(GitError::unsupported(format!(
-                        "error: git clone: '{option}' is not supported by this provider; it takes --depth N, --branch NAME or --revision REV, and --bare"
+                        "error: git clone: '{option}' is not supported by this provider; it takes --depth N, --branch NAME or --revision REV, --filter=blob:limit=N and --bare"
                     )));
                 }
                 _ => positional.push(arg),
@@ -506,11 +517,12 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         }
         let remote = Remote::new(self.transport, url(self.base, &path)?);
         let fetched = (|| {
-            remote.discover()?;
+            remote.discover(filter.is_some())?;
             let (id, start) = Self::start(&remote, named, revision)?;
             let fetched = remote.fetch(&Want {
                 wants: vec![id],
                 depth,
+                blob_limit: filter.as_ref().map(|limit| limit.bytes),
                 ..Want::default()
             })?;
             Ok::<_, GitError>((id, start, fetched))
@@ -535,7 +547,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             self.io.create_directory(&gitdir_path)?;
         }
         let gitdir = self.io.at(&gitdir_path);
-        repo::init(&gitdir, bare, &url(self.base, &path)?)?;
+        repo::init(&gitdir, bare, &url(self.base, &path)?, filter.as_ref())?;
         self.write_pack(&gitdir, &pack_bytes, &indexed)?;
         repo::update_shallow(&gitdir, &[], &fetched.shallow, &fetched.unshallow)?;
         // HEAD isn't written yet, and nothing here reads it through `odb`.
@@ -571,14 +583,14 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             }
             None => gitdir.write_file("HEAD", format!("{head}\n").as_bytes())?,
         }
-        let written = if bare {
+        let written = if bare && filter.is_none() {
             Written::default()
         } else {
             self.check_out(
                 &mut odb,
                 &target,
                 &join(&gitdir_path, "index"),
-                Scope::Fresh(head),
+                Scope::Clone(head, filter.as_ref(), bare),
             )?
         };
         self.out.push_str(&format!(
@@ -621,7 +633,11 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         }
         let location = self.locate()?;
         let common = self.io.at(&location.common);
-        let origin = repo::origin_url(&common)?
+        let repo::Origin {
+            url: origin,
+            filter,
+        } = repo::origin(&common)?;
+        let origin = origin
             .ok_or_else(|| GitError::fatal("'origin' does not appear to be a git repository"))?;
         let path = repository_path(self.base, &origin)?;
         let mut shas = Vec::new();
@@ -642,11 +658,16 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             }
         }
         let mut odb = Odb::open(self.io.at(&location.common), &location.common)?;
-        let haves: BTreeSet<ObjectId> = odb.refs()?.into_values().collect();
+        // A filtered commit cannot promise every delta base in its tree.
+        let haves: BTreeSet<ObjectId> = if filter.is_some() {
+            BTreeSet::new()
+        } else {
+            odb.refs()?.into_values().collect()
+        };
         let shallow = odb.shallow_ids()?;
         let remote = Remote::new(self.transport, url(self.base, &path)?);
         let result = (|| {
-            remote.discover()?;
+            remote.discover(filter.is_some())?;
             let mut wants: Vec<(ObjectId, String)> = shas
                 .iter()
                 .map(|id| (*id, format!("refs/fetched/{id}")))
@@ -689,6 +710,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 haves: haves.iter().copied().collect(),
                 shallow: shallow.clone(),
                 depth,
+                blob_limit: filter.as_ref().map(|limit| limit.bytes),
             })?;
             Ok::<_, GitError>((wants, default_branch, fetched))
         })();
@@ -944,7 +966,10 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         Ok(())
     }
 
-    fn flatten(odb: &mut Odb<'_, P>, tree: ObjectId) -> Result<Entries, GitError> {
+    fn flatten(odb: &mut Odb<'_, P>, commit: ObjectId) -> Result<Entries, GitError> {
+        let tree = odb
+            .peel(commit, Kind::Tree)?
+            .ok_or_else(|| GitError::fatal(format!("reference is not a tree: {commit}")))?;
         let mut entries = Entries::new();
         let mut stack = vec![(Vec::new(), tree)];
         while let Some((prefix, tree)) = stack.pop() {
@@ -954,7 +979,15 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                     path.push(b'/');
                     stack.push((path, id));
                 } else {
-                    entries.insert(path, Tracked { mode, id, size: 0 });
+                    entries.insert(
+                        path,
+                        Tracked {
+                            mode,
+                            id,
+                            size: 0,
+                            skip_worktree: false,
+                        },
+                    );
                 }
             }
         }
@@ -967,14 +1000,23 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
     /// and a new file only while its path is vacant.
     #[allow(clippy::too_many_lines)]
     fn check_out(
-        &self,
+        &mut self,
         odb: &mut Odb<'_, P>,
         worktree: &str,
         index_path: &str,
         scope: Scope<'_, P::File>,
     ) -> Result<Written, GitError> {
+        let configured;
+        let (filter, cloning, bare) = if let Scope::Clone(_, filter, bare) = scope {
+            (filter, true, bare)
+        } else {
+            configured = repo::origin(&odb.io)?;
+            (configured.filter.as_ref(), false, false)
+        };
         let (source, fresh, partial, head) = match scope {
-            Scope::Fresh(commit) => (Source::Commit(commit), true, None, None),
+            Scope::Clone(commit, ..) | Scope::Fresh(commit) => {
+                (Source::Commit(commit), true, None, None)
+            }
             Scope::Full(commit, head) => (Source::Commit(commit), false, None, Some(head)),
             Scope::Paths(source, paths) => (source, false, Some(paths), None),
         };
@@ -987,12 +1029,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             .as_deref()
             .map_or_else(|| Ok(Entries::new()), index::read)?;
         let mut target = match source {
-            Source::Commit(commit) => {
-                let tree = odb
-                    .peel(commit, Kind::Tree)?
-                    .ok_or_else(|| GitError::fatal(format!("reference is not a tree: {commit}")))?;
-                Self::flatten(odb, tree)?
-            }
+            Source::Commit(commit) => Self::flatten(odb, commit)?,
             Source::Index => old.clone(),
         };
         // A full checkout of a worktree with an index keeps what is staged: an index entry that
@@ -1000,12 +1037,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         // replaces the entries it names, as native git's does.
         let staged: BTreeSet<Vec<u8>> = if partial.is_none() && old_index.is_some() {
             let head = match self.commit_of(odb, "HEAD")? {
-                Some(head) => {
-                    let tree = odb.peel(head, Kind::Tree)?.ok_or_else(|| {
-                        GitError::fatal(format!("reference is not a tree: {head}"))
-                    })?;
-                    Self::flatten(odb, tree)?
-                }
+                Some(head) => Self::flatten(odb, head)?,
                 None => Entries::new(),
             };
             old.iter()
@@ -1031,12 +1063,46 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 }
             }
         }
+        // A missing blob stays in a full index, but never stands for bytes we can
+        // write. A path restore leaves both the old entry and its file alone.
+        if let Some(filter) = filter {
+            let mut count = 0usize;
+            for (path, entry) in &mut target {
+                if entry.mode != GITLINK && !odb.contains(&entry.id)? {
+                    entry.skip_worktree = true;
+                    count += 1;
+                    if !cloning {
+                        filter.notice(&mut self.notice, path)?;
+                    }
+                }
+            }
+            if count > 0 && cloning {
+                let (noun, verb, pronoun) = if count == 1 {
+                    ("file", "is", "it")
+                } else {
+                    ("files", "are", "them")
+                };
+                self.notice = format!(
+                    "{count} {noun} of {} or more {verb} not here. git show REV:PATH can't print {pronoun}. For text, try gh repo read-file PATH -R OWNER/REPO --ref REV. Larger files may exceed its limit.\n",
+                    filter.label
+                );
+            }
+            if bare {
+                return Ok(Written::default());
+            }
+            if partial.is_some() {
+                target.retain(|_, entry| !entry.skip_worktree);
+            }
+        }
         let display = |path: &[u8]| join(worktree, &String::from_utf8_lossy(path));
         // The files read here and below, by path, for the changes that name them.
         let mut held: BTreeMap<Vec<u8>, P::File> = BTreeMap::new();
         let mut writes: Vec<Vec<u8>> = Vec::new();
         for (path, now) in &target {
-            let was = old.get(path);
+            if now.skip_worktree {
+                continue;
+            }
+            let was = old.get(path).filter(|was| !was.skip_worktree);
             let listed = was.is_some_and(|was| was.id == now.id && was.mode == now.mode);
             let stands = match was {
                 Some(was) if partial.is_some() && was.mode != GITLINK && now.mode != GITLINK => {
@@ -1062,9 +1128,11 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         let removes: Vec<Vec<u8>> = if partial.is_some() {
             Vec::new()
         } else {
-            old.keys()
-                .filter(|path| !target.contains_key(*path))
-                .cloned()
+            old.iter()
+                .filter(|(path, was)| {
+                    !was.skip_worktree && target.get(*path).is_none_or(|now| now.skip_worktree)
+                })
+                .map(|(path, _)| path.clone())
                 .collect()
         };
         let mut dirs: BTreeSet<String> = BTreeSet::new();
@@ -1122,7 +1190,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             }
             for path in writes.iter().chain(&removes) {
                 let host = display(path);
-                match old.get(path) {
+                match old.get(path).filter(|was| !was.skip_worktree) {
                     // A staged change would be replaced or removed with the index entry.
                     Some(_) if staged.contains(path) => {
                         changed.push(String::from_utf8_lossy(path).into_owned());

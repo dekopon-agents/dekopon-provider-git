@@ -330,6 +330,9 @@ pub(crate) fn find<P: Pool>(
 ) -> Result<Vec<Change>, GitError> {
     let (mut old, mut new) = (Vec::new(), Vec::new());
     for (at, change) in changes.iter().enumerate() {
+        if change.omitted {
+            continue;
+        }
         match (change.old, change.new) {
             (Some(side), None) => old.push(File::new(at, side)),
             (None, Some(side)) => new.push(File::new(at, side)),

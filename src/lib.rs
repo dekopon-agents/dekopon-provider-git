@@ -96,11 +96,7 @@ impl Capability for Read {
         if keep && !outcome.stdout.is_empty() {
             let _ = out.write_all(&outcome.stdout);
         }
-        // The SDK writes stderr only for a call that fails.
-        #[cfg(target_arch = "wasm32")]
-        if let Some(notice) = &outcome.notice {
-            dekopon_provider_sdk::export_bindings::dekopon::stdio::streams::write_stderr(notice);
-        }
+        stderr(outcome.notice);
         outcome.error.map_or(Ok(()), Err)
     }
 }
@@ -155,7 +151,16 @@ impl Capability for Fetch {
         if !outcome.stdout.is_empty() {
             let _ = out.write_all(&outcome.stdout);
         }
+        stderr(outcome.notice);
         outcome.error.map_or(Ok(()), Err)
+    }
+}
+
+fn stderr(_notice: Option<String>) {
+    // The SDK writes stderr only for a call that fails.
+    #[cfg(target_arch = "wasm32")]
+    if let Some(notice) = _notice {
+        dekopon_provider_sdk::export_bindings::dekopon::stdio::streams::write_stderr(&notice);
     }
 }
 

@@ -101,9 +101,7 @@ impl<'a, P: Pool> Odb<'a, P> {
         }
     }
 
-    /// An object's kind and size, read from its pack entry header (and a delta's own header)
-    /// without inflating the object.
-    pub(crate) fn header(&mut self, id: &oid) -> Result<Option<u64>, GitError> {
+    fn packed(&mut self, id: &oid) -> Result<Option<(usize, u64)>, GitError> {
         self.packs()?;
         let found = self.packs.as_ref().and_then(|packs| {
             packs.iter().enumerate().find_map(|(at, pack)| {
@@ -112,6 +110,18 @@ impl<'a, P: Pool> Odb<'a, P> {
                     .map(|index| (at, pack.index.pack_offset_at_index(index)))
             })
         });
+        Ok(found)
+    }
+
+    /// Check the indexes without reading each blob in a filtered tree.
+    pub(crate) fn contains(&mut self, id: &oid) -> Result<bool, GitError> {
+        Ok(self.packed(id)?.is_some() || self.loose(id)?.is_some())
+    }
+
+    /// An object's kind and size, read from its pack entry header (and a delta's own header)
+    /// without inflating the object.
+    pub(crate) fn header(&mut self, id: &oid) -> Result<Option<u64>, GitError> {
+        let found = self.packed(id)?;
         let Some((pack, offset)) = found else {
             return Ok(self.loose(id)?.map(|object| object.data.len() as u64));
         };
@@ -233,14 +243,7 @@ impl<'a, P: Pool> Odb<'a, P> {
     }
 
     fn find_at(&mut self, id: &oid, depth: u32) -> Result<Option<Object>, GitError> {
-        self.packs()?;
-        let found = self.packs.as_ref().and_then(|packs| {
-            packs.iter().enumerate().find_map(|(at, pack)| {
-                pack.index
-                    .lookup(id)
-                    .map(|index| (at, pack.index.pack_offset_at_index(index)))
-            })
-        });
+        let found = self.packed(id)?;
         match found {
             Some((pack, offset)) => self.decode(pack, offset, depth).map(Some),
             None => self.loose(id),

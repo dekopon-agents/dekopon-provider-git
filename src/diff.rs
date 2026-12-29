@@ -35,6 +35,7 @@ pub(crate) struct Change {
     pub(crate) old: Option<Side>,
     pub(crate) new: Option<Side>,
     pub(crate) renamed: Option<Renamed>,
+    pub(crate) omitted: bool,
 }
 
 /// Where a renamed file was, and how alike the two are.
@@ -450,12 +451,13 @@ pub(crate) fn diff<P: Pool>(
     let pathspec = Pathspec::parse("diff", paths)?;
     let old_tree = tree_of(odb, old, out.repository)?;
     let new_tree = tree_of(odb, new, out.repository)?;
-    let changes = changes(
+    let changes = review(
         odb,
         Some(old_tree),
         Some(new_tree),
         &pathspec,
-        options.renames,
+        &options,
+        out,
     )?;
     if changes.is_empty() {
         return Ok(());
@@ -479,12 +481,38 @@ pub(crate) fn changes<P: Pool>(
     old: Option<ObjectId>,
     new: Option<ObjectId>,
     pathspec: &Pathspec,
-    renames: Renames,
 ) -> Result<Vec<Change>, GitError> {
     let mut changes = Vec::new();
     let mut base = Vec::new();
     walk(odb, old, new, &mut base, pathspec, usize::MAX, &mut changes)?;
-    match renames {
+    Ok(changes)
+}
+
+/// Keep omitted paths for name listings, but never compare their contents.
+pub(crate) fn review<P: Pool>(
+    odb: &mut Odb<'_, P>,
+    old: Option<ObjectId>,
+    new: Option<ObjectId>,
+    pathspec: &Pathspec,
+    options: &Options,
+    out: &mut Out,
+) -> Result<Vec<Change>, GitError> {
+    let mut changes = changes(odb, old, new, pathspec)?;
+    if let Some(filter) = crate::repo::origin(&odb.io)?.filter {
+        for change in &mut changes {
+            for side in change.old.into_iter().chain(change.new) {
+                if side.mode != MODE_GITLINK && !odb.contains(&side.id)? {
+                    change.omitted = true;
+                    filter.notice(&mut out.notice, &change.path)?;
+                    break;
+                }
+            }
+        }
+        if !options.name_only && !options.name_status {
+            changes.retain(|change| !change.omitted);
+        }
+    }
+    match options.renames {
         Renames::Skip => Ok(changes),
         Renames::Find => rename::find(odb, changes).map_err(|error| {
             error.at_limit(
@@ -575,6 +603,7 @@ pub(crate) fn print<P: Pool>(
                             old,
                             new,
                             renamed: None,
+                            omitted: false,
                         };
                         file_patch(odb, &half, abbrev, options, out)?;
                     }
@@ -708,6 +737,7 @@ fn walk<P: Pool>(
                     old,
                     new,
                     renamed: None,
+                    omitted: false,
                 });
             }
         }
@@ -889,6 +919,7 @@ fn file_patch<P: Pool>(
         old,
         new,
         renamed,
+        ..
     } = change;
     let (old, new) = (*old, *new);
     let from = renamed.as_ref().map_or(path, |renamed| &renamed.from);
