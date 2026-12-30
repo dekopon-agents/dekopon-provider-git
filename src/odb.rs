@@ -42,7 +42,6 @@ const WINDOWS: usize = 4;
 pub(crate) struct Commit {
     pub(crate) tree: ObjectId,
     pub(crate) parents: Vec<ObjectId>,
-    /// The commit has parents, but the repository is shallow here and does not hold them.
     pub(crate) cut: bool,
     pub(crate) time: i64,
     pub(crate) raw: Rc<Vec<u8>>,
@@ -101,7 +100,6 @@ impl<'a, P: Pool> Odb<'a, P> {
         })
     }
 
-    /// A linked worktree's HEAD lives in its own git directory; everything else is common.
     pub(crate) fn with_head(io: Io<'a, P>, head: Vec<u8>) -> Self {
         Self {
             io,
@@ -127,13 +125,11 @@ impl<'a, P: Pool> Odb<'a, P> {
         Ok(found)
     }
 
-    /// Check the indexes without reading each blob in a filtered tree.
+    // Check the indexes without reading each blob in a filtered tree.
     pub(crate) fn contains(&mut self, id: &oid) -> Result<bool, GitError> {
         Ok(self.packed(id)?.is_some() || self.loose(id)?.is_some())
     }
 
-    /// An object's kind and size, read from its pack entry header (and a delta's own header)
-    /// without inflating the object.
     pub(crate) fn header(&mut self, id: &oid) -> Result<Option<u64>, GitError> {
         let found = self.packed(id)?;
         let Some((pack, offset)) = found else {
@@ -161,14 +157,12 @@ impl<'a, P: Pool> Odb<'a, P> {
         Ok(ids)
     }
 
-    /// The branch `HEAD` is on, by its full name; `None` when it is detached.
     pub(crate) fn head_branch(&self) -> Option<String> {
         let head = String::from_utf8_lossy(&self.head);
         let name = head.strip_prefix("ref:")?.trim();
         name.starts_with("refs/heads/").then(|| name.to_owned())
     }
 
-    /// Every ref, loose over packed, by name.
     pub(crate) fn refs(&mut self) -> Result<BTreeMap<String, ObjectId>, GitError> {
         let mut refs = self.packed_refs()?.clone();
         let mut dirs = vec!["refs".to_owned()];
@@ -593,7 +587,6 @@ impl<'a, P: Pool> Odb<'a, P> {
             .map(|(_, id)| id))
     }
 
-    /// Keep the final name as well as the id for symbolic refs such as HEAD and origin/HEAD.
     fn resolve_ref<'n>(
         &mut self,
         name: Cow<'n, str>,
@@ -653,7 +646,6 @@ impl<'a, P: Pool> Odb<'a, P> {
         Ok(None)
     }
 
-    /// Shorten a ref only as far as the name still identifies it unambiguously.
     pub(crate) fn abbrev_ref(
         &mut self,
         spec: &str,

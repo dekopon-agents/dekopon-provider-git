@@ -12,8 +12,6 @@ use crate::pool::{Op, Pool};
 const READ_CALL_BYTES: u32 = 256 * 1024;
 const LIST_ENTRIES: usize = 1_024;
 
-/// A directory standing in for a workspace pool granted read-only, for native tests of
-/// `git.read`: every write is refused, as the broker refuses it.
 pub struct Dir {
     root: PathBuf,
 }

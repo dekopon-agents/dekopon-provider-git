@@ -10,16 +10,13 @@ const READ_CALL_BYTES: u64 = 256 * 1024;
 const WRITE_CALL_BYTES: usize = 1024 * 1024;
 const LIST_ENTRIES: u32 = 1_024;
 
-/// A change the broker holds until the call exits 0: then every queued change applies, or none
-/// does. The SDK's own `Op`, over any [`Pool`]'s file handle.
 pub enum Op<F> {
-    /// A directory only this call sees until then. It lands where nothing is, or an empty
-    /// directory.
     CreateDirectory(String),
-    /// Removes the directory if nothing is in it by then.
     PruneDirectory(String),
-    /// Removes the very file the handle opened.
-    Remove { path: String, unchanged: F },
+    Remove {
+        path: String,
+        unchanged: F,
+    },
     Write {
         path: String,
         bytes: Vec<u8>,
@@ -28,7 +25,6 @@ pub enum Op<F> {
 }
 
 impl<F> Op<F> {
-    /// Space in the batch for the path and any file contents.
     fn cost(&self) -> usize {
         match self {
             Self::CreateDirectory(path)
@@ -79,9 +75,8 @@ pub trait Pool {
         bytes: &[u8],
     ) -> Result<(), StorageError>;
     fn publish(&self, staged: Self::Staged) -> Result<(), StorageError>;
-    /// Queues `ops` behind what the call has queued, all of them or none.
+    // Queues `ops` behind what the call has queued, all of them or none.
     fn queue(&self, ops: Vec<Op<Self::File>>) -> Result<(), StorageError>;
-    /// Queues the staged file as a write of its path.
     fn commit(&self, staged: Self::Staged, expect: Expect<Self::File>) -> Result<(), StorageError>;
     fn discard(&self, staged: Self::Staged);
     fn create_directory(&self, path: &str) -> Result<(), StorageError>;
@@ -144,7 +139,6 @@ pub(crate) struct Io<'a, P: Pool> {
     pub(crate) object_cap: u64,
 }
 
-/// A file's handle and the bytes read through it.
 pub(crate) type Held<F> = (F, Vec<u8>);
 
 pub(crate) struct Opened<F> {
@@ -187,8 +181,7 @@ impl<'a, P: Pool> Io<'a, P> {
         ))
     }
 
-    /// A path under a file is not there, as `open` and `list` take it: a checkout asks about
-    /// `DIR/FILE` where its tree turns the file `DIR` into a directory.
+    // A checkout asks about `DIR/FILE` where its tree turns the file `DIR` into a directory.
     pub(crate) fn stat(&self, rel: &str) -> Result<Option<EntryStat>, GitError> {
         let path = self.path(rel);
         match self.pool.stat(&path) {
@@ -232,7 +225,6 @@ impl<'a, P: Pool> Io<'a, P> {
         Ok(out)
     }
 
-    /// Hands the bytes to `each` a chunk at a time, for a file the guest need not hold whole.
     pub(crate) fn read_each(
         &self,
         file: &P::File,
@@ -266,8 +258,8 @@ impl<'a, P: Pool> Io<'a, P> {
         Ok(self.read_held(rel)?.map(|(_, bytes)| bytes))
     }
 
-    /// The file at `rel` and its bytes. A queued change that names the handle holds only while
-    /// that very file is at the path; opening the path again could name another.
+    // A queued change that names the handle holds only while that very file is at the path. Opening
+    // the path again could name another.
     pub(crate) fn read_held(&self, rel: &str) -> Result<Option<Held<P::File>>, GitError> {
         let Some(opened) = self.open(rel)? else {
             return Ok(None);
@@ -297,8 +289,6 @@ impl<'a, P: Pool> Io<'a, P> {
         }
     }
 
-    /// Writes a whole file through a staged write, published at once. Any failure discards the
-    /// staged bytes and leaves the committed file as it was.
     pub(crate) fn write_file(&self, rel: &str, bytes: &[u8]) -> Result<(), GitError> {
         let staged = self.stage_whole(rel, bytes)?;
         self.pool
@@ -314,8 +304,6 @@ impl<'a, P: Pool> Io<'a, P> {
         }
     }
 
-    /// Queues the directory at `rel`, and any missing parents, private to this call until it
-    /// succeeds. The outermost one lands with everything under it in one step.
     pub(crate) fn queue_directory(&self, rel: &str) -> Result<(), GitError> {
         let mut batch = self.batch();
         for (at, _) in rel.match_indices('/') {
@@ -335,7 +323,6 @@ impl<'a, P: Pool> Io<'a, P> {
         batch.flush()
     }
 
-    /// Stages `bytes` at `rel`. Any failure discards the staged bytes.
     fn stage_whole(&self, rel: &str, bytes: &[u8]) -> Result<P::Staged, GitError> {
         let path = self.path(rel);
         let staged = self
@@ -354,7 +341,6 @@ impl<'a, P: Pool> Io<'a, P> {
         Ok(staged)
     }
 
-    /// Creates the directory and any missing parents; an existing directory is fine.
     pub(crate) fn create_dirs(&self, rel: &str) -> Result<(), GitError> {
         let mut at = String::new();
         for part in rel.split('/').filter(|part| !part.is_empty()) {
@@ -380,7 +366,6 @@ impl<'a, P: Pool> Io<'a, P> {
         Ok(())
     }
 
-    /// Creates one directory whose parent exists.
     pub(crate) fn create_directory(&self, rel: &str) -> Result<(), GitError> {
         let path = self.path(rel);
         self.pool
@@ -405,8 +390,7 @@ impl<'a, P: Pool> Io<'a, P> {
     }
 }
 
-/// Queued changes, handed to the broker about [`WRITE_CALL_BYTES`] at a time, so the guest never
-/// holds a whole tree.
+// In batches, so the guest never holds a whole tree.
 pub(crate) struct Batch<'io, 'pool, P: Pool> {
     io: &'io Io<'pool, P>,
     ops: Vec<Op<P::File>>,
@@ -414,8 +398,6 @@ pub(crate) struct Batch<'io, 'pool, P: Pool> {
 }
 
 impl<P: Pool> Batch<'_, '_, P> {
-    /// Adds `op`, whose path is relative to the workspace's root. A file too big for one batch
-    /// is staged in chunks and committed under its condition.
     pub(crate) fn push(&mut self, op: Op<P::File>) -> Result<(), GitError> {
         let cost = op.cost();
         if self.size + cost > WRITE_CALL_BYTES {
@@ -467,7 +449,6 @@ pub(crate) const fn limit_name(limit: QuotaLimit) -> &'static str {
     }
 }
 
-/// A workspace refusal, passed on unchanged: the limit, used, cap, requested and the path.
 pub(crate) fn write_failed(error: &StorageError) -> GitError {
     match &error.failure {
         Failure::QuotaExceeded(refusal) => GitError::quota(format!(

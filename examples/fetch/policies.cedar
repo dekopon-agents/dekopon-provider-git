@@ -12,6 +12,7 @@ permit(
     resource == Dekopon::Provider::"git"
 ) when { context has agent && context.agent == "reviewer" };
 
+// The broker lets an agent use its default login unless a rule forbids it.
 @id("app-login")
 forbid(
     principal,

@@ -1,6 +1,3 @@
-//! Renames as native git finds them by default: identical files first, then a file whose name is
-//! unique on both sides, then the most alike of what is left, at 50% alike or more.
-
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -13,18 +10,18 @@ use crate::pool::Pool;
 
 const MAX_SCORE: u32 = 60_000;
 const MIN_SCORE: u32 = MAX_SCORE / 2;
-/// Two files that alone share a name pair up at 75% alike, before any other file is compared.
+// git's own numbers. Two files that alone share a name pair up at 75% alike, before any other file
+// is compared.
 const MIN_NAME_SCORE: u32 = MIN_SCORE + (MAX_SCORE - MIN_SCORE) / 2;
-/// git's `diff.renameLimit`: past this many squared pairs only the two passes above run.
+// git's `diff.renameLimit`.
 const LIMIT: usize = 1_000;
-/// The identical sources git weighs for one target.
+// The identical sources git weighs for one target.
 const IDENTICAL: usize = 100;
-/// The best sources git keeps for one target.
+// The best sources git keeps for one target.
 const KEPT: usize = 4;
 const SPAN_BYTES: u32 = 64;
 const SPAN_HASHES: u32 = 107_927;
 
-/// How many bytes of a file fall in lines, or 64-byte runs of long ones, of each hash.
 type Spans = HashMap<u32, u32>;
 
 struct File {
@@ -48,8 +45,6 @@ impl File {
         self.side.mode & MODE_TYPE == MODE_REGULAR
     }
 
-    /// Reads a small file whole, as its patch reads it from the cache next. A large one gives
-    /// its size alone, which often settles that no other file is like it.
     fn size<P: Pool>(&mut self, odb: &mut Odb<'_, P>) -> Result<u64, GitError> {
         if let Some(size) = self.size {
             return Ok(size);
@@ -100,13 +95,11 @@ fn spans(data: &[u8]) -> Spans {
     counts
 }
 
-/// Whether two sizes leave room for the files to be `least` alike.
 fn sizes_allow(old: u64, new: u64, least: u32) -> bool {
     let max = u64::from(MAX_SCORE);
     new > 0 && old.max(new) * (max - u64::from(least)) >= old.abs_diff(new) * max
 }
 
-/// How alike two files are, out of [`MAX_SCORE`], by the bytes of `old` still in `new`.
 fn score(copied: u64, old: u64, new: u64) -> u32 {
     u32::try_from(copied * u64::from(MAX_SCORE) / old.max(new)).unwrap_or(MAX_SCORE)
 }
@@ -123,7 +116,6 @@ struct Candidate {
     same_name: bool,
 }
 
-/// Best first; an empty slot is last.
 fn best_first(a: &Option<Candidate>, b: &Option<Candidate>) -> Ordering {
     let rank = |slot: &Option<Candidate>| slot.map(|found| (found.score, found.same_name));
     rank(b).cmp(&rank(a))
@@ -133,9 +125,7 @@ struct Finder<'c> {
     changes: &'c [Change],
     old: Vec<File>,
     new: Vec<File>,
-    /// Each deleted file, by its place in `old`: whether a rename took it.
     used: Vec<bool>,
-    /// Each added file, by its place in `new`: the deleted file it was, and how alike they are.
     pairs: Vec<Option<(usize, u32)>>,
 }
 
@@ -197,7 +187,6 @@ impl<'c> Finder<'c> {
     }
 
     fn unique_names<P: Pool>(&mut self, odb: &mut Odb<'_, P>) -> Result<(), GitError> {
-        // A name two files share maps to nothing.
         let mut olds: HashMap<&[u8], Option<usize>> = HashMap::new();
         for old in self.unused_old() {
             olds.entry(self.old_name(old))
@@ -239,9 +228,8 @@ impl<'c> Finder<'c> {
         Ok(())
     }
 
-    /// Weighs every file left on one side against every one on the other. The deleted files are
-    /// indexed by span, so files with nothing in common cost no more than their sizes: comparing
-    /// each pair's spans would run a large commit out of the call's fuel.
+    // The deleted files are indexed by span, because comparing every pair's spans would run a large
+    // commit out of the call's fuel.
     fn most_alike<P: Pool>(&mut self, odb: &mut Odb<'_, P>) -> Result<(), GitError> {
         let (olds, news) = (self.unused_old(), self.unpaired_new());
         if olds.len() * news.len() > LIMIT * LIMIT {
@@ -323,7 +311,6 @@ impl<'c> Finder<'c> {
     }
 }
 
-/// Joins each deleted file to the added file it became, at the added file's place.
 pub(crate) fn find<P: Pool>(
     odb: &mut Odb<'_, P>,
     changes: Vec<Change>,

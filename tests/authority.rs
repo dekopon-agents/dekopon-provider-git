@@ -1,7 +1,3 @@
-//! Each capability needs its own grant. `git.read` imports the workspace and nothing else, so it
-//! can read the pool but never reach the network; `git.hash` imports nothing. Only `git.fetch`
-//! imports HTTP, and only it writes.
-
 #![cfg(test)]
 
 use dekopon_broker_host::{BrokerHostError, StorageRejection};
@@ -127,7 +123,6 @@ fn read_without_a_storage_grant_is_refused_by_the_host() {
     assert_storage_disabled(denied, "git.read");
 }
 
-/// The harness grants no workspace, so a capability that touches it is refused by the host.
 fn assert_storage_disabled(
     outcome: Result<dekopon_provider_sdk_testkit::ComponentOutput, HarnessError>,
     capability: &str,

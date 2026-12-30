@@ -29,8 +29,8 @@ pub struct Git {
     words: Words,
 }
 
-/// The command word and what follows it, whole. As arguments of its own, clap would drop a `--`
-/// that comes first, and `checkout -- FILE` would read as `checkout FILE`.
+// Whole, because clap would drop a `--` that comes first, and `checkout -- FILE` would read as
+// `checkout FILE`.
 struct Words {
     command: String,
     args: Vec<String>,
@@ -62,7 +62,6 @@ impl FromArgMatches for Words {
             .unwrap_or_default()
             .cloned()
             .collect();
-        // `git COMMAND --help` prints the one help page, which clap returns as an error.
         if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
             Git::command()
                 .no_binary_name(true)
@@ -129,7 +128,6 @@ pub(crate) fn propose(git: Git, stdin_piped: bool) -> Result<Proposal<GitProvide
                 "git: repository path '{part}' is refused; -C and --git-dir take a directory in the workspace, as repos/app or /repos/app, with no '..'"
             )));
         };
-        // A leading '/' starts again from the workspace's root, whatever came before it.
         at = if part.starts_with('/') {
             dir
         } else {
@@ -151,7 +149,6 @@ pub(crate) fn propose(git: Git, stdin_piped: bool) -> Result<Proposal<GitProvide
     })
 }
 
-/// The command word, parsed for the capability that runs it.
 enum Parsed {
     Read(ReadCommand),
     Fetch(FetchCommand),

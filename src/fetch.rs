@@ -19,7 +19,6 @@ use crate::remote::{Depth, Remote, RemoteRef, Traffic, Transport, Want};
 use crate::repo;
 use crate::revs::Miss;
 
-/// Names tried for a new worktree's entry before it gives up.
 const ENTRY_TRIES: u32 = 100;
 
 /// The commands `git.fetch` runs.
@@ -125,7 +124,6 @@ fn number(option: &str, value: Option<&str>) -> Result<u32, GitError> {
         .ok_or_else(|| GitError::fatal(format!("depth {value} is not a positive number")))
 }
 
-/// Pulls `--depth N`, `--depth=N`, `--deepen N` and `--deepen=N` out of `args`.
 fn depth_option(args: &[String], allow_deepen: bool) -> Result<(Depth, Vec<String>), GitError> {
     let mut depth = Depth::default();
     let mut seen = false;
@@ -181,7 +179,6 @@ fn valid_name(part: &str, max: usize, dots: bool) -> bool {
         })
 }
 
-/// `OWNER/REPO`, from `OWNER/REPO[.git]` or a URL on the owner's origin.
 pub(crate) fn repository_path(base: &Base, spec: &str) -> Result<String, GitError> {
     let rest = if spec.contains("://") {
         spec.strip_prefix(base.as_str())
@@ -223,7 +220,6 @@ fn subject(raw: &[u8]) -> String {
     String::from_utf8_lossy(line).into_owned()
 }
 
-/// A tree entry's path is checked as git's verify_path does before anything is written.
 fn checked_name(name: &[u8]) -> bool {
     !name.is_empty()
         && name != b"."
@@ -233,7 +229,6 @@ fn checked_name(name: &[u8]) -> bool {
         && !name.contains(&0)
 }
 
-/// `prefix` and a tree or index entry's `name` under it, refused unless a checkout can write it.
 fn checked_path(prefix: &[u8], name: &[u8]) -> Result<Vec<u8>, GitError> {
     if !checked_name(name) {
         return Err(GitError::fatal(format!(
@@ -243,9 +238,8 @@ fn checked_path(prefix: &[u8], name: &[u8]) -> Result<Vec<u8>, GitError> {
         )));
     }
     let path = [prefix, name].concat();
-    // The workspace names its files in UTF-8. A name that is not would be written under its
-    // lossy form while the index records its bytes, and git would see the file as deleted and
-    // another as untracked.
+    // The workspace names its files in UTF-8. Written under its lossy form, this one would look to
+    // git like a deleted file and an untracked one.
     if std::str::from_utf8(name).is_err() {
         return Err(GitError::fatal(format!(
             "path is not UTF-8, which the workspace's file names must be: {}",
@@ -255,38 +249,26 @@ fn checked_path(prefix: &[u8], name: &[u8]) -> Result<Vec<u8>, GitError> {
     Ok(path)
 }
 
-/// What a checkout writes, and into what.
 enum Scope<'a, F> {
-    /// A clone counts omitted paths even when bare.
     Clone(ObjectId, Option<&'a repo::BlobLimit>, bool),
-    /// A new worktree in a directory only this call sees.
     Fresh(ObjectId),
-    /// A commit into all of a worktree, moving its HEAD.
     Full(ObjectId, Head<F>),
-    /// The paths named, over whatever a worktree has there; HEAD stays.
     Paths(Source, &'a [String]),
 }
 
-/// Where a path-limited checkout takes its blobs from.
 #[derive(Clone, Copy)]
 enum Source {
     Commit(ObjectId),
     Index,
 }
 
-/// What a clone starts from and which refs it keeps.
 enum Start {
-    /// The remote's HEAD, and the branch it is on, if any.
     Head(Option<String>),
-    /// The branch `--branch` named.
     Branch(String),
-    /// The full ref of the tag `--branch` named.
     Tag(String),
-    /// A ref or full object id to detach at without keeping any refs.
     Revision(String),
 }
 
-/// The HEAD a full checkout writes, over the one it read.
 struct Head<F> {
     path: String,
     text: String,
@@ -304,7 +286,6 @@ fn is_blob(bytes: &[u8], id: ObjectId) -> bool {
     gix_object::compute_hash(gix_hash::Kind::Sha1, Kind::Blob, bytes).is_ok_and(|hash| hash == id)
 }
 
-/// A queued write replaces the very file that was read, or lands only where nothing is.
 fn over<F>(held: Option<F>) -> Expect<F> {
     held.map_or(Expect::Absent, Expect::Unchanged)
 }
@@ -341,7 +322,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         })
     }
 
-    /// Whether a clone or a new worktree may take `dir`: nothing is there, or an empty directory.
     fn vacant(&self, dir: &str) -> Result<bool, GitError> {
         if dir.is_empty() {
             return Ok(false);
@@ -358,8 +338,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         self.traffic.received += traffic.received;
     }
 
-    /// Writes the pack and then its index, so a reader never sees an unindexed pack. A refusal
-    /// of either discards what this call wrote and touches nothing else.
+    // The pack goes first, so nobody finds an index without its pack.
     fn write_pack(
         &self,
         gitdir: &Io<'_, P>,
@@ -369,8 +348,8 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         let stem = format!("objects/pack/pack-{}", indexed.checksum);
         let data = format!("{stem}.pack");
         let index = format!("{stem}.idx");
-        // A filtered fetch can return the very same pack. Only a new pack
-        // belongs to this call to remove if writing the index fails.
+        // A filtered fetch can return the very same pack, so only a new one is this call's to
+        // remove if writing the index fails.
         if gitdir.open(&data)?.is_some() {
             if gitdir.open(&index)?.is_none() {
                 gitdir.write_file(&index, &indexed.idx)?;
@@ -387,8 +366,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         Ok(())
     }
 
-    /// The first name for `target`'s entry under `dir` that nothing has: its own, or with a
-    /// number after it.
     fn worktree_entry(&self, dir: &str, target: &str) -> Result<String, GitError> {
         let name = target.rsplit('/').next().unwrap_or("worktree");
         let first = join(dir, name);
@@ -408,7 +385,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         )))
     }
 
-    /// A revision needs only its own lookup. With `--branch`, a branch wins over a tag.
     fn start(
         remote: &Remote<'_, T>,
         named: Option<String>,
@@ -545,8 +521,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             "Cloning into {}'{dir}'...\n",
             if bare { "bare repository " } else { "" }
         ));
-        // Everything below is written into DIR while only this call sees it, and DIR lands whole
-        // when the call exits 0. A failed call has nothing to clean up.
+        // Only this call sees DIR until it exits 0, so a failed call has nothing to clean up.
         self.io.queue_directory(&target)?;
         let gitdir_path = if bare {
             target.clone()
@@ -672,7 +647,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         let mut haves = BTreeSet::new();
         if filter.is_none() {
             haves.extend(odb.refs()?.into_values());
-            // A --revision clone has no refs under refs/, only a detached HEAD.
             if odb.head_branch().is_none()
                 && let Some(id) = odb.read_ref("HEAD", 0)?
                 && let Some(commit) = odb.peel(id, Kind::Commit)?
@@ -822,8 +796,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             self.report(&written, &worktree);
             return Ok(());
         };
-        // A full checkout of a local branch's name takes the branch's commit, as native git does,
-        // even where a tag of the same name resolves first as a revision.
+        // As native git does, even where a tag of the same name resolves first as a revision.
         let local = format!("refs/heads/{rev}");
         let branch = if paths.is_empty() && refname_ok(&local) {
             odb.read_ref(&local, 0)?
@@ -936,7 +909,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             .map(|commit| commit.raw)
             .unwrap_or_default();
         let wt_gitdir = self.worktree_entry(&join(&location.common, "worktrees"), &target)?;
-        // Each lands on its own, so neither can be in the other.
         let within = |inner: &str, outer: &str| {
             inner
                 .strip_prefix(outer)
@@ -1011,10 +983,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         Ok(entries)
     }
 
-    /// Checks out what `scope` names into `worktree` and records it in `index_path`. Whatever
-    /// refuses it, the pool's headroom included, does so before anything is queued. In a worktree
-    /// that exists, each replace and remove holds only while the path has the very file read here,
-    /// and a new file only while its path is vacant.
     #[allow(clippy::too_many_lines)]
     fn check_out(
         &mut self,
@@ -1049,9 +1017,8 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             Source::Commit(commit) => Self::flatten(odb, commit)?,
             Source::Index => old.clone(),
         };
-        // A full checkout of a worktree with an index keeps what is staged: an index entry that
-        // HEAD's tree lacks, or holds with another blob or mode. A path-limited checkout
-        // replaces the entries it names, as native git's does.
+        // An index entry that HEAD's tree lacks, or holds with another blob or mode, is staged work
+        // that a full checkout must not lose.
         let staged: BTreeSet<Vec<u8>> = if partial.is_none() && old_index.is_some() {
             let head = match self.commit_of(odb, "HEAD")? {
                 Some(head) => Self::flatten(odb, head)?,
@@ -1059,8 +1026,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             };
             old.iter()
                 .filter(|(path, was)| {
-                    // The index is replaced even if the blob is omitted and no
-                    // working file needs to be written or removed.
                     let differs = |entry: &Tracked| entry.id != was.id || entry.mode != was.mode;
                     head.get(*path).is_none_or(differs) && target.get(*path).is_none_or(differs)
                 })
@@ -1082,7 +1047,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 }
             }
         }
-        // Decide what we can write before planning any writes or removals.
         if let Some(filter) = filter {
             let mut count = 0usize;
             for (path, entry) in &mut target {
@@ -1117,7 +1081,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             }
         }
         let display = |path: &[u8]| join(worktree, &String::from_utf8_lossy(path));
-        // The files read here and below, by path, for the changes that name them.
         let mut held: BTreeMap<Vec<u8>, P::File> = BTreeMap::new();
         let mut writes: Vec<Vec<u8>> = Vec::new();
         for (path, now) in &target {
@@ -1181,14 +1144,11 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 .collect();
             let mut untracked = Vec::new();
             let mut tracked_in_way = Vec::new();
-            // Directories are made after the removals, so a file where one goes must be a path
-            // the checkout removes, or a file that becomes a submodule (removed too), and
-            // nothing else may stand there.
             for dir in &dirs {
                 match self.io.stat(&join(worktree, dir))? {
                     None => new_dirs.push(dir),
-                    // Whatever is there now: another writer can put the tracked file back before
-                    // it is read below, and its removal then needs the directory made.
+                    // Another writer can put the tracked file back before it is read below, and its
+                    // removal then needs the directory made.
                     Some(_)
                         if old
                             .get(dir.as_bytes())
@@ -1234,8 +1194,8 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                     Some(was)
                         if was.mode == GITLINK
                             && target.get(path).is_some_and(|now| now.mode == GITLINK) => {}
-                    // It goes when the submodule leaves the tree or becomes a file: only an
-                    // empty directory may go, as the provider checks out no submodule.
+                    // Only an empty directory may go: no submodule is checked out here, so anything
+                    // in it is somebody's work.
                     Some(was) if was.mode == GITLINK => match self.io.stat(&host)? {
                         None => self.absent(worktree, path, &mut untracked)?,
                         Some(stat)
@@ -1256,8 +1216,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                     },
                     None => match self.io.stat(&host)? {
                         None => {}
-                        // A directory the tree turns into a file goes when the checkout removes
-                        // everything in it.
                         Some(stat)
                             if is_dir(&stat) && self.only_leaving(&host, path, &removes)? => {}
                         Some(_) => untracked.push(String::from_utf8_lossy(path).into_owned()),
@@ -1273,7 +1231,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                         .collect::<String>()
                 )));
             }
-            // A new submodule's path is checked both as a path and as a directory.
             untracked.sort();
             untracked.dedup();
             if !untracked.is_empty() {
@@ -1286,9 +1243,8 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
                 )));
             }
         }
-        // Each written file, the index and HEAD hold their bytes and an entry until the call ends,
-        // beside what they replace, and a queued removal frees nothing until then.
-        // An entry whose file stays keeps the size it has; a written one takes its blob's below.
+        // What is written sits beside what it replaces until the call ends, and a removal frees
+        // nothing until then. An entry whose file stays keeps the size it has.
         for (path, tracked) in &mut target {
             if let Some(was) = old.get(path)
                 && was.id == tracked.id
@@ -1318,8 +1274,7 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             .map(|path| (path, target[path].id))
             .collect();
         let all: Entries = if partial.is_some() {
-            // Each checked-out entry displaces an old one at a directory above it, or beneath
-            // it, as in native git's index, so no path is also a directory above another.
+            // As in native git's index, no path is also a directory above another.
             let mut merged = old.clone();
             for (path, entry) in &target {
                 let mut above = path
@@ -1397,7 +1352,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
             let text = String::from_utf8_lossy(path);
             prune.extend(text.match_indices('/').map(|(at, _)| text[..at].to_owned()));
         }
-        // A submodule that leaves the tree, or becomes a file, was an empty directory above.
         prune.extend(
             removes
                 .iter()
@@ -1442,8 +1396,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         Ok(written)
     }
 
-    /// Looks for what hides a tracked `path` the worktree no longer has: an ancestor that is not
-    /// a directory is untracked work in the checkout's way.
     fn absent(
         &self,
         worktree: &str,
@@ -1468,8 +1420,6 @@ impl<P: Pool, T: Transport> Ctx<'_, P, T> {
         Ok(())
     }
 
-    /// Whether the directory at `host`, the worktree's `prefix`, holds files and only files at
-    /// paths in `removes`, which is sorted.
     fn only_leaving(
         &self,
         host: &str,
@@ -1527,7 +1477,7 @@ fn candidates(name: &str) -> Vec<String> {
     ]
 }
 
-/// Where a fetched ref is kept, so the next fetch sends it as a have.
+// Kept so that the next fetch sends it as a have.
 pub(crate) fn local_name(remote: &str) -> String {
     let name = remote.strip_prefix("refs/").unwrap_or(remote);
     if let Some(branch) = name.strip_prefix("heads/") {

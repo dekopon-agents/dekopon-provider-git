@@ -22,7 +22,6 @@ pub(crate) enum Pkt<'a> {
 }
 
 impl<'a> Pkt<'a> {
-    /// A data line without its trailing newline, as text.
     pub(crate) fn text(&self) -> Option<&'a str> {
         match self {
             Self::Data(bytes) => {
@@ -71,7 +70,6 @@ impl<'a> Reader<'a> {
         Ok(Some(pkt))
     }
 
-    /// The next packet, which must exist.
     pub(crate) fn expect(&mut self) -> Result<Pkt<'a>, GitError> {
         self.next()?
             .ok_or_else(|| protocol("the response ended early"))

@@ -13,7 +13,6 @@ use crate::run::{Out, refuse};
 const TAKES: &str =
     "; it takes --short, -s or --porcelain, and paths, as in git status --short -- src/";
 
-/// What happened to a path between two of HEAD, the index and the working tree.
 #[derive(Clone, Copy)]
 enum Change {
     Added,
@@ -42,16 +41,12 @@ impl Change {
     }
 }
 
-/// Paths in the byte order native git prints them in.
 type Changes = BTreeMap<Vec<u8>, Change>;
 
 #[derive(Default)]
 struct Found {
-    /// The index against HEAD.
     staged: Changes,
-    /// The working tree against the index.
     unstaged: Changes,
-    /// A directory with no tracked file stands for what is in it, with a `/` after its name.
     untracked: BTreeSet<Vec<u8>>,
 }
 
@@ -98,7 +93,6 @@ pub(crate) fn status<P: Pool>(
             odb.peel(id, Kind::Tree)?
                 .ok_or_else(|| GitError::fatal("bad object HEAD"))?,
         ),
-        // A branch with no commit yet.
         Err(_) => None,
     };
     let mut found = Found {
@@ -121,7 +115,6 @@ pub(crate) fn status<P: Pool>(
     }
 }
 
-/// How the index differs from HEAD, whose files are `head`.
 fn staged(head: Vec<diff::Change>, tracked: &Entries, pathspec: &Pathspec) -> Changes {
     let mut head: BTreeMap<Vec<u8>, Side> = head
         .into_iter()
@@ -141,7 +134,6 @@ fn staged(head: Vec<diff::Change>, tracked: &Entries, pathspec: &Pathspec) -> Ch
     changes
 }
 
-/// A working tree, read through `io`, and what the index and the command line say of it.
 struct Tree<'a, 'p, P: Pool> {
     io: Io<'p, P>,
     tracked: &'a Entries,
@@ -150,7 +142,6 @@ struct Tree<'a, 'p, P: Pool> {
 
 impl<P: Pool> Tree<'_, '_, P> {
     fn compare(&self, odb: &mut Odb<'_, P>, found: &mut Found) -> Result<(), GitError> {
-        // Every tracked file is gone until the walk meets it.
         found.unstaged = self
             .tracked
             .iter()
@@ -179,15 +170,14 @@ impl<P: Pool> Tree<'_, '_, P> {
                         _ => {}
                     }
                 } else if was.is_some_and(|was| was.mode == GITLINK) {
-                    // Whatever is in a submodule is its own repository's.
                     found.unstaged.remove(path.as_bytes());
                 } else if self.holds_tracked(&path) {
                     if self.pathspec.dir(path.as_bytes()) {
                         dirs.push(path);
                     }
                 } else if self.pathspec.whole(path.as_bytes()) {
-                    // Native git doesn't list a directory in a tracked file's place: the file is
-                    // deleted, and that is all it says.
+                    // Native git doesn't list a directory in a tracked file's place, only the file
+                    // as deleted.
                     if was.is_none() && self.holds_files(&path)? {
                         found.untracked.insert(format!("{path}/").into_bytes());
                     }
@@ -199,8 +189,6 @@ impl<P: Pool> Tree<'_, '_, P> {
         Ok(())
     }
 
-    /// How the tracked file at `path`, `size` bytes long when it was listed, differs from its
-    /// index entry.
     fn file(
         &self,
         odb: &mut Odb<'_, P>,
@@ -213,7 +201,6 @@ impl<P: Pool> Tree<'_, '_, P> {
         if was.mode == GITLINK {
             return Ok(Some(Change::TypeChanged));
         }
-        // Its size settles most edits without opening it.
         if !was.fits(odb, size)? {
             return Ok(Some(Change::Modified));
         }
@@ -232,8 +219,7 @@ impl<P: Pool> Tree<'_, '_, P> {
             .is_some_and(|(path, _)| path.starts_with(&under))
     }
 
-    /// Whether a file, or a repository of its own, is anywhere under the untracked `dir`. Empty
-    /// directories don't count, as in native git.
+    // Empty directories don't count, as in native git.
     fn holds_files(&self, dir: &str) -> Result<bool, GitError> {
         let mut dirs = vec![dir.to_owned()];
         while let Some(dir) = dirs.pop() {
@@ -252,7 +238,7 @@ impl<P: Pool> Tree<'_, '_, P> {
         Ok(false)
     }
 
-    /// Whether `dir` is another clone or working tree, which native git never looks into.
+    // Another clone or working tree, which native git never looks into.
     fn is_repository(&self, dir: &str) -> Result<bool, GitError> {
         let dotgit = join(dir, ".git");
         Ok(match self.io.stat(&dotgit)? {
@@ -276,8 +262,8 @@ fn short(found: &Found, out: &mut Out) -> Result<(), GitError> {
     Ok(())
 }
 
-/// Native git's long form. A checkout this provider made has no reflog and no upstream, so there
-/// is no "HEAD detached at" and no line on how far the branch is ahead.
+// A checkout this provider made has no reflog and no upstream, so there is no "HEAD detached at"
+// and no line on how far the branch is ahead.
 fn long(found: &Found, branch: Option<&str>, initial: bool, out: &mut Out) -> Result<(), GitError> {
     match branch {
         Some(branch) => {

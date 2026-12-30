@@ -1,36 +1,25 @@
-//! `--stat` as native git prints it when it isn't writing to a terminal, 80 columns wide.
+// As native git prints it when it isn't writing to a terminal, 80 columns wide.
 
 use crate::error::GitError;
 use crate::run::Out;
 
 const WIDTH: usize = 80;
-/// What a row spends outside the name, the number and the bar: ` name | 12 +++` and a last column.
 const FRAME: usize = 6;
-/// The bar's share when a row is too wide: three eighths of it, frame and number included.
+// The bar's share when a row is too wide: three eighths of it, frame and number included.
 const BAR_SHARE: usize = WIDTH * 3 / 8;
 
-/// How much one file changed.
 pub(crate) enum Size {
-    Lines {
-        added: u32,
-        deleted: u32,
-    },
-    Binary {
-        old: usize,
-        new: usize,
-    },
-    /// A binary file with the same bytes on both sides: a move or a mode change.
+    Lines { added: u32, deleted: u32 },
+    Binary { old: usize, new: usize },
     SameBinary,
 }
 
-/// One file's row: its name as `--numstat` prints it, so quoted names are ASCII and a byte is a
-/// column.
+// Quoted names are ASCII, so a byte is a column.
 pub(crate) struct Row {
     pub(crate) name: Vec<u8>,
     pub(crate) size: Size,
 }
 
-/// The columns of the name, the number and the bar, and the change a full bar stands for.
 struct Columns {
     name: usize,
     number: usize,
@@ -70,7 +59,6 @@ impl Columns {
         }
     }
 
-    /// `count` as a length of bar, at least one column for any change at all.
     const fn scale(&self, count: usize) -> usize {
         if count == 0 {
             0
@@ -94,7 +82,6 @@ impl Columns {
         }
     }
 
-    /// The name in its column. One too long loses its start, up to a `/` if there is one.
     fn name(&self, name: &[u8]) -> Vec<u8> {
         let mut shown = Vec::with_capacity(self.name);
         if name.len() > self.name {
