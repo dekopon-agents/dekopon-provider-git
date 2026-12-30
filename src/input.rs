@@ -26,7 +26,6 @@ impl ReadCommand {
         })
     }
 
-    /// The way on from a refusal at a limit.
     pub(crate) const fn narrower(self) -> &'static str {
         match self {
             Self::RevParse => "",
@@ -62,7 +61,6 @@ pub struct ReadInput {
 )]
 pub struct HashInput {}
 
-/// `path` from the workspace's root, which a leading `/` also names; `None` when it has a `..`.
 pub(crate) fn repository_dir(path: &str) -> Option<String> {
     let mut parts = Vec::new();
     for part in path.split('/') {
@@ -75,7 +73,6 @@ pub(crate) fn repository_dir(path: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// The directory a typed `repository` names; the workspace's root when it is absent.
 pub(crate) fn directory(repository: Option<&str>) -> Result<String, GitError> {
     let path = repository.unwrap_or_default();
     repository_dir(path).ok_or_else(|| {

@@ -8,7 +8,6 @@ use crate::pkt::{self, DELIM, FLUSH, Pkt, Reader};
 
 const AGENT: &str = concat!("agent=dekopon-git-provider/", env!("CARGO_PKG_VERSION"));
 
-/// `dekopon:http/client`'s `send`: the component's import, or a native adapter in tests.
 pub trait Transport {
     fn send(&self, request: Request) -> Result<Response, HttpError>;
 }
@@ -47,9 +46,7 @@ pub(crate) struct Want {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Depth {
-    /// `--depth N`: history N commits deep from each want.
     Shallow(u32),
-    /// `--deepen N`: N commits deeper than the repository's shallow boundary.
     Deepen(u32),
 }
 
@@ -71,8 +68,8 @@ pub struct Traffic {
     pub received: u64,
 }
 
-/// A protocol-v2 smart-HTTP client for one repository URL. The URL is built from the owner's
-/// base URL and a checked `OWNER/REPO`; nothing the agent types names the origin.
+// Built from the owner's base URL and a checked `OWNER/REPO`: nothing the agent types may name the
+// origin.
 pub(crate) struct Remote<'a, T: Transport> {
     transport: &'a T,
     url: String,
@@ -184,7 +181,6 @@ impl<'a, T: Transport> Remote<'a, T> {
             .map_err(|error| GitError::fatal(format!("header {name}: {error}")))
     }
 
-    /// The discovery GET: the server must speak protocol v2 with shallow fetches.
     pub(crate) fn discover(&self, filtered: bool) -> Result<(), GitError> {
         let request = Request::new(
             method::GET,

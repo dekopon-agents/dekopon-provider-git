@@ -20,28 +20,24 @@ httpdate = "=1.0.3"
 schemars = "=1.2.2"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.157"
-# gix component crates at the versions gix 0.90.0 resolves, as the 11-21 study pinned them;
-# high-level gix is bound to std::fs paths.
+# At the versions gix 0.90.0 resolves. gix itself reads repositories only through std::fs.
 gix-hash = { version = "=0.28.1", default-features = false, features = ["sha1"] }
 gix-object = { version = "=0.66.1", default-features = false }
 gix-pack = { version = "=0.77.0", default-features = false, features = ["sha1"] }
 gix-imara-diff = { version = "=0.3.3", default-features = false }
 gix-zlib = { version = "=0.4.0", default-features = false }
-# The fetch's index-pack: a CRC-32 per pack entry, as the .idx records it.
 crc32fast = { version = "=1.5.6", default-features = false }
 
 [dev-dependencies]
 dekopon-provider-sdk-testkit = "=0.128.0"
 dekopon-broker-host = "=0.128.0"
-# The broker's own workspace pools, which tests/fetch.rs runs git.fetch on.
 dekopon-storage-host = "=0.128.0"
 dekopon-capability = "=0.128.0"
 dekopon-core = "=0.128.0"
 tokio = { version = "=1.54.1", features = ["rt-multi-thread"] }
 
 [lints.rust]
-# `deny`, not `forbid`: wit-bindgen's export glue is `unsafe` by construction and expands in this
-# crate, so `src/lib.rs` allows it on exactly the generated module. No handwritten `unsafe`.
+# Not `forbid`: what wit-bindgen generates is `unsafe`, and `src/lib.rs` allows it for that module alone.
 unsafe_code = "deny"
 
 [lints.rustdoc]

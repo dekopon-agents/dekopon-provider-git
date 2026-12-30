@@ -1,5 +1,3 @@
-//! The command line the agent types, as the broker proposes it.
-
 #![cfg(test)]
 
 use dekopon_git_provider::GitProvider;
@@ -100,8 +98,6 @@ fn every_repository_selector_is_checked_before_joining() {
     }
 }
 
-/// A leading `/` is the workspace root in every selector, and starts again from there, as an
-/// absolute path does in native git.
 #[test]
 fn a_leading_slash_names_the_workspace_root_for_every_command() {
     for (selectors, repository) in [
@@ -180,7 +176,6 @@ fn clone_fetch_checkout_and_worktree_add_go_to_git_fetch() {
         proposed(&["-C", "repos/head", "checkout", "HEAD", "--", "src/"]).1,
         json!({"repository": "repos/head", "command": "checkout", "args": ["HEAD", "--", "src/"]})
     );
-    // The `--` that comes first is what tells a file from a revision.
     assert_eq!(
         proposed(&["-C", "repos/head", "checkout", "--", "README.md", "-C"]).1,
         json!({"repository": "repos/head", "command": "checkout", "args": ["--", "README.md", "-C"]})
@@ -207,7 +202,6 @@ fn clone_fetch_checkout_and_worktree_add_go_to_git_fetch() {
         json!({"repository": "repos/dekopon.git", "command": "worktree", "args": ["add", "--no-checkout", "../base", "BASE"]})
     );
     assert!(usage(&["--git-dir", "x.git", "fetch", "origin", "main"]).contains("--git-dir"));
-    // Native git would take the workspace root for the working tree.
     assert!(usage(&["--git-dir", "x/.git", "status"]).contains("point -C at"));
 }
 

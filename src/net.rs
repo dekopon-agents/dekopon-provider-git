@@ -6,8 +6,6 @@ use dekopon_provider_sdk::provider::{Header, HttpError, HttpErrorCode, Request, 
 
 use crate::remote::Transport;
 
-/// `dekopon:http/client`'s `send` over plain HTTP/1.1, for native tests against a loopback
-/// `git http-backend`. It records every request it sends.
 #[derive(Default)]
 pub struct Loopback {
     sent: RefCell<Vec<(String, String)>>,
@@ -19,7 +17,6 @@ impl Loopback {
         Self::default()
     }
 
-    /// Each request's method and URI, in order.
     #[must_use]
     pub fn sent(&self) -> Vec<(String, String)> {
         self.sent.borrow().clone()

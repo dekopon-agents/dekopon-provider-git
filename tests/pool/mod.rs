@@ -1,5 +1,5 @@
-//! A directory served to the provider as a workspace pool by the broker's own storage host, so
-//! the queue, its conditions, private directories and quota are the real ones.
+// The broker's own storage host serves the pool, so the queue, its conditions, private directories
+// and quota are the real ones.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -26,25 +26,20 @@ pub struct Quota {
 }
 
 impl Quota {
-    /// The workspace's defaults: `perPool.maxBytes` 250 MiB and `maxFiles` 100,000.
     pub const DEFAULT: Self = Self {
         max_bytes: 250 * MIB,
         max_files: 100_000,
     };
 }
 
-/// A workspace call about to be made; a queued change is one of its own, before its `queue`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Call {
     pub name: &'static str,
     pub path: String,
 }
 
-/// Runs before each call: it can record it, refuse it, or be another writer at work.
 type Hook = Box<dyn FnMut(&Call, &Writer) -> Result<(), ws::StorageError>>;
 
-/// The directory `root` as a pool. The host starts at a call's first use of it, with what `root`
-/// holds, and [`Dir::finish`] ends the call and puts what the pool then holds back in `root`.
 pub struct Dir {
     root: PathBuf,
     quota: Quota,
@@ -55,15 +50,12 @@ pub struct Dir {
 struct Live {
     session: WorkspaceSession,
     writer: Writer,
-    /// The host's root, unless the call runs beside another on its pool.
     storage: Option<TempDir>,
 }
 
-/// Another invocation on the same pool.
 #[derive(Clone)]
 pub struct Writer(StorageHost);
 
-/// `invocation`'s claim on the pool every call here shares.
 pub fn claim(invocation: &str, capability: &str, access: StorageAccess) -> StorageGrantRequest {
     StorageGrantRequest::new(
         invocation.parse().unwrap(),
@@ -89,7 +81,6 @@ fn session(host: &StorageHost) -> WorkspaceSession {
 }
 
 impl Writer {
-    /// Writes `path` at once, making its missing parents.
     pub fn put(&self, path: &str, bytes: &[u8]) {
         let mut session = session(&self.0);
         for (at, _) in path.match_indices('/') {
@@ -106,7 +97,6 @@ impl Writer {
         session(&self.0).rename(from, to).unwrap();
     }
 
-    /// Every entry another invocation sees: a file's bytes, or `None` for a directory.
     pub fn entries(&self) -> BTreeMap<String, Option<Vec<u8>>> {
         let session = session(&self.0);
         let mut out = BTreeMap::new();
@@ -147,7 +137,6 @@ impl Writer {
         out
     }
 
-    /// Bytes and entries the pool counts against its quota.
     pub fn used(&self) -> (u64, u64) {
         let usage = session(&self.0).pool().usage();
         (usage.used_bytes, usage.files)
@@ -205,7 +194,6 @@ impl Dir {
         dir
     }
 
-    /// Another call on the pool `writer` writes, while the call that opened it runs.
     pub fn beside(writer: &Writer) -> Self {
         let dir = Self::new("");
         *dir.live.borrow_mut() = Some(Live {
@@ -216,14 +204,11 @@ impl Dir {
         dir
     }
 
-    /// The storage host that serves the pool, for a component run on it.
     pub fn host(&self) -> StorageHost {
         self.begin();
         self.live.borrow().as_ref().unwrap().writer.0.clone()
     }
 
-    /// Ends the call as the broker does: when it `succeeded` its queue applies, all of it or
-    /// none, and otherwise it is dropped, as it is for a call the broker kills.
     pub fn finish(&self, succeeded: bool) -> Result<StorageEvidence, StorageHostError> {
         self.begin();
         let live = self.live.take().unwrap();
@@ -239,7 +224,6 @@ impl Dir {
             "the pool counts what it holds and nothing a call left"
         );
         let before = pool_entries(&self.root);
-        // In reverse a directory comes after those in it.
         for (path, was) in before.iter().rev() {
             let path_on_disk = self.root.join(path);
             match (was, after.get(path)) {
@@ -284,7 +268,7 @@ impl Dir {
         call(&mut self.live.borrow_mut().as_mut().unwrap().session)
     }
 
-    /// One host call, counted as the broker counts it.
+    // One host call, counted as the broker counts it.
     fn call<T>(
         &self,
         name: &'static str,

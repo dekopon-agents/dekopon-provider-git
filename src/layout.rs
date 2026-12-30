@@ -1,9 +1,7 @@
 use crate::error::GitError;
 use crate::pool::{Io, Pool, is_dir, join};
 
-/// Joins `rel` to `base` lexically. `..` may climb inside the workspace but never above its
-/// root, and an absolute path is refused: the workspace has no symlinks, so the lexical path is
-/// the path.
+// The workspace has no symlinks, so the lexical path is the path.
 pub(crate) fn resolve(base: &str, rel: &str) -> Option<String> {
     if rel.starts_with('/') {
         return None;
@@ -21,7 +19,6 @@ pub(crate) fn resolve(base: &str, rel: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// The path from directory `from` to `to`, both workspace paths, as `../` steps and names.
 pub(crate) fn relative(from: &str, to: &str) -> String {
     let from: Vec<&str> = from.split('/').filter(|part| !part.is_empty()).collect();
     let to: Vec<&str> = to.split('/').filter(|part| !part.is_empty()).collect();
@@ -35,8 +32,6 @@ pub(crate) fn relative(from: &str, to: &str) -> String {
     }
 }
 
-/// Where a repository's pieces are: `common` holds objects, refs, `shallow` and `config`;
-/// `gitdir` holds this checkout's `HEAD` and `index`; `worktree` is the checked-out tree.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Location {
     pub(crate) common: String,
@@ -44,8 +39,6 @@ pub(crate) struct Location {
     pub(crate) worktree: Option<String>,
 }
 
-/// Finds the repository at `dir` as git does: `dir/.git` as a directory or a `gitdir:` file,
-/// else `dir` itself as a bare repository. `None` when neither is there.
 pub(crate) fn discover<P: Pool>(io: &Io<'_, P>, dir: &str) -> Result<Option<Location>, GitError> {
     let root = io.at("");
     let dotgit = join(dir, ".git");
@@ -87,7 +80,7 @@ pub(crate) fn discover<P: Pool>(io: &Io<'_, P>, dir: &str) -> Result<Option<Loca
     }))
 }
 
-/// Look for a parent only to suggest an explicit -C. Never run there implicitly.
+// A parent is only ever suggested as an explicit -C, never used.
 pub(crate) fn not_repository<P: Pool>(io: &Io<'_, P>, shown: &str) -> GitError {
     let mut dir = io.path("");
     let shown = if dir.is_empty() {

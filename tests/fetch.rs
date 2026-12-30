@@ -1,7 +1,3 @@
-//! `git.fetch` natively: protocol-v2 fetches through the `dekopon:http/client` shape into a
-//! workspace-shaped pool, against `git http-backend` on loopback, each compared with native git
-//! fetching the same wants from the same server.
-
 #![cfg(test)]
 
 use std::cell::RefCell;
@@ -92,7 +88,6 @@ impl Drop for TempDir {
     }
 }
 
-/// `git http-backend` behind a minimal HTTP/1.1 server on loopback, one CGI run per request.
 struct Server {
     port: u16,
     log: Arc<Mutex<Vec<String>>>,
@@ -271,8 +266,6 @@ fn commit_all(work: &Path, message: &str, date: u64) -> String {
     ok(work, &["rev-parse", "HEAD"])
 }
 
-/// A server repository: five commits of history, then base, head and a third round, with an
-/// executable, a symlink, nested directories, a binary file and a file over 1 MiB.
 fn fixture() -> Fixture {
     let tmp = TempDir::new("srv");
     let work = tmp.0.join("work");
@@ -362,7 +355,6 @@ impl Fixture {
     }
 }
 
-/// Runs the command up to the provider's exit; the broker has not ended the call.
 fn start(
     pool: &Dir,
     origin: &str,
@@ -395,7 +387,6 @@ fn run(
     outcome
 }
 
-/// Runs a command the provider finishes and the broker then refuses: the path and why.
 fn conflict(
     pool: &Dir,
     fx: &Fixture,
@@ -451,8 +442,6 @@ fn packs(repo: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Native git fetching the same wants, keeping them where the provider keeps them; returns the
-/// server's object count from its progress.
 fn native_fetch(repo: &Path, url: &str, args: &[&str]) -> usize {
     let mut argv = vec!["fetch", "--progress", "--no-tags", "--no-write-fetch-head"];
     argv.extend(args.iter().take_while(|arg| arg.starts_with("--")));
@@ -468,7 +457,6 @@ fn native_fetch(repo: &Path, url: &str, args: &[&str]) -> usize {
         .unwrap_or(0)
 }
 
-/// Each `.idx` is byte-identical to native `git index-pack` of the same `.pack`.
 fn assert_index_pack(repo: &Path, scratch: &Path) {
     for pack in packs(repo) {
         let copy = scratch.join(pack.file_name().unwrap());
@@ -506,8 +494,6 @@ fn pack_objects(pack: &Path) -> usize {
     u32::from_be_bytes(idx[8 + 255 * 4..8 + 256 * 4].try_into().unwrap()) as usize
 }
 
-/// The tree `git archive REV` writes, as the workspace holds it: a symlink is a file holding its
-/// target, and an executable a plain file.
 fn archive(repo: &Path, rev: &str, into: &Path) -> BTreeMap<String, Vec<u8>> {
     std::fs::create_dir_all(into).unwrap();
     let tar = git_env(
@@ -601,7 +587,6 @@ fn clone_fetch_by_sha_and_ref_and_check_out_match_native_git() {
     assert_eq!(refs(&ours), refs(&theirs));
     assert_eq!(ok(&ours, &["symbolic-ref", "HEAD"]), "refs/heads/main");
 
-    // By SHA, depth 1, with the kept refs as haves.
     let before = packs(&ours);
     let head_ref = format!("refs/fetched/{}", fx.head);
     let out = succeeded(&run(
@@ -626,7 +611,6 @@ fn clone_fetch_by_sha_and_ref_and_check_out_match_native_git() {
     assert_eq!(shallow(&ours), shallow(&theirs));
     assert_eq!(refs(&ours), refs(&theirs));
 
-    // By ref, incremental: only what the kept refs do not already cover.
     let before = packs(&ours);
     let out = succeeded(&run(
         &pool,
@@ -658,7 +642,6 @@ fn clone_fetch_by_sha_and_ref_and_check_out_match_native_git() {
     assert_eq!(refs(&ours), refs(&theirs));
     assert_index_pack(&ours, &scratch);
 
-    // Base and head checked out, each byte-identical to git archive.
     for (name, rev) in [("base", &fx.base), ("head", &fx.head)] {
         let out = succeeded(&run(
             &pool,
@@ -689,7 +672,6 @@ fn clone_fetch_by_sha_and_ref_and_check_out_match_native_git() {
         ""
     );
 
-    // A re-checkout writes only the paths whose blob changed and removes the paths that left.
     let changed = ok(
         &theirs,
         &["diff", "--name-status", "--no-renames", &fx.head, &fx.r3],
@@ -780,8 +762,6 @@ fn filtered_refetch_keeps_the_pack_under_quota() {
     assert_eq!(show(), "# app\n");
     fetched.unwrap();
 
-    // An interrupted fetch can leave just the pack. Refuse the index once,
-    // then verify that another fetch can finish publishing it.
     std::fs::remove_file(pack.with_extension("idx")).unwrap();
     let refused = Dir::hooked(&root, refuse_at("stage", 1));
     let (status, error) = call(&refused, &fx, "app", &fetch).unwrap_err();
@@ -1181,8 +1161,7 @@ fn filter_refusals_name_the_filter_and_leave_nothing() {
     assert!(!root.join("app").exists());
 }
 
-/// Eight blobs shared across the tree keep the pack small while the checkout reads and
-/// writes more than 250 MiB. Store them uncompressed to make the read volume predictable.
+// Stored uncompressed, to make the read volume predictable.
 #[test]
 fn a_large_clone_checks_out_all_its_files() {
     let fx = fixture();
@@ -1248,7 +1227,6 @@ fn a_damaged_or_truncated_pack_leaves_no_clone() {
             {
                 return Loopback::new().send(request);
             }
-            // Keep the sideband framing valid even when the pack is short.
             let mut body = format!("000dpackfile\n{:04x}\x01", self.0.len() + 5).into_bytes();
             body.extend(&self.0);
             body.extend(b"0000");
@@ -1298,8 +1276,8 @@ fn a_damaged_or_truncated_pack_leaves_no_clone() {
     }
 }
 
-/// The fixture with branches and tags for `clone --branch`. `v1` is a tag that begins another
-/// tag's name, `both` a branch and a tag on different commits, and `file` a tag on a blob.
+// Keep v1.2 alongside v1 because ls-refs returns prefix matches and clone must select the exact
+// tag.
 fn named_fixture() -> Fixture {
     let fx = fixture();
     let srv = fx.tmp.0.join("srv/acme/app.git");
@@ -1591,7 +1569,6 @@ fn clone_of_a_branch_the_server_lacks_is_native_gits_refusal_and_writes_nothing(
             assert_eq!(message, stderr.trim_end(), "{name:?}");
             assert_eq!(pool_entries(&pool_dir), before, "{name:?}");
         }
-        // The server has this tag, but no commit is behind it.
         let args = [bare, &["--branch", "file", &url, "app"]].concat();
         let (status, message) = failed(&run(&pool, &fx, None, FetchCommand::Clone, &args));
         assert_eq!(status, 128);
@@ -1642,7 +1619,6 @@ fn the_fetch_that_show_names_brings_the_patch() {
     assert_eq!(show(), origin);
 }
 
-/// Runs any command as its own call: its stdout, or the refusal.
 fn call(pool: &Dir, fx: &Fixture, dir: &str, args: &[&str]) -> Result<String, (u8, String)> {
     let fetching = match args[0] {
         "fetch" => FetchCommand::Fetch,
@@ -1664,8 +1640,6 @@ fn call(pool: &Dir, fx: &Fixture, dir: &str, args: &[&str]) -> Result<String, (u
     }
 }
 
-/// The fixture with `main` at the last of its five commits of history, each one small file, and
-/// that commit.
 fn history() -> (Fixture, String) {
     let fx = fixture();
     let srv = fx.tmp.0.join("srv/acme/app.git");
@@ -1755,7 +1729,6 @@ fn the_fetch_a_refused_revision_names_makes_the_command_work() {
             ["checkout", "HEAD~1"] => assert_eq!(readme("app"), "history 3\n"),
             ["checkout", ..] => assert_eq!(readme("app"), "history 2\n"),
             ["worktree", ..] => assert_eq!(readme("tree"), "history 2\n"),
-            // The commit is there; its own parent is one more, as `show` says of any such commit.
             ["show", "HEAD^"] => {
                 assert!(now.starts_with(&ok(&app, &["log", "-1", "HEAD^"])), "{now}");
             }
@@ -1818,7 +1791,6 @@ fn checkout_of_a_branch_name_checks_out_the_branch_when_a_tag_shares_its_name() 
     let app = pool_dir.join("app");
     ok(&app, &["tag", "main", &fx.head]);
 
-    // `main` names both the branch, at base, and a tag, at head: native git takes the branch.
     succeeded(&run(
         &pool,
         &fx,
@@ -1833,7 +1805,6 @@ fn checkout_of_a_branch_name_checks_out_the_branch_when_a_tag_shares_its_name() 
     );
     assert_eq!(ok(&app, &["status", "--porcelain"]), "");
 
-    // `main~0` is a revision, so the tag resolves first and HEAD detaches at it.
     succeeded(&run(
         &pool,
         &fx,
@@ -2310,7 +2281,6 @@ fn fetch_head_follows_the_remote_default_and_leaves_local_branches_alone() {
         assert_eq!(ok(&app, &["branch", "--list"]), "* main");
         call(&pool, &fx, "app", &["show", "origin/HEAD"]).unwrap();
     }
-    // A detached remote HEAD has no branch for origin/HEAD to track.
     ok(&srv, &["update-ref", "--no-deref", "HEAD", &fx.base]);
     let (status, error) = call(&pool, &fx, "app", &["fetch", "origin", "HEAD"]).unwrap_err();
     assert_eq!(status, 128);
@@ -2438,7 +2408,6 @@ fn http_refusals_show_only_a_plain_reason_and_the_wait() {
     );
 }
 
-/// The words of a command line as `sh` splits it, without the leading `git`.
 fn pasted(command: &str) -> Vec<String> {
     let rest = command.strip_prefix("git ").expect("a git command");
     let out = Command::new("sh")
@@ -2462,7 +2431,6 @@ fn paste_fetch(pool: &Dir, fx: &Fixture, command: &str) {
     succeeded(&run(pool, fx, Some(at), FetchCommand::Fetch, args));
 }
 
-/// `log` prints what native git prints and exits 0; returns what it says on stderr.
 fn log_notice(root: &Path, dir: &str, args: &[&str]) -> Option<String> {
     let words = [&["log"], args].concat();
     let got = git(&Dir::new(root), Some(dir), &words);
@@ -2510,7 +2478,6 @@ fn log_names_the_command_that_brings_what_a_shallow_clone_left_out() {
         };
         let log = |args: &[&str]| log_notice(&root, dir, args);
 
-        // One commit. A path it doesn't hold prints nothing, and the answer is still cut short.
         for args in [
             &[][..],
             &["--oneline"],
@@ -2524,7 +2491,6 @@ fn log_names_the_command_that_brings_what_a_shallow_clone_left_out() {
         }
         assert_eq!(log(&["-n", "0"]), None);
 
-        // Four commits: said only when the walk gets to the last of them.
         succeeded(&run(
             &pool,
             &fx,
@@ -2540,7 +2506,6 @@ fn log_names_the_command_that_brings_what_a_shallow_clone_left_out() {
         let notice = log(&[]).unwrap();
         assert_eq!(Some(&notice), line("4 commits", &fourth).as_ref());
 
-        // The command in the line, pasted, brings the rest, and then `log` says nothing.
         let (_, command) = notice.trim_end().split_once("older history: ").unwrap();
         paste_fetch(&pool, &fx, command);
         assert_eq!(log(&[]), None);
@@ -2555,7 +2520,6 @@ fn log_names_the_command_that_brings_what_a_shallow_clone_left_out() {
     }
 }
 
-/// Runs `git.read` in the built component on `pool`: its stdout, stderr and exit status.
 fn component_read(pool: &Dir, input: serde_json::Value) -> (Vec<u8>, String, u8) {
     let component = std::env::var_os("DEKOPON_PROVIDER_COMPONENT")
         .expect("DEKOPON_PROVIDER_COMPONENT must point at a freshly built component");
@@ -2693,7 +2657,6 @@ fn log_of_a_range_says_only_that_its_own_side_was_cut() {
         succeeded(&run(&pool, &fx, None, FetchCommand::Fetch, args));
     };
     let range = format!("{}..{}", fx.base, fx.head);
-    // Without `-C`, the command has none either.
     let line = |commits: &str, cut: &str| {
         Some(format!(
             "git log: this clone stops here ({commits}). For older history: git fetch --deepen 200 origin {cut}\n"
@@ -2729,7 +2692,6 @@ fn quota_refuses_a_fetch_and_a_checkout_and_evicts_nothing() {
         FetchCommand::Clone,
         &["--bare", "acme/app", "app.git"],
     ));
-    // A pool bigger than the pack, so the pool's limit refuses it and not one file's.
     write(&pool_dir.join("notes"), &vec![b'n'; 1024 * 1024]);
     let repo = pool_dir.join("app.git");
     let before_refs = refs(&repo);
@@ -2843,8 +2805,6 @@ fn quota_refuses_a_fetch_and_a_checkout_and_evicts_nothing() {
     assert_eq!(pool_entries(&pool_dir), after, "{message}");
 }
 
-/// Refuses the `nth` call named `name`, counted from 1, for the pool's quota, as when another
-/// writer takes the room.
 fn refuse_at(
     name: &'static str,
     nth: usize,
@@ -2869,8 +2829,6 @@ fn refuse_at(
     }
 }
 
-/// Runs `act` once, before the first call named `name` at `path` (any path when it is empty):
-/// another writer at work.
 fn once_at(
     name: &'static str,
     path: &'static str,
@@ -2888,7 +2846,6 @@ fn once_at(
     }
 }
 
-/// Records every call in the log it returns.
 fn recording(root: &Path) -> (Dir, Rc<RefCell<Vec<Call>>>) {
     let log = Rc::new(RefCell::new(Vec::new()));
     let kept = Rc::clone(&log);
@@ -2899,8 +2856,6 @@ fn recording(root: &Path) -> (Dir, Rc<RefCell<Vec<Call>>>) {
     (dir, log)
 }
 
-/// A pool with a bare clone `app.git`, and with `first` one worktree added from it, which makes
-/// `app.git/worktrees`.
 fn bare_pool(fx: &Fixture, name: &str, first: bool) -> PathBuf {
     let pool_dir = fx.dir(name);
     succeeded(&run(
@@ -2922,10 +2877,6 @@ fn bare_pool(fx: &Fixture, name: &str, first: bool) -> PathBuf {
     pool_dir
 }
 
-/// While a clone or `worktree add` runs, no other invocation sees any of it, its entry under
-/// `worktrees/` included; when the call ends all of it is there. Refused or killed at any kind
-/// of call, its pack already written or not, it leaves the pool and its quota as they were, and
-/// the same command then succeeds.
 #[test]
 fn a_clone_or_worktree_is_seen_whole_or_not_at_all() {
     let fx = fixture();
@@ -3002,9 +2953,6 @@ fn a_clone_or_worktree_is_seen_whole_or_not_at_all() {
     }
 }
 
-/// Another writer puts a file at the destination while a clone or `worktree add` runs. Whether
-/// the call then fails or would have succeeded, the file is there, unchanged, and nothing of the
-/// call's is; the broker's refusal names the destination.
 #[test]
 fn another_writer_at_the_destination_keeps_its_file() {
     let fx = fixture();
@@ -3064,9 +3012,6 @@ fn another_writer_at_the_destination_keeps_its_file() {
     assert_eq!(pool_entries(&pool_dir), expected);
 }
 
-/// Two `worktree add` calls at once. With one base name both pick the same entry, and the second
-/// to finish is refused, naming it. In a repository with no `worktrees/` yet both make it, so
-/// the second is refused whatever its name. The first keeps its worktree, and trying again works.
 #[test]
 fn the_second_of_two_worktrees_added_at_once_is_refused_and_named() {
     let fx = fixture();
@@ -3118,8 +3063,6 @@ fn the_second_of_two_worktrees_added_at_once_is_refused_and_named() {
     }
 }
 
-/// A destination that is, is under, or holds the new worktree's own entry under `worktrees/` is
-/// refused before anything is queued.
 #[test]
 fn a_worktree_that_overlaps_its_own_entry_is_refused_before_anything_is_queued() {
     let fx = fixture();
@@ -3149,7 +3092,6 @@ fn a_worktree_that_overlaps_its_own_entry_is_refused_before_anything_is_queued()
     }
 }
 
-/// Every entry under `root`, directories (as `None`) and all: the whole pool.
 fn pool_entries(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
     let mut out = BTreeMap::new();
     let mut stack = vec![root.to_path_buf()];
@@ -3179,9 +3121,6 @@ fn pool_entries(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
     out
 }
 
-/// A server repository with 65 files at `base`, 60 of them under `pkg/`. `head` turns a file
-/// into a directory and a directory into a file, renames, removes, adds and modifies a file;
-/// `r3` rewrites every file under `pkg/` at the same size.
 fn wide() -> Fixture {
     let tmp = TempDir::new("wide");
     let work = tmp.0.join("work");
@@ -3249,7 +3188,6 @@ fn wide() -> Fixture {
     }
 }
 
-/// The changes a call queued, a big file's commit included.
 fn queued(log: &Rc<RefCell<Vec<Call>>>) -> BTreeSet<(&'static str, String)> {
     log.take()
         .into_iter()
@@ -3263,9 +3201,6 @@ fn queued(log: &Rc<RefCell<Vec<Call>>>) -> BTreeSet<(&'static str, String)> {
         .collect()
 }
 
-/// Clone, `checkout REV` and `worktree add` queue the work tree and its index. In a worktree that
-/// exists a checkout queues only what differs, prunes what it empties, and does nothing at once.
-/// Each tree matches `git archive`, and native git reads it as clean.
 #[test]
 fn a_checkout_queues_what_differs_and_matches_native_git() {
     let fx = wide();
@@ -3285,7 +3220,6 @@ fn a_checkout_queues_what_differs_and_matches_native_git() {
         &["acme/wide", "wide"],
     );
     succeeded(&cloned);
-    // One call for DIR and one for the whole tree, each with the usage it asks for first.
     let calls = log
         .borrow()
         .iter()
@@ -3310,7 +3244,6 @@ fn a_checkout_queues_what_differs_and_matches_native_git() {
         FetchCommand::Fetch,
         &["origin", &fx.head],
     ));
-    // A file the checkout would remove the directory `tree` from under is local work.
     write(&wide.join("tree/mine.txt"), b"mine\n");
     let (status, message) = failed(&run(
         &pool,
@@ -3379,7 +3312,6 @@ fn a_checkout_queues_what_differs_and_matches_native_git() {
     assert_eq!(files(&wt, &[".git"]), base);
     assert_eq!(clean(&wt), "");
 
-    // Its index is in the repository's own directory, and a file is restored from there.
     write(&wt.join("keep.txt"), b"edited\n");
     std::fs::remove_file(wt.join("drop.txt")).unwrap();
     succeeded(&run(
@@ -3393,9 +3325,8 @@ fn a_checkout_queues_what_differs_and_matches_native_git() {
     assert_eq!(clean(&wt), "");
 }
 
-/// A checkout refused part-way, or killed, leaves every file, the index and `HEAD` as they were:
-/// at its first change, and at a file big enough to be committed on its own, after others are
-/// queued.
+// Keep a small write queued before the oversized file’s separate commit so a refusal there
+// exercises rollback of earlier changes.
 #[test]
 fn a_failed_checkout_changes_nothing() {
     let fx = fixture();
@@ -3432,8 +3363,6 @@ fn a_failed_checkout_changes_nothing() {
     ));
 }
 
-/// Another writer changes something after `checkout REV` read it: the whole checkout is refused,
-/// naming that path, and nothing else in the pool changed.
 #[test]
 fn another_writers_change_refuses_the_checkout_and_names_the_path() {
     type Act = fn(&Writer);
@@ -3459,14 +3388,12 @@ fn another_writers_change_refuses_the_checkout_and_names_the_path() {
         ("wide/pkg/m0/f0.txt", Refusal::Changed, |writer| {
             writer.put("wide/pkg/m0/f0.txt", b"module 0 file 0\n");
         }),
-        // One it removes, and one it adds.
         ("wide/drop.txt", Refusal::Changed, |writer| {
             writer.put("wide/drop.txt", b"theirs\n");
         }),
         ("wide/add.txt", Refusal::AlreadyExists, |writer| {
             writer.put("wide/add.txt", b"theirs\n");
         }),
-        // One in a directory it makes.
         ("wide/fresh", Refusal::NotEmpty, |writer| {
             writer.put("wide/fresh/child.txt", b"theirs\n");
         }),
@@ -3504,8 +3431,6 @@ fn another_writers_change_refuses_the_checkout_and_names_the_path() {
         restore();
     }
 
-    // Another writer moves the file aside, puts one with the same bytes there while the checkout
-    // reads the path, and moves the first back. The file there is not the one that was read.
     let mut swap = once_at("open", "wide/pkg/m0/f0.txt", |writer| {
         writer.rename("wide/pkg/m0/f0.txt", "aside");
         writer.put("wide/pkg/m0/f0.txt", b"module 0 file 0\n");
@@ -3553,8 +3478,6 @@ fn another_writers_change_refuses_the_checkout_and_names_the_path() {
     assert_eq!(pool_entries(&pool_dir), expected);
 }
 
-/// What another writer adds where a checkout only takes away stays, and the checkout succeeds: a
-/// file at a tracked path that was already missing, and one in a directory the checkout empties.
 #[test]
 fn a_checkout_leaves_what_another_writer_adds_where_it_only_removes() {
     let fx = fixture();
@@ -3592,9 +3515,6 @@ fn a_checkout_leaves_what_another_writer_adds_where_it_only_removes() {
     assert_eq!(files(&app, &[".git"]), expected);
 }
 
-/// A checkout that rewrites files keeps each old file until the call ends, beside its new copy,
-/// and moves HEAD while they are held. Its up-front check counts all three: one byte short is
-/// refused before anything is queued, and exactly enough succeeds, detached or on a branch.
 #[test]
 fn a_rewriting_checkout_is_refused_up_front_when_old_and_new_copies_do_not_fit() {
     let fx = wide();
@@ -3676,9 +3596,6 @@ fn a_rewriting_checkout_is_refused_up_front_when_old_and_new_copies_do_not_fit()
     }
 }
 
-/// A file the checkout does not remove, where it needs a directory, refuses the checkout before
-/// anything is removed: an untracked one, full or path-limited, and a tracked one in a
-/// path-limited checkout. The tree, its index and HEAD stay as they were.
 #[test]
 fn a_file_left_where_a_directory_goes_refuses_the_checkout_before_any_write() {
     let fx = wide();
@@ -3721,8 +3638,6 @@ fn a_file_left_where_a_directory_goes_refuses_the_checkout_before_any_write() {
         );
         assert_eq!(files(&pool_dir, &[]), before, "{args:?}: {message}");
     }
-    // A path-limited checkout removes nothing, so a tracked file where it needs a directory
-    // refuses it too.
     let (status, message) = failed(&run(
         &Dir::new(&pool_dir),
         &fx,
@@ -3738,12 +3653,6 @@ fn a_file_left_where_a_directory_goes_refuses_the_checkout_before_any_write() {
     assert_eq!(files(&pool_dir, &[]), before, "{message}");
 }
 
-/// A full checkout that would replace or remove a staged change, an index entry that differs
-/// from `HEAD`, refuses before any write, though the file matches the index: an edit where a
-/// file becomes a directory, an edit and an addition under a directory that becomes a file, an
-/// edit to a file the revision changes and one to a file it keeps. A worktree added with
-/// `--no-checkout` has no index and nothing staged, so a path-limited and then a full checkout
-/// both succeed there.
 #[test]
 fn a_full_checkout_refuses_to_replace_or_remove_a_staged_change() {
     let fx = wide();
@@ -3794,7 +3703,6 @@ fn a_full_checkout_refuses_to_replace_or_remove_a_staged_change() {
         assert_eq!(files(&pool_dir, &[]), before, "{case}: {message}");
     }
 
-    // A staged mode change alone, with the file as the index has it, is a staged change too.
     let pool_dir = wide_clone(&fx, "mode-only");
     let wide = pool_dir.join("wide");
     ok(&wide, &["update-index", "--chmod=+x", "keep.txt"]);
@@ -3866,7 +3774,6 @@ fn a_full_checkout_refuses_to_replace_or_remove_a_staged_change() {
     );
 }
 
-/// A pool holding a clone of the `wide()` fixture at `wide`, with `head` fetched into it.
 fn wide_clone(fx: &Fixture, name: &str) -> PathBuf {
     let pool_dir = fx.dir(name);
     succeeded(&run(
@@ -3886,8 +3793,6 @@ fn wide_clone(fx: &Fixture, name: &str) -> PathBuf {
     pool_dir
 }
 
-/// An index with a path at merge stages 1 to 3 is refused by a full and a path-limited
-/// checkout with native git's message, before any write, and keeps its three stages.
 #[test]
 fn a_checkout_refuses_an_unmerged_index() {
     let fx = wide();
@@ -3938,9 +3843,6 @@ fn a_checkout_refuses_an_unmerged_index() {
     }
 }
 
-/// A split index (`core.splitIndex`) keeps its entries in a shared index the provider does
-/// not read, so a full and a path-limited checkout refuse it, naming its `link` extension,
-/// before any write, and the staged file stays in it.
 #[test]
 fn a_checkout_refuses_a_split_index() {
     let fx = wide();
@@ -3980,8 +3882,6 @@ fn a_checkout_refuses_a_split_index() {
     }
 }
 
-/// A submodule's directory is checked like a tracked file before a checkout removes it or
-/// puts a file there: local work in it refuses the checkout, and an empty one goes.
 #[test]
 fn a_checkout_keeps_local_work_where_a_submodule_was() {
     let fx = fixture();
@@ -4059,7 +3959,6 @@ fn a_checkout_keeps_local_work_where_a_submodule_was() {
     let sub = pool_dir.join("w/sub");
     assert!(sub.is_dir());
 
-    // Local work at the submodule's path: a file in place of its directory, then a file in it.
     for local in ["w/sub", "w/sub/work.txt"] {
         let path = pool_dir.join(local);
         if local == "w/sub" {
@@ -4088,7 +3987,6 @@ fn a_checkout_keeps_local_work_where_a_submodule_was() {
     }
     std::fs::create_dir_all(&sub).unwrap();
 
-    // An empty one goes, and a file can take its place and give it back.
     succeeded(&run(
         &Dir::new(&pool_dir),
         &fx,
@@ -4118,8 +4016,6 @@ fn a_checkout_keeps_local_work_where_a_submodule_was() {
         files(&pool_dir.join("w"), &[".git"])
     );
 
-    // A tracked file that becomes a submodule leaves its directory, though another writer had a
-    // directory there at the checkout's first look and put the file back before it was read.
     succeeded(&run(
         &Dir::new(&pool_dir),
         &fx,
@@ -4150,9 +4046,6 @@ fn a_checkout_keeps_local_work_where_a_submodule_was() {
     assert!(sub.is_dir());
 }
 
-/// A path-limited checkout that turns a file into a directory, or a directory into a file,
-/// drops the index entry it displaces when that path is already gone from disk, as native
-/// git's does, so native git can still write a tree from the index.
 #[test]
 fn a_path_limited_checkout_drops_the_index_entries_it_displaces() {
     let fx = fixture();
@@ -4253,7 +4146,6 @@ fn a_path_limited_checkout_drops_the_index_entries_it_displaces() {
     }
 }
 
-/// A git object made by `git ARGS` in `repo` with `input` on stdin, by a fixed author.
 fn make_object(repo: &Path, args: &[&str], input: &str) -> String {
     let mut child = git_env(Command::new("git").arg("-C").arg(repo).args(args))
         .env("GIT_AUTHOR_NAME", "A")
@@ -4275,7 +4167,6 @@ fn make_object(repo: &Path, args: &[&str], input: &str) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-/// The count a quota refusal says the checkout `needs`, in `unit`.
 fn needs(message: &str, unit: &str) -> u64 {
     let count = message
         .split(" needs ")
@@ -4290,8 +4181,6 @@ fn needs(message: &str, unit: &str) -> u64 {
     count
 }
 
-/// A tracked file the checkout removes, under a directory replaced locally by a file, refuses
-/// the checkout before anything is removed, naming that file as untracked work in the way.
 #[test]
 fn a_file_where_a_removed_path_has_its_directory_refuses_the_checkout_before_any_write() {
     let fx = fixture();
@@ -4331,8 +4220,6 @@ fn a_file_where_a_removed_path_has_its_directory_refuses_the_checkout_before_any
     assert_eq!(files(&pool_dir, &[]), before, "{message}");
 }
 
-/// A submodule the checkout removes, under a directory replaced locally by a file, refuses the
-/// checkout before anything is removed, naming that file as untracked work in the way.
 #[test]
 fn a_file_where_a_removed_submodule_has_its_directory_refuses_the_checkout_before_any_write() {
     let fx = fixture();
@@ -4406,9 +4293,6 @@ fn a_file_where_a_removed_submodule_has_its_directory_refuses_the_checkout_befor
     assert_eq!(files(&pool_dir, &[]), before, "{message}");
 }
 
-/// A queued removal frees neither bytes nor an entry until the call ends, so the quota check asks
-/// for the same room whether a file the checkout removes is there or already gone, and exactly
-/// that room is enough.
 #[test]
 fn a_file_the_checkout_removes_is_not_counted_as_room() {
     let fx = wide();
@@ -4428,7 +4312,6 @@ fn a_file_the_checkout_removes_is_not_counted_as_room() {
         &["origin", &fx.r3],
     ));
     let wide = pool_dir.join("wide");
-    // What the checkout asks for, by bytes and then by entries, with nothing to spare.
     let refused = || {
         let usage = Dir::new(&pool_dir).usage();
         let before = files(&pool_dir, &[]);
@@ -4574,7 +4457,6 @@ fn paths_and_origins_outside_their_bounds_are_refused() {
         ));
         assert!(message.contains("invalid refspec"), "{message}");
     }
-    // A config edited to point elsewhere does not move the origin.
     let config = pool_dir.join("app.git/config");
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, text.replace(&fx.origin(), "https://evil.example")).unwrap();
@@ -4682,8 +4564,7 @@ fn a_tree_naming_a_path_outside_the_checkout_is_refused_before_any_write() {
 fn a_tree_naming_a_path_that_is_not_utf8_is_refused_before_any_write() {
     let fx = fixture();
     let srv = fx.tmp.0.join("srv/acme/app.git");
-    // The base tree plus a blob named with the bytes `\xffname.txt`, built in the object store
-    // so no such name is ever on a disk.
+    // Built in the object store, so no such name is ever on a disk.
     let readme = ok(&srv, &["rev-parse", &format!("{}:README.md", fx.base)]);
     let mut listing = ok(&srv, &["ls-tree", &fx.base]).into_bytes();
     listing.extend_from_slice(format!("\n100644 blob {readme}\t").as_bytes());
@@ -4747,7 +4628,6 @@ fn a_tree_naming_a_path_that_is_not_utf8_is_refused_before_any_write() {
         &[&fx.base, &named],
     ));
 
-    // `worktree add` at the commit.
     let before = files(&pool_dir, &[]);
     refused(
         &run(
@@ -4762,7 +4642,6 @@ fn a_tree_naming_a_path_that_is_not_utf8_is_refused_before_any_write() {
     assert_eq!(files(&pool_dir, &[]), before, "worktree add");
     assert!(!pool_dir.join("u").exists());
 
-    // `checkout` of the commit in a worktree at the base: its files, index and HEAD stay.
     succeeded(&run(
         &pool,
         &fx,
@@ -4778,7 +4657,6 @@ fn a_tree_naming_a_path_that_is_not_utf8_is_refused_before_any_write() {
     assert_eq!(files(&pool_dir, &[]), before, "checkout");
     assert_eq!(ok(&pool_dir.join("w"), &["rev-parse", "HEAD"]), fx.base);
 
-    // A non-bare clone whose remote HEAD is the commit.
     ok(&srv, &["update-ref", "refs/heads/main", &named]);
     refused(
         &run(&pool, &fx, None, FetchCommand::Clone, &["acme/app", "app"]),
@@ -4795,8 +4673,6 @@ fn hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
-/// `dekopon:http/client`'s `send` through `curl`, for the measurement's one live run
-/// against github.com; the loopback tests use the provider's own `Loopback`.
 struct Curl;
 
 impl dekopon_git_provider::Transport for Curl {
@@ -4849,10 +4725,9 @@ impl dekopon_git_provider::Transport for Curl {
     }
 }
 
-/// The measurement on a real or review-sized repository. `GIT_FETCH_POC_ORIGIN` is the origin (a loopback
-/// `git http-backend` over a dekopon mirror, or `https://github.com` for the one live run),
-/// `GIT_FETCH_POC_REPO` the `OWNER/REPO`, and `GIT_FETCH_POC_REVS` the base, the head and the
-/// next head. Prints the requests, workspace calls and timings; asserts equality with native git.
+// `GIT_FETCH_POC_ORIGIN` is the origin (`git http-backend` on loopback, or `https://github.com`),
+// `GIT_FETCH_POC_REPO` the `OWNER/REPO`, and `GIT_FETCH_POC_REVS` the base, the head and the next
+// head.
 #[test]
 #[ignore = "needs GIT_FETCH_POC_ORIGIN, GIT_FETCH_POC_REPO and GIT_FETCH_POC_REVS"]
 fn proof_of_concept() {
@@ -4904,7 +4779,6 @@ fn proof_of_concept() {
 
     std::fs::create_dir_all(pool_dir.join("repos")).unwrap();
     let ours = pool_dir.join("repos/repo.git");
-    // Cold: the clone's own fetch of HEAD, then #1062's base and head by SHA into the pool.
     let started = std::time::Instant::now();
     let out = call(
         Some("repos"),
@@ -4981,7 +4855,6 @@ fn proof_of_concept() {
         started.elapsed().as_secs_f64() * 1000.0
     );
     let _ = cold_fetch;
-    // Warm: the next head, with the kept refs as haves, and the re-checkout of head.
     let started = std::time::Instant::now();
     let out = call(
         Some("repos/repo.git"),
@@ -5032,7 +4905,6 @@ fn proof_of_concept() {
     );
 }
 
-/// A copy of `wide` in `pool_dir` for native git to run the same command in.
 fn twin(pool_dir: &Path, name: &str) -> PathBuf {
     let to = pool_dir.with_extension(name);
     let _ = std::fs::remove_dir_all(&to);
@@ -5045,15 +4917,12 @@ fn twin(pool_dir: &Path, name: &str) -> PathBuf {
     to
 }
 
-/// The files, the index and what `git status` says of them.
 fn state(repo: &Path) -> (BTreeMap<String, Vec<u8>>, String, String) {
     let index = ok(repo, &["ls-files", "-s"]);
     let status = ok(repo, &["status", "--porcelain", "-uall"]);
     (files(repo, &[".git"]), index, status)
 }
 
-/// A path-limited checkout brings each named file back whatever was done to it, and touches no
-/// other: files, index, status and the count of files written are native git's.
 #[test]
 fn a_named_file_comes_back_as_native_git_brings_it_back() {
     type Edit = fn(&Path);
@@ -5148,8 +5017,6 @@ fn a_named_file_comes_back_as_native_git_brings_it_back() {
     }
 }
 
-/// A path part wholly in brackets is a name: every command that takes a PATH does what native git
-/// does under `--literal-pathspecs`, and the file it would match as a pattern is left alone.
 #[test]
 fn a_folder_named_in_brackets_is_a_name() {
     const PAGE: &str = "app/[id]/page.tsx";
@@ -5219,7 +5086,6 @@ fn a_folder_named_in_brackets_is_a_name() {
         }
     }
 
-    // A pattern is refused as before, beside a bracketed folder too, and nothing is written.
     let before = pool_entries(&pool_dir);
     for path in [
         "src/*.rs",
@@ -5338,7 +5204,6 @@ fn checkout_requires_an_exact_name_in_the_selected_source_before_writing() {
         refuse(&["checkout", "--", "src/lib.rs", path], path);
         refuse(&["checkout", "HEAD", "--", "src/lib.rs", path], path);
     }
-    // The literal name exists only in the index. HEAD must still refuse it.
     write(&wide.join("src/*.rs"), b"staged\n");
     ok(&wide, &["--literal-pathspecs", "add", "src/*.rs"]);
     write(&wide.join("src/*.rs"), b"edited\n");
@@ -5346,7 +5211,6 @@ fn checkout_requires_an_exact_name_in_the_selected_source_before_writing() {
     call(&pool, &fx, "wide", &["checkout", "--", "src/*.rs"]).unwrap();
     assert_eq!(std::fs::read(wide.join("src/*.rs")).unwrap(), b"staged\n");
     assert_eq!(std::fs::read(wide.join("src/lib.rs")).unwrap(), b"edited\n");
-    // Now only HEAD has the name.
     commit_all(&wide, "literal star", 1_700_000_001);
     ok(&wide, &["--literal-pathspecs", "rm", "-q", "src/*.rs"]);
     refuse(&["checkout", "--", "src/*.rs"], "src/*.rs");
@@ -5354,21 +5218,17 @@ fn checkout_requires_an_exact_name_in_the_selected_source_before_writing() {
     assert_eq!(std::fs::read(wide.join("src/*.rs")).unwrap(), b"staged\n");
 }
 
-/// What a path-limited checkout refuses, it refuses whole, with the edited file it also names
-/// left as it was: a path nothing matches, in native git's words, and work it can't bring back.
 #[test]
 fn a_refused_restore_changes_nothing() {
     let fx = wide();
     let pool_dir = wide_clone(&fx, "refused");
     let wide = pool_dir.join("wide");
     write(&wide.join("keep.txt"), b"edited\n");
-    // Untracked work where a named file goes, and where its directory goes.
     std::fs::remove_file(wide.join("drop.txt")).unwrap();
     write(&wide.join("drop.txt/mine"), b"mine\n");
     std::fs::remove_dir_all(wide.join("docs")).unwrap();
     write(&wide.join("docs"), b"mine\n");
     write(&wide.join("add.txt"), b"mine\n");
-    // A name the workspace cannot hold.
     let blob = ok(&wide, &["rev-parse", "HEAD:keep.txt"]);
     let entry = format!("100644 {blob}\t\"odd/caf\\351.txt\"\n");
     make_object(&wide, &["update-index", "--add", "--index-info"], &entry);
@@ -5436,8 +5296,6 @@ fn a_refused_restore_changes_nothing() {
     }
 }
 
-/// Another writer's change to a named file after the checkout read it refuses the call, though
-/// the file was already edited when it was read, or missing.
 #[test]
 fn an_edit_during_a_restore_is_kept() {
     let fx = wide();
@@ -5471,8 +5329,8 @@ fn an_edit_during_a_restore_is_kept() {
     }
 }
 
-/// Two edited files of 800 come back within the broker's default calls, and only they and the
-/// index are written. A submodule among them is left alone, with the work in it.
+// Keep the 4,096-call ceiling because the test host allows a million calls but the broker defaults
+// to 4,096.
 #[test]
 fn a_restore_of_a_directory_writes_only_what_was_edited() {
     let tmp = TempDir::new("many");
@@ -5525,8 +5383,8 @@ fn a_restore_of_a_directory_writes_only_what_was_edited() {
     }
 }
 
-/// `status` in `pool_dir/dir` prints what native git prints in a copy of the pool, and exits as
-/// it does. The copy is native git's to write its index in.
+// `status` in `pool_dir/dir` prints what native git prints in a copy of the pool, and exits as it
+// does. The copy is native git's to write its index in.
 #[track_caller]
 fn same_status(pool_dir: &Path, dir: &str, args: &[&str]) -> String {
     let theirs = pool_dir.with_extension("status");
@@ -5540,7 +5398,6 @@ fn same_status(pool_dir: &Path, dir: &str, args: &[&str]) -> String {
     }
     let words = [&["status"], args].concat();
     let (stdout, stderr, status) = native(&theirs.join(dir), &words);
-    // Granted read-only, so a write would fail the call.
     let got = git(&dekopon_git_provider::Dir::new(pool_dir), Some(dir), &words);
     let said = got.error.as_ref().map_or(0, |error| error.status());
     assert_eq!(
@@ -5556,7 +5413,6 @@ fn same_status(pool_dir: &Path, dir: &str, args: &[&str]) -> String {
     String::from_utf8(got.stdout).unwrap()
 }
 
-/// Checkouts of every kind the provider makes, each with whether its `HEAD` is on a branch.
 fn checkouts(fx: &Fixture) -> (PathBuf, Vec<(&'static str, bool)>) {
     let pool_dir = fx.dir("pool");
     let pool = Dir::new(&pool_dir);
@@ -5641,8 +5497,6 @@ fn status_says_what_native_git_says_of_every_kind_of_checkout() {
     }
 }
 
-/// What isn't an ordinary edit: names git quotes, files and directories in each other's place,
-/// submodules, repositories inside the checkout, and an index that never saw a checkout.
 #[test]
 fn status_of_the_odd_cases_matches_native_git() {
     let fx = fixture();
@@ -5669,12 +5523,10 @@ fn status_of_the_odd_cases_matches_native_git() {
     ok(&at, &["reset", "-q", "--hard"]);
     ok(&at, &["clean", "-qfd"]);
 
-    // A directory where a file was, and a file where a directory was.
     std::fs::remove_file(at.join("gone.txt")).unwrap();
     write(&at.join("gone.txt/inner"), b"x\n");
     std::fs::remove_dir_all(at.join("gone")).unwrap();
     write(&at.join("gone"), b"x\n");
-    // Submodules: one absent, one with work in it, one with a file in its place.
     let commit = fx.base.as_str();
     for path in ["sub/absent", "sub/work", "sub/file"] {
         let entry = format!("160000,{commit},{path}");
@@ -5682,7 +5534,6 @@ fn status_of_the_odd_cases_matches_native_git() {
     }
     write(&at.join("sub/work/mine"), b"x\n");
     write(&at.join("sub/file"), b"x\n");
-    // Staged with no change to the file: another mode, another type, a size of zero.
     ok(&at, &["update-index", "--chmod=+x", "src/main.rs"]);
     let blob = ok(&at, &["rev-parse", "HEAD:README.md"]);
     for entry in [
@@ -5692,7 +5543,6 @@ fn status_of_the_odd_cases_matches_native_git() {
         ok(&at, &["update-index", "--add", "--cacheinfo", &entry]);
     }
     std::fs::copy(at.join("README.md"), at.join("copy.md")).unwrap();
-    // Other repositories: clones, a working tree, and a directory that only looks like one.
     clone(&["acme/app", "app/nested/clone"]);
     clone(&["--bare", "acme/app", "app/bare.git"]);
     let add = ["add", "wt", "HEAD"];
@@ -5747,13 +5597,11 @@ fn status_of_the_odd_cases_matches_native_git() {
     ] {
         both(paths);
     }
-    // `--no-checkout` leaves no index: every file is staged as deleted, as native git has it.
     let add = ["add", "--no-checkout", "../later", "HEAD"];
     succeeded(&run(&pool, &fx, Some("app"), FetchCommand::Worktree, &add));
     same_status(&pool_dir, "later", &[]);
     let lines = same_status(&pool_dir, "later", &["--short"]);
     assert!(lines.contains("D  README.md\n"), "{lines}");
-    // A branch with no commit yet.
     ok(&pool_dir, &["init", "-q", "-b", "main", "unborn"]);
     for files in [&[][..], &["untracked"], &["staged"]] {
         for file in files {
@@ -5839,8 +5687,6 @@ fn status_reads_a_large_checkout_or_part_of_it() {
     assert!(part.stdout.is_empty());
 }
 
-/// `-C /repo` is `-C repo`, for a read and for a fetch, typed as `git.read` and `git.fetch` take
-/// it. The command line's own half is in `tests/broker.rs`.
 #[test]
 fn a_leading_slash_reads_and_fetches_the_same_repository() {
     let fx = fixture();
@@ -5871,9 +5717,8 @@ fn a_leading_slash_reads_and_fetches_the_same_repository() {
     }
 }
 
-/// Through the built component, under a read-only grant and the host's default fuel and memory:
-/// `status` of a tree with a file larger than the memory the guest may have,
-/// and `diff --check`, which fails and still prints what it found.
+// Keep the large file bigger than the guest's default 64 MiB memory limit so `status` must hash it
+// incrementally.
 #[test]
 fn the_component_prints_status_and_what_check_finds() {
     let tmp = TempDir::new("component");

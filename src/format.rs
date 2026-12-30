@@ -244,7 +244,6 @@ pub(crate) fn subject<'a>(mut message: &'a [u8], separator: &[u8], out: &mut Vec
     }
 }
 
-/// The values `--date` takes.
 pub(crate) fn date_style(value: &str) -> Option<DateStyle> {
     Some(match value {
         "short" => DateStyle::Short,
@@ -317,7 +316,6 @@ impl Pretty {
         }
     }
 
-    /// An empty format, as in `--format=`: no message, and no line for one.
     pub(crate) const fn is_empty(&self) -> bool {
         matches!(self, Self::User { format, .. } if format.is_empty())
     }
@@ -337,7 +335,6 @@ pub(crate) enum Field {
     DecorationsBare,
     Name(bool),
     Email(bool),
-    /// `None` is `%ad`, in the style `--date` names.
     Date(bool, Option<DateStyle>),
     Subject,
     Body,

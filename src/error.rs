@@ -65,7 +65,6 @@ impl GitError {
         }
     }
 
-    /// Native git's `error:` failures that exit 1; the message carries its own prefix.
     pub(crate) fn exit1(message: impl Into<String>) -> Self {
         Self {
             code: ERROR,
@@ -74,7 +73,7 @@ impl GitError {
         }
     }
 
-    /// `diff --check` found something. Its findings are on stdout; native git says nothing here.
+    // Its findings are on stdout, and native git says nothing here.
     pub(crate) fn check() -> Self {
         Self {
             code: CHECK,
@@ -90,7 +89,6 @@ impl GitError {
         self
     }
 
-    /// Adds `note` to a refusal at a read or object limit, and to no other error.
     #[must_use]
     pub(crate) fn at_limit(self, note: &str) -> Self {
         if self.code == READ_LIMIT {

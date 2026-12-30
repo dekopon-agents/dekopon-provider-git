@@ -8,13 +8,11 @@ use crate::odb::Odb;
 use crate::pack::{be_u32, object_id};
 use crate::pool::{Io, Opened, Pool};
 
-/// An entry's mode for a submodule's commit.
 pub(crate) const GITLINK: u32 = 0o160_000;
 
 const EXTENDED: u16 = 0x4000;
 const SKIP_WORKTREE: [u8; 2] = 0x4000_u16.to_be_bytes();
 
-/// One indexed path, including those omitted by a size filter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Tracked {
     pub(crate) mode: u32,
@@ -24,15 +22,12 @@ pub(crate) struct Tracked {
 }
 
 impl Tracked {
-    /// Whether a file of `size` bytes can hold this entry's blob.
     pub(crate) fn fits<P: Pool>(&self, odb: &mut Odb<'_, P>, size: u64) -> Result<bool, GitError> {
         // Native git can record another size than the blob's, zero for one, so a size that
         // differs is checked against the object.
         Ok(u64::from(self.size) == size || odb.header(&self.id)? == Some(size))
     }
 
-    /// Whether the file found at `rel` has the bytes of this entry's blob. They are read only
-    /// when the size is right.
     pub(crate) fn is_in<P: Pool>(
         &self,
         odb: &mut Odb<'_, P>,
@@ -54,9 +49,8 @@ impl Tracked {
 
 pub(crate) type Entries = BTreeMap<Vec<u8>, Tracked>;
 
-/// A version-2 git index, or version 3 for skip-worktree entries. The workspace keeps
-/// no inode data, so every stat field but the size is zero. Native git treats such
-/// entries as racily clean and re-reads the file.
+// The workspace keeps no inode data, so every stat field but the size is zero. Native git treats
+// such entries as racily clean and reads the file again.
 pub(crate) fn write(entries: &Entries) -> Result<Vec<u8>, GitError> {
     let mut out = Vec::with_capacity(12 + entries.len() * 80 + 20);
     out.extend_from_slice(b"DIRC");
@@ -146,9 +140,8 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Entries, GitError> {
             },
         );
     }
-    // Extensions sit between the last entry and the checksum. One whose signature does not
-    // start with `A`-`Z` changes what the entries mean (`link`, a split index's shared entries),
-    // so git requires its readers to understand it; the optional ones are ignored.
+    // An extension whose signature doesn't start with `A`-`Z` changes what the entries mean
+    // (`link`, a split index's shared entries), so git requires its readers to understand it.
     let end = bytes.len() - 20;
     if at > end {
         return Err(corrupt());
@@ -203,8 +196,6 @@ mod tests {
         assert_eq!(read(&bytes).unwrap(), entries);
     }
 
-    /// Optional extensions are skipped; one git requires its readers to understand is refused
-    /// by name, and one that runs into the checksum is corrupt.
     #[test]
     fn extensions_are_skipped_or_refused() {
         let mut entries = Entries::new();

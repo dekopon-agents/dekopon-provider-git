@@ -55,8 +55,6 @@ pub struct Fetch;
 
 const GITHUB: Base = Base::from_static("https://github.com");
 
-/// The owner's `providerSettings.git`: `baseUrl` is the one origin `git.fetch` reaches, as
-/// provider-gh's `baseUrl` is for the API. No argument names the origin.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GitSettings {
@@ -171,7 +169,6 @@ mod export {
 
 pub struct Outcome {
     pub stdout: Vec<u8>,
-    /// Notices accompanying the output, including findings from `diff --check`.
     pub notice: Option<String>,
     pub error: Option<GitError>,
 }

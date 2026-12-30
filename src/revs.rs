@@ -9,17 +9,9 @@ use crate::run::{git_command, shell_word};
 pub(crate) enum Miss {
     Unknown,
     InvalidName(String),
-    NoPath {
-        rev: String,
-        path: String,
-    },
+    NoPath { rev: String, path: String },
     Relative,
-    /// The revision leads past `commit`, where a shallow clone was cut, and is at least `missing`
-    /// commits behind it.
-    Cut {
-        commit: ObjectId,
-        missing: u32,
-    },
+    Cut { commit: ObjectId, missing: u32 },
 }
 
 impl Miss {
@@ -48,7 +40,7 @@ impl Miss {
         self.advise(odb, arg.strip_prefix('^').unwrap_or(arg), repository, error)
     }
 
-    /// The spelling in the diagnostic can differ from the revision we need to fetch.
+    // The spelling in the diagnostic can differ from the revision we need to fetch.
     pub(crate) fn advise<P: Pool>(
         self,
         odb: &mut Odb<'_, P>,
@@ -112,7 +104,7 @@ pub(crate) enum Revisions<'a> {
 const MIN_HEX: usize = 4;
 
 impl<P: Pool> Odb<'_, P> {
-    /// Keep the command's own refusal and exit status, even if looking up advice fails.
+    // Keep the command's own refusal and exit status, even if looking up advice fails.
     pub(crate) fn missing(
         &mut self,
         word: &str,
@@ -219,7 +211,6 @@ impl<P: Pool> Odb<'_, P> {
             ),
             // REV:PATH can contain literal dots. Let resolve try the whole argument.
             _ if arg.contains(':') => Revisions::Other,
-            // Either end can be missing, even when the other is also unknown or cut.
             (Err(Miss::Unknown), _) if fetch_names(from).is_some() => {
                 Revisions::Missing(from, Miss::Unknown)
             }
@@ -235,7 +226,6 @@ impl<P: Pool> Odb<'_, P> {
         Ok(self.resolve_with_mode(spec)?.map(|(id, _)| id))
     }
 
-    /// Keep a path's mode so show can distinguish a missing blob from a gitlink.
     pub(crate) fn resolve_with_mode(
         &mut self,
         spec: &str,
@@ -397,7 +387,6 @@ impl<P: Pool> Odb<'_, P> {
     }
 }
 
-/// The local base and the name fetch takes. A malformed suffix names no fetch.
 fn fetch_names(word: &str) -> Option<(&str, &str)> {
     let (word, mut rest) = revision_parts(word);
     while !rest.is_empty() {
@@ -418,17 +407,12 @@ fn revision_parts(spec: &str) -> (&str, &str) {
     spec.split_at(spec.find(['^', '~']).unwrap_or(spec.len()))
 }
 
-/// What follows a revision's name, one step at a time.
 enum Suffix<'s> {
-    /// `^{KIND}`
     Peel(&'s str),
-    /// `^N`, the Nth parent; `^0` is the commit itself.
     Parent(usize),
-    /// `~N`, N first parents back.
     Ancestor(usize),
 }
 
-/// The first suffix in `rest` and what comes after it; `None` where there is none to read.
 fn suffix(rest: &str) -> Option<(Suffix<'_>, &str)> {
     if let Some(peel) = rest.strip_prefix("^{") {
         let (kind, tail) = peel.split_once('}')?;
@@ -451,9 +435,7 @@ fn suffix(rest: &str) -> Option<(Suffix<'_>, &str)> {
     Some((suffix, after))
 }
 
-/// The miss for a revision with `left` commits to go behind `commit`, where the clone was cut,
-/// and then `rest`. `rest` is read to its end first: `HEAD~1x` and `HEAD~1..HEAD` are no
-/// revision, no commit has a `^{blob}`, and a count past what `--deepen` takes names no fetch.
+// No commit has a `^{blob}`, and a count past what `--deepen` takes names no fetch.
 fn past_the_edge(commit: ObjectId, left: usize, mut rest: &str) -> Miss {
     let mut missing = u32::try_from(left).ok();
     while !rest.is_empty() {

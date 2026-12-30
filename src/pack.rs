@@ -5,8 +5,7 @@ use gix_object::Kind;
 
 use crate::error::GitError;
 
-/// The largest object a fetch indexes or a checkout writes: the workspace's default
-/// `perPool.maxFileBytes`.
+// The workspace's default `perPool.maxFileBytes`.
 pub const FETCH_OBJECT_CAP: u64 = 100 * 1024 * 1024;
 const MAX_DELTA_DEPTH: usize = 10_000;
 
@@ -14,7 +13,6 @@ pub(crate) struct Indexed {
     pub(crate) idx: Vec<u8>,
     pub(crate) checksum: ObjectId,
     pub(crate) objects: Vec<ObjectId>,
-    /// Objects the server sent, before any thin-pack base was appended.
     pub(crate) received: u32,
 }
 
@@ -30,7 +28,6 @@ struct Entry {
     size: u64,
     base: Base,
     crc32: u32,
-    /// A whole object's id is known once it is parsed, a delta's once its base is resolved.
     id: Option<ObjectId>,
 }
 
@@ -38,7 +35,7 @@ fn corrupt(what: impl std::fmt::Display) -> GitError {
     GitError::fatal(format!("index-pack: {what}"))
 }
 
-/// SHA-1 of `bytes`. gix's hasher detects collision attacks and refuses the input.
+// gix's hasher detects collision attacks and refuses the input.
 pub(crate) fn sha1(bytes: &[u8]) -> Result<ObjectId, GitError> {
     let mut hasher = gix_hash::hasher(HashKind::Sha1);
     hasher.update(bytes);
@@ -51,24 +48,17 @@ fn object_hash(kind: Kind, data: &[u8]) -> Result<ObjectId, GitError> {
     gix_object::compute_hash(HashKind::Sha1, kind, data).map_err(|error| corrupt(error.to_string()))
 }
 
-/// The big-endian `u32` at `at`; callers have checked the length.
 pub(crate) fn be_u32(bytes: &[u8], at: usize) -> u32 {
     u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
-/// The object id in `bytes`, which must be exactly 20 bytes.
 pub(crate) fn object_id(bytes: &[u8]) -> Result<ObjectId, GitError> {
     ObjectId::try_from(bytes).map_err(|error| corrupt(error.to_string()))
 }
 
-/// A delta base the pack names but does not carry, from the repository the pack goes into.
 pub(crate) type External<'a> =
     dyn FnMut(&ObjectId) -> Result<Option<(Kind, Vec<u8>)>, GitError> + 'a;
 
-/// Indexes a pack as `git index-pack --fix-thin` does: delta bases the pack names but does not
-/// carry are taken from the repository and appended whole, the header count and trailer are
-/// rewritten, and the version-2 `.idx` is returned, byte for byte what `git index-pack` writes
-/// for the completed pack.
 pub(crate) fn index(
     mut pack: Vec<u8>,
     external: &mut External<'_>,
@@ -298,7 +288,6 @@ fn parse_entry(pack: &[u8], offset: usize) -> Result<(Entry, usize), GitError> {
     ))
 }
 
-/// Which entries are deltas against which, by offset and by object id.
 struct Graph {
     by_offset: HashMap<usize, Vec<usize>>,
     by_id: HashMap<ObjectId, Vec<usize>>,
@@ -333,9 +322,6 @@ impl Graph {
         Ok(graph)
     }
 
-    /// Hashes every delta below the roots, applying each delta to its base, so a base is inflated
-    /// once per subtree. A root that already has its id is inflated only when a delta is built on
-    /// it. Returns how many entries it resolved.
     fn resolve(
         &mut self,
         pack: &[u8],
@@ -384,7 +370,6 @@ impl Graph {
     }
 }
 
-/// Inflates exactly `size` bytes and returns them with the compressed length consumed.
 fn inflate(input: &[u8], size: u64) -> Result<(Vec<u8>, usize), GitError> {
     let len = usize::try_from(size).map_err(|_| corrupt("an entry is too large"))?;
     let mut out = vec![0_u8; len + 1];
@@ -421,7 +406,6 @@ mod tests {
         deflate.into_inner()
     }
 
-    /// A delta that ignores what is in its base and inserts `result`; both under 128 bytes.
     fn delta(base: &[u8], result: &[u8]) -> Vec<u8> {
         let lengths =
             [base.len(), result.len(), result.len()].map(|len| u8::try_from(len).unwrap());
@@ -429,7 +413,6 @@ mod tests {
         [&lengths[..], result].concat()
     }
 
-    /// The entry header of a delta: its type, its size, and what names its base.
     fn delta_header(code: u8, size: usize, base: &[u8]) -> Vec<u8> {
         assert!(size < 16);
         let mut out = vec![(code << 4) | u8::try_from(size).unwrap()];
@@ -437,8 +420,6 @@ mod tests {
         out
     }
 
-    /// Six objects: a blob nothing is built on, a delta naming `named` by id ahead of it, `named`,
-    /// `base`, a delta on `base` by offset, and a delta on that delta.
     fn pack() -> (Vec<u8>, Vec<(Kind, &'static [u8])>) {
         let objects: Vec<(Kind, &[u8])> = vec![
             (Kind::Blob, b"alone"),
@@ -494,7 +475,6 @@ mod tests {
         Graph::new(entries)?.resolve(pack, entries, roots)
     }
 
-    /// Overwriting an object's compressed bytes once the pack is parsed shows who reads them again.
     #[test]
     fn a_whole_object_is_inflated_again_only_under_a_delta() {
         let (pack, objects) = pack();
@@ -542,14 +522,12 @@ mod tests {
     #[test]
     fn a_pack_that_needs_no_base_keeps_its_bytes_and_a_thin_one_gets_a_new_trailer() {
         let (body, objects) = pack();
-        // An unchanged pack keeps even a trailer that differs from the hash of its bytes.
         let sent = [&body[..], &[42; 20]].concat();
         let (kept, indexed) = index(sent.clone(), &mut |_| Ok(None)).unwrap();
         assert_eq!(kept, sent);
         assert_eq!(indexed.checksum.as_bytes(), &[42; 20]);
         assert_eq!(indexed.objects.len(), objects.len());
 
-        // The same delta by id, without the object it names.
         let thin_delta = delta(b"named", b"by id");
         let named = object_hash(Kind::Blob, b"named").unwrap();
         let mut thin = [&b"PACK"[..], &2_u32.to_be_bytes(), &1_u32.to_be_bytes()].concat();

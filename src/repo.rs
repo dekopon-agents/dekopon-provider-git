@@ -53,9 +53,8 @@ impl BlobLimit {
     }
 }
 
-/// Writes a fresh repository's skeleton. `bare` decides `core.bare`; `url` is the origin, built
-/// from the owner's base URL and never from an argument. The worktree holds no mode bits and no
-/// symlinks, so `core.filemode` and `core.symlinks` are false.
+// The worktree holds no mode bits and no symlinks, so `core.filemode` and `core.symlinks` are
+// false.
 pub(crate) fn init<P: Pool>(
     io: &Io<'_, P>,
     bare: bool,
@@ -99,7 +98,7 @@ fn section<'a>(config: &'a str, header: &str) -> impl Iterator<Item = (&'a str, 
     })
 }
 
-/// When opened directly, a checkout's .git directory is outside the work tree but isn't bare.
+// When opened directly, a checkout's .git directory is outside the work tree but isn't bare.
 pub(crate) fn is_bare<P: Pool>(io: &Io<'_, P>) -> Result<bool, GitError> {
     let Some(config) = io.read_file("config")? else {
         return Ok(true);
@@ -171,8 +170,8 @@ pub(crate) fn write_symref<P: Pool>(
     io.write_file(name, format!("ref: {target}\n").as_bytes())
 }
 
-/// Applies a fetch's shallow-info to `shallow`, sorted as git writes it; an empty set removes
-/// the file.
+// Applies a fetch's shallow-info to `shallow`, sorted as git writes it; an empty set removes the
+// file.
 pub(crate) fn update_shallow<P: Pool>(
     io: &Io<'_, P>,
     current: &[ObjectId],

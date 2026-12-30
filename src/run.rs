@@ -87,7 +87,6 @@ impl RevFormat {
         out: &mut Out,
     ) -> Result<(), GitError> {
         let text = if self.abbrev_ref {
-            // An object expression such as HEAD~1 resolves, but has no ref name.
             let Some(name) = odb.abbrev_ref(spec, &mut out.notice)? else {
                 return Ok(());
             };
@@ -108,7 +107,6 @@ pub(crate) fn rev_parse<P: Pool>(
 ) -> Result<(), GitError> {
     let mut verify = false;
     let mut format = RevFormat::default();
-    // Only --verify (also implied by --short) defers a revision until the end.
     let mut singles = Vec::new();
     for arg in args {
         let arg = arg.as_str();
@@ -257,7 +255,6 @@ const SHOW_TAKES: &str = "; git show COMMIT [-- PATH...] prints the message and 
 const SHOW_STAT: &str = "; use --stat for native git's summary at 80 columns, or git log -1 --numstat COMMIT for exact per-file counts";
 const LOG_TAKES: &str = "; it takes -n N, --skip=, --oneline, --format=, --date=, --decorate, --all, --first-parent, --merges, --no-merges, --reverse, --abbrev-commit, --name-only, --name-status, --numstat, --stat and --no-renames. For a patch use git show COMMIT [-- PATH...]";
 
-/// How `log` and `show` print a commit's header and message.
 struct Look {
     pretty: Pretty,
     abbrev_commit: bool,
@@ -275,7 +272,6 @@ impl Look {
         }
     }
 
-    /// Takes `arg` if it is one of the options `log` and `show` share.
     fn takes(&mut self, command: &str, arg: &str) -> Result<bool, GitError> {
         match arg {
             "--oneline" => {
@@ -315,7 +311,6 @@ impl Look {
         Ok(true)
     }
 
-    /// Check the final format, after any earlier --format or --pretty has been replaced.
     fn load_decorations<P: Pool>(
         &mut self,
         odb: &mut Odb<'_, P>,
@@ -331,7 +326,6 @@ impl Look {
         Ok(())
     }
 
-    /// The end of a message's last line, where the format leaves it to the command.
     const fn end(&self) -> &'static [u8] {
         if self.pretty.terminates() && !self.pretty.is_empty() {
             b"\n"
@@ -340,7 +334,6 @@ impl Look {
         }
     }
 
-    /// What native git puts between a message and the changes under it.
     const fn before_changes(&self, options: &Options) -> &'static [u8] {
         match self.pretty {
             Pretty::Oneline => b"",
@@ -357,14 +350,11 @@ enum Shown<'s> {
     Commit(ObjectId, Commit),
 }
 
-/// What a commit's patch is taken against.
 enum Against {
     Tree(Option<ObjectId>),
-    /// A merge, with its first parent, which `--stat` compares it with. Native git's patch here
-    /// is a combined diff; this provider prints none.
+    // Native git's patch here is a combined diff, which this provider doesn't print.
     Merge(ObjectId),
-    /// The parent is past the end of a shallow clone. Native git takes the commit for a root and
-    /// prints its whole tree as added.
+    // Native git takes the commit for a root and prints its whole tree as added.
     NotFetched,
 }
 
@@ -385,8 +375,7 @@ fn tree_of<P: Pool>(odb: &mut Odb<'_, P>, commit: &ObjectId) -> Result<ObjectId,
         .ok_or_else(|| GitError::fatal(format!("bad object {commit}")))
 }
 
-/// Like `log -- PATH`, show skips a commit that took all the selected paths unchanged
-/// from any one parent. This also applies to `-s`, before printing even a separator.
+// Native git also skips it under `-s`, before printing even a separator.
 fn touches<P: Pool>(
     odb: &mut Odb<'_, P>,
     commit: &Commit,
@@ -413,7 +402,6 @@ pub(crate) fn show<P: Pool>(
     let mut paths = Pathspec::default();
     let mut look = Look::new();
     let mut renames = Renames::Find;
-    // `None` after `-s`: the message alone, until a later option asks for more.
     let mut changes = Some(Options::new(renames));
     for (at, arg) in args.iter().enumerate() {
         match arg.as_str() {
@@ -470,7 +458,6 @@ pub(crate) fn show<P: Pool>(
             if mode.is_some_and(|mode| mode != crate::index::GITLINK)
                 && let Some(filter) = crate::repo::origin(&odb.io)?.filter
             {
-                // Report failure for the requested file after printing the others.
                 if missing.is_none() {
                     missing = Some(GitError::fatal(format!(
                         "{spec} is not here because this clone used --filter={}. Clone without --filter to read it.",
@@ -617,9 +604,8 @@ fn show_commit<P: Pool>(
     })
 }
 
-/// The names `--decorate` prints beside each commit, as native git orders them: the end of a
-/// shallow clone, `HEAD` and its branch, then tags, `refs/stash`, remote branches and branches,
-/// each from the last name to the first.
+// In native git's order: the end of a shallow clone, `HEAD` and its branch, then tags,
+// `refs/stash`, remote branches and branches, each from the last name to the first.
 fn decorations<P: Pool>(odb: &mut Odb<'_, P>) -> Result<HashMap<ObjectId, Vec<String>>, GitError> {
     let mut names: HashMap<ObjectId, Vec<String>> = HashMap::new();
     for id in odb.shallow_ids()? {
@@ -662,9 +648,7 @@ fn decorations<P: Pool>(odb: &mut Odb<'_, P>) -> Result<HashMap<ObjectId, Vec<St
 const SEEN: u8 = 1;
 const UNINTERESTING: u8 = 2;
 const ADDED: u8 = 4;
-/// Named on the command line as where to stop, as BASE in `BASE..HEAD`.
 const BOTTOM: u8 = 8;
-/// Nothing the paths name changed here, so `log -- PATH` leaves the commit out.
 const SAME: u8 = 16;
 const SLOP: u32 = 5;
 
@@ -725,8 +709,8 @@ impl<P: Pool> Walk<'_, '_, P> {
         }
     }
 
-    /// Native git's default history simplification for `-- PATH`: marks a commit that changed
-    /// none of the paths, and follows a merge only to the first parent it takes them all from.
+    // Native git's default simplification for `-- PATH` follows a merge only to the first parent it
+    // takes all the paths from.
     fn simplify(&mut self, id: ObjectId) -> Result<(), GitError> {
         let Some(commit) = self.commits.get(&id) else {
             return Ok(());
@@ -873,7 +857,6 @@ pub(crate) fn git_command(repository: Option<&str>) -> String {
     }
 }
 
-/// `word` as a shell reads it back, quoted when it holds more than plain characters.
 pub(crate) fn shell_word(word: &str) -> String {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte);
     if !word.is_empty() && word.bytes().all(plain) {
@@ -1167,7 +1150,7 @@ pub(crate) fn log<P: Pool>(
     Ok(())
 }
 
-/// The commit each ref points at, by name, then `HEAD`'s. A ref to a tree or blob has none.
+// The commit each ref points at, by name, then `HEAD`'s. A ref to a tree or blob has none.
 fn every_tip<P: Pool>(odb: &mut Odb<'_, P>) -> Result<Vec<ObjectId>, GitError> {
     let mut tips = Vec::new();
     for (name, id) in odb.refs()? {

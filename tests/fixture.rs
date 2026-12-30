@@ -1,6 +1,3 @@
-//! The provider against native git on the PR #976 fixture and on small synthetic repositories.
-//! Every comparison is byte for byte on stdout, and on the exit status.
-
 #![cfg(test)]
 
 use std::path::{Path, PathBuf};
@@ -89,7 +86,6 @@ fn message(outcome: &Outcome) -> String {
         .map_or_else(String::new, ToString::to_string)
 }
 
-/// Stdout written: what the capability would have written before failing.
 fn written(outcome: &Outcome) -> &[u8] {
     match &outcome.error {
         Some(error) if !error.keeps_output() => &[],
@@ -101,7 +97,6 @@ fn written(outcome: &Outcome) -> &[u8] {
 fn same(repo: &Path, args: &[&str]) -> Outcome {
     let mut expected = native(repo, args);
     if args.first() == Some(&"rev-parse") && args.contains(&"--show-toplevel") {
-        // Native git prints the host path. The provider's / is the workspace passed to run.
         let root = repo.parent().unwrap().canonicalize().unwrap();
         expected.stdout = expected
             .stdout
@@ -161,7 +156,6 @@ fn write(path: &Path, bytes: &[u8]) {
     std::fs::write(path, bytes).expect("write");
 }
 
-/// The committed PR #976 fixture, laid out as a bare repository once per test run.
 fn pr976() -> &'static Path {
     static REPO: OnceLock<PathBuf> = OnceLock::new();
     REPO.get_or_init(|| {
@@ -758,7 +752,6 @@ fn diff_refusals_name_the_form() {
     let native_stderr = native(repo, &["diff", BASE, HEAD, "--", ""]).stderr;
     assert_eq!(format!("{}\n", message(&got)), native_stderr);
     same(repo, &["diff", BASE, HEAD, "--", "crates", ""]);
-    // `diff A...B` diffs the merge base against B, as native git does.
     same(repo, &["diff", &format!("{BASE}...{HEAD}")]);
     same(repo, &["diff", "--stat", &format!("{BASE}...{HEAD}")]);
     refused(
@@ -822,7 +815,6 @@ const LITERAL_NAMES: [&str; 7] = [
     "file^-1", "file^@", "file^!", "file^-2", "file^-", "a..b", "a...b",
 ];
 
-/// Files and directories whose names end in what would be revision operators in a revision.
 fn literal_names() -> &'static Path {
     static REPO: OnceLock<PathBuf> = OnceLock::new();
     REPO.get_or_init(|| {
@@ -1085,7 +1077,6 @@ fn piped(repo: &Path, args: &[&str], input: &[u8], env: &[(&str, &str)]) -> Stri
         .to_owned()
 }
 
-/// Builds a tree from entries; `160000` entries name a commit that need not exist.
 fn tree(repo: &Path, entries: &[Entry<'_>], prefix: &str) -> String {
     let mut lines: Vec<u8> = Vec::new();
     let mut dirs: Vec<&str> = Vec::new();
@@ -1164,7 +1155,6 @@ fn slide(run: usize) -> Vec<u8> {
     text
 }
 
-/// A repository whose two commits change files in every way a diff prints differently.
 fn synthetic() -> &'static (PathBuf, String, String) {
     static REPO: OnceLock<(PathBuf, String, String)> = OnceLock::new();
     REPO.get_or_init(|| {
@@ -1310,7 +1300,6 @@ fn a_missing_subtree_fails_only_walks_that_need_it() -> std::io::Result<()> {
         &["diff", "--name-status", "HEAD~1", "HEAD", "--", "a"],
     );
     assert_eq!(filtered.stdout, b"M\ta\n");
-    // History simplification stops at the first difference, before reaching z.
     let log = run(repo, &["log", "-1", "--format=%s", "--", "a", "z"]);
     assert_eq!(status(&log), 0, "{}", message(&log));
     assert_eq!(log.stdout, b"second\n");
@@ -1322,7 +1311,6 @@ fn a_missing_subtree_fails_only_walks_that_need_it() -> std::io::Result<()> {
     same(repo, &["show", "HEAD", "--", "a"]);
     same(repo, &["log", "--name-only", "--", "a"]);
 
-    // Plain log needs neither the root tree nor any of its subtrees.
     std::fs::remove_file(loose(&new))?;
     same(repo, &["log", "--format=%s"]);
     let got = run(repo, &["log", "--name-only"]);
@@ -1423,8 +1411,8 @@ fn synthetic_logs_and_shows_match_native() {
     }
 }
 
-/// A generated history: files moved, edited, split by name, duplicated and emptied, on two
-/// branches that merge now and then, with commit times that tie and run backwards.
+// A generated history: files moved, edited, split by name, duplicated and emptied, on two branches
+// that merge now and then, with commit times that tie and run backwards.
 fn generated(seed: u64, commits: usize) -> (PathBuf, Vec<String>) {
     use std::collections::BTreeMap;
     const DIRS: [&str; 5] = ["", "src/", "src/deep/", "docs/", "src/deep/er/"];
@@ -1608,8 +1596,6 @@ fn a_generated_history_matches_native() {
     }
 }
 
-/// A repository of small commits: a file with three versions, then one commit for
-/// each way a file moves.
 fn moves() -> &'static (PathBuf, Vec<String>) {
     static REPO: OnceLock<(PathBuf, Vec<String>)> = OnceLock::new();
     REPO.get_or_init(|| {
@@ -1782,7 +1768,6 @@ fn show_of_empty_and_merge_commits_matches_native() {
     }
     same(repo, &["show", "main", "main^2", "main~1"]);
 
-    // Both sides changed the file: native adds a combined diff, this provider stops before it.
     let repo = &bare("conflict.git");
     let trees = [&b"base\n"[..], b"ours\n", b"theirs\n", b"both\n"]
         .map(|bytes| tree(repo, &[file("f", bytes)], ""));
@@ -1796,7 +1781,6 @@ fn show_of_empty_and_merge_commits_matches_native() {
     assert_eq!(native.split_once("diff --cc").unwrap().0, got);
     same(repo, &["show", "--stat", &merge]);
     same(repo, &["show", "--stat", "--oneline", &merge, &ours]);
-    // With `-p` as well, the stat stands alone.
     let stat = run(repo, &["show", "--stat", &merge]).stdout;
     assert_eq!(run(repo, &["show", "-p", "--stat", &merge]).stdout, stat);
 }
@@ -1828,7 +1812,6 @@ fn renames_match_native() {
     assert_eq!(show("--name-status", 7), "D\ta.rs\nA\te.rs\n");
     assert!(show("--name-status", 8).contains("R100\te.rs\t\"caf\\303\\251/e.rs\"\n"));
     assert!(show("--name-status", 9).contains("R100\tlink\tmoved link\n"));
-    // A path-limited diff sees one side of the move, as native git's does.
     let got = same(
         repo,
         &[
@@ -1843,8 +1826,6 @@ fn renames_match_native() {
     assert_eq!(got.stdout, b"A\tsrc/b.rs\n");
 }
 
-/// Two commits whose files differ by every size, name length and kind that `--stat` lays out
-/// in its own way.
 fn sized() -> &'static PathBuf {
     static REPO: OnceLock<PathBuf> = OnceLock::new();
     REPO.get_or_init(|| {
@@ -1862,7 +1843,6 @@ fn sized() -> &'static PathBuf {
             old.push((name.to_owned(), lines(before, "old")));
             new.push((name.to_owned(), lines(after, "new")));
         }
-        // Names of 30 to 90 bytes, the longer ones with a directory where the cut may land.
         for len in 30..=90_usize {
             let name = match len % 3 {
                 0 => format!("len/{}", "n".repeat(len - 4)),
@@ -1923,7 +1903,6 @@ fn stat_matches_native_at_every_size_and_name_length() {
         names_seen += 1;
         cut += usize::from(stat("main~1", "main", &[name]).contains(" ..."));
         stat("main", "main~1", &[name]);
-        // Beside a change too big for the bar, and beside a binary file.
         stat("main~1", "main", &[name, "big"]);
         stat("main~1", "main", &[name, "binary/changed"]);
         stat("main~1", "main", &[name, "binary/gone", "ten"]);
@@ -1953,8 +1932,6 @@ fn stat_matches_native_at_every_size_and_name_length() {
 
 #[test]
 fn show_prints_what_its_options_ask_for_as_native() {
-    // A root, two sides, a merge of both, one that keeps its first parent whole, and a commit with
-    // no changes. Native git's combined diff of either merge is empty, so `-p` matches too.
     let repo = &bare("shown.git");
     let when = "1700000000 +0000";
     let root = tree(repo, &[file("f", b"f\n")], "");
@@ -2053,7 +2030,6 @@ fn show_prints_what_its_options_ask_for_as_native() {
     );
 }
 
-/// The moves history with a ref of every kind, some of them packed.
 fn decorated() -> PathBuf {
     let (origin, commits) = moves();
     let repo = tmp().join("fixture/decorated.git");
@@ -2093,7 +2069,6 @@ fn decorated() -> PathBuf {
             &who,
         );
     }
-    // A commit that only a ref outside branches and tags reaches.
     let root = tree(&repo, &[file("f", b"f\n")], "");
     let apart = commit(&repo, &root, &[older], "Apart\n", "1700000005 +0000");
     for (name, id) in [
@@ -2170,7 +2145,6 @@ fn log_decorates_and_starts_from_every_ref_as_native() {
     assert!(decorated(&["log", "--all", "--format=%s"]).contains("Apart\n"));
     assert!(!decorated(&["log", "--format=%s"]).contains("Apart\n"));
 
-    // A detached HEAD, alone on its commit, is one more place to start.
     let root = tree(repo, &[file("f", b"detached\n")], "");
     let detached = commit(repo, &root, &["main"], "Detached\n", "1700000100 +0000");
     write(&repo.join("HEAD"), format!("{detached}\n").as_bytes());
@@ -2381,7 +2355,6 @@ fn a_shallow_clones_oldest_commit_says_to_deepen() {
     assert_eq!(got.stdout, message.as_bytes());
     same(&repo, &["show", "--stat", newest]);
 
-    // Native git marks where the history was cut, and starts `--all` at a fetched commit.
     set_ref(&repo, &format!("refs/fetched/{oldest}"), oldest);
     let got = same(&repo, &["log", "--oneline", "--decorate"]);
     assert!(String::from_utf8_lossy(&got.stdout).contains(" (grafted) mode and quoted"));
@@ -2390,12 +2363,10 @@ fn a_shallow_clones_oldest_commit_says_to_deepen() {
     let got = same(&repo, &["log", "--decorate", "--all"]);
     assert!(String::from_utf8_lossy(&got.stdout).contains(" (grafted, HEAD -> main, tag: cut)"));
     set_ref(&repo, "refs/heads/main", newest);
-    // The oldest commit is listed for a path it only holds, as native git lists it.
     let got = same(&repo, &["log", "--format=%H", "--", "keep"]);
     assert_eq!(got.stdout, format!("{newest}\n{oldest}\n").as_bytes());
     same(&repo, &["show", "main~1:keep"]);
 
-    // A root commit has no parent to fetch, even when `shallow` lists it.
     let root = bare("shallow-root.git");
     let only = tree(&root, &[file("f", b"f\n")], "");
     let only = commit(&root, &only, &[], "Root\n", "1700000000 +0000");
@@ -2451,7 +2422,6 @@ fn a_revision_past_the_end_of_a_shallow_clone_says_how_far_to_deepen() {
         assert!(error.contains(&format!("git -C edge.git fetch --deepen 1 origin {cut}")));
     }
 
-    // What is no revision or too far for `--deepen` keeps native git's words.
     for tail in [
         "~1x",
         "~1^{nope}",
@@ -2467,7 +2437,6 @@ fn a_revision_past_the_end_of_a_shallow_clone_says_how_far_to_deepen() {
         assert_eq!(format!("{}\n", message(&got)), theirs);
     }
 
-    // So does the first commit of a whole history, which `shallow` may list all the same.
     let (whole, commits) = moves();
     let root = bare("shallow-first.git");
     let only = tree(&root, &[file("f", b"f\n")], "");
@@ -2507,8 +2476,8 @@ fn hash_matches_native() {
     }
 }
 
-/// `diff --check` over each whitespace error and marker, alone and together, then over 300 random
-/// edits, where the lines that count as added depend on how the diff is taken.
+// `diff --check` over each whitespace error and marker, alone and together, then over 300 random
+// edits, where the lines that count as added depend on how the diff is taken.
 #[test]
 fn diff_check_matches_native() {
     let repo = &bare("check.git");
@@ -2650,7 +2619,7 @@ fn diff_check_matches_native() {
     assert!(got.stdout.len() > 5_000, "{}", got.stdout.len());
 }
 
-/// Three incompressible, binary 6 MiB files, all changed: a diff of them reads 36 MiB.
+// Three incompressible, binary 6 MiB files, all changed: a diff of them reads 36 MiB.
 fn heavy() -> &'static PathBuf {
     static REPO: OnceLock<PathBuf> = OnceLock::new();
     REPO.get_or_init(|| {
@@ -2724,7 +2693,6 @@ fn log_reports_a_damaged_pack_entry() -> std::io::Result<()> {
     repack(repo);
     let args = ["log", "--format=%s"];
     assert_eq!(same(repo, &args).stdout, b"packed\n");
-    // Keep the index, but leave room only for the pack header and trailer.
     for entry in std::fs::read_dir(repo.join("objects/pack"))? {
         let path = entry?.path();
         if path.extension().is_some_and(|ext| ext == "pack") {
@@ -2819,7 +2787,6 @@ fn a_patch_names_the_oversized_file_and_how_to_see_the_rest() {
 
 #[test]
 fn a_limit_met_while_finding_renames_names_no_renames() {
-    // Each file is over the object limit unread, and small in the pack.
     let repo = &bare("big-moves.git");
     let big = b"0123456789abcde\n".repeat(9 * 64 * 1024);
     let bigger = [&big[..], b"more\n"].concat();
@@ -2863,14 +2830,11 @@ fn a_limit_met_while_finding_renames_names_no_renames() {
             id,
         ],
     );
-    // Sizes far apart settle it before the big file is read.
     same(repo, &["diff", "--name-status", "main~2", "main~1"]);
 }
 
-/// The study's sweep: `diff c~1 c` for the last 500 first-parent, non-merge commits of main at
-/// 20cc387a, and `log v0.9.0..main`, on a full staged clone named by `GIT_PROVIDER_SWEEP_REPO`.
-/// The study's one exception, 8a5a41bb, is a 4,456,069-byte diff its 4 MiB output cap refused;
-/// under this provider's 8 MiB output cap it is byte-identical, so all 500 must match.
+// `GIT_PROVIDER_SWEEP_REPO` names a full clone of dekopon with its packs staged. One of the 500
+// diffs, 8a5a41bb, is 4,456,069 bytes, more than a 4 MiB output cap allows.
 #[test]
 #[ignore = "needs a staged dekopon clone in GIT_PROVIDER_SWEEP_REPO"]
 fn study_sweep() {

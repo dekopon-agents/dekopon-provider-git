@@ -38,7 +38,6 @@ pub(crate) struct Change {
     pub(crate) omitted: bool,
 }
 
-/// Where a renamed file was, and how alike the two are.
 pub(crate) struct Renamed {
     pub(crate) from: Vec<u8>,
     pub(crate) percent: u32,
@@ -57,16 +56,13 @@ pub(crate) struct Options {
     name_status: bool,
     numstat: bool,
     pub(crate) stat: bool,
-    /// Asked for by name. Without it the patch still prints when nothing else was asked for.
     pub(crate) patch: bool,
-    /// Look for whitespace errors and conflict markers, and print only those.
     check: bool,
     context: u32,
     full_index: bool,
 }
 
 impl Options {
-    /// What a bare `git diff` or `git show` prints: the patch.
     pub(crate) const fn new(renames: Renames) -> Self {
         Self {
             renames,
@@ -81,7 +77,6 @@ impl Options {
         }
     }
 
-    /// File lists shared by `diff` and `log`.
     pub(crate) fn take_summary(&mut self, arg: &str) -> bool {
         match arg {
             "--name-only" => self.name_only = true,
@@ -113,8 +108,8 @@ fn unbracketed(part: &str) -> Option<&str> {
     part.strip_prefix('[')?.strip_suffix(']')
 }
 
-/// Whether a path part reads as a glob. One wholly in brackets is a name, as web frameworks call
-/// their route folders: `[id]`, `[...slug]`, `[[...slug]]`.
+// One wholly in brackets is a name, as web frameworks call their route folders: `[id]`,
+// `[...slug]`, `[[...slug]]`.
 fn is_pattern(part: &str) -> bool {
     let name = unbracketed(part).map_or(part, |inner| unbracketed(inner).unwrap_or(inner));
     name.contains(['*', '?', '[', '\\'])
@@ -201,7 +196,6 @@ impl Pathspec {
         Ok(Self { items })
     }
 
-    /// No path arguments. An explicit `.` selects every path but still filters history.
     pub(crate) fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -226,7 +220,6 @@ impl Pathspec {
                 .any(|(item, dir_only)| Self::matches_file(path, item, *dir_only))
     }
 
-    /// Whether everything under the directory `path` is selected.
     pub(crate) fn whole(&self, path: &[u8]) -> bool {
         self.everything()
             || self
@@ -235,7 +228,6 @@ impl Pathspec {
                 .any(|(item, _)| path == item.as_slice() || Self::under(path, item))
     }
 
-    /// Whether anything under the directory `path` can be selected.
     pub(crate) fn dir(&self, path: &[u8]) -> bool {
         self.everything()
             || self.items.iter().any(|(item, _)| {
@@ -253,7 +245,6 @@ fn refuse(arg: &str, hint: &str) -> GitError {
 pub(crate) const STAT_HINT: &str =
     "; use --stat for native git's summary at 80 columns, or --numstat for exact per-file counts";
 
-/// Whether `arg` asks for `--stat` in a width or shape this provider doesn't print.
 pub(crate) fn is_stat_form(arg: &str) -> bool {
     arg.starts_with("--stat")
         || arg.starts_with("--dirstat")
@@ -268,9 +259,7 @@ enum Bases {
     Many,
 }
 
-/// `A...B`'s merge base, as git finds it: the common ancestors of A and B that are not
-/// ancestors of another common one. A shallow boundary has no parents, so a shallow repository
-/// can have none.
+// A shallow boundary has no parents, so a shallow repository can have no merge base.
 fn merge_base<P: Pool>(odb: &mut Odb<'_, P>, a: ObjectId, b: ObjectId) -> Result<Bases, GitError> {
     let mut cut = false;
     let ancestors = |odb: &mut Odb<'_, P>,
@@ -498,7 +487,6 @@ pub(crate) fn diff<P: Pool>(
     })
 }
 
-/// The files that differ between two trees, in tree order; `None` is the empty tree.
 pub(crate) fn changes<P: Pool>(
     odb: &mut Odb<'_, P>,
     old: Option<ObjectId>,
@@ -511,7 +499,6 @@ pub(crate) fn changes<P: Pool>(
     Ok(changes)
 }
 
-/// Keep omitted paths for name listings, but never compare their contents.
 pub(crate) fn review<P: Pool>(
     odb: &mut Odb<'_, P>,
     old: Option<ObjectId>,
@@ -545,7 +532,6 @@ pub(crate) fn review<P: Pool>(
     }
 }
 
-/// Whether two trees differ in what `pathspec` names; reading stops at the first difference.
 pub(crate) fn differs<P: Pool>(
     odb: &mut Odb<'_, P>,
     old: Option<ObjectId>,
@@ -862,12 +848,11 @@ fn needs_quote(name: &[u8]) -> bool {
         .any(|&byte| !(0x20..0x7f).contains(&byte) || byte == b'"' || byte == b'\\')
 }
 
-/// `name` as git's C-style quoting writes it in diff headers and porcelain status.
 pub(crate) fn quote(name: &[u8]) -> Vec<u8> {
     quote_two(b"", name)
 }
 
-/// As [`quote`], and in quotes too for a space, as `git status --short` writes it.
+// `git status --short` also quotes a name that has a space.
 pub(crate) fn quote_spaced(name: &[u8]) -> Vec<u8> {
     if name.contains(&b' ') && !needs_quote(name) {
         [b"\"", name, b"\""].concat()
@@ -890,8 +875,6 @@ fn quote_two(prefix: &[u8], name: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A rename as `--numstat` and `--stat` name it, `dir/{old => new}/file`: the directories the two paths
-/// share at either end are written once.
 fn both_names(from: &[u8], to: &[u8]) -> Vec<u8> {
     if needs_quote(from) || needs_quote(to) {
         return [&quote(from), &b" => "[..], &quote(to)].concat();
@@ -984,7 +967,6 @@ fn file_patch<P: Pool>(
         must_show = true;
     }
     if old_id == new_id {
-        // The same bytes: a mode change or a pure rename, with nothing to read.
         return if must_show { out.put(&header) } else { Ok(()) };
     }
     let old_short = odb.abbrev(&old_id, abbrev)?;
