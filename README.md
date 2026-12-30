@@ -72,9 +72,11 @@ to make room. A checkout of very many files can also run into the broker's limit
 
 - **Everybody who may use the agent in the conversation can read a clone**, whoever's login fetched it.
 - **What a repository says can steer the agent**: its files, and its commit messages.
-- **Nothing locks the workspace.** If another writer changes a file a checkout would replace, the broker
-  refuses the whole checkout, even after git prints `Updated`. Two clones or worktrees can collide after
-  printing `Checked out`. Check the call's result and the conflicting path before trying again.
+- **Nothing locks the workspace.** `git checkout [REV] -- PATH` can erase edits saved before checkout
+  opens each tracked file, even while the command is running. If another writer changes a file after
+  checkout opens it for replacement, the broker refuses the whole checkout, even after git prints
+  `Updated`. Two clones or worktrees can collide after printing `Checked out`. Check the call's result
+  and the conflicting path before trying again.
 - **A checkout changes files one after another**, so somebody reading meanwhile can see a mix. A broker that
   dies in the middle can leave it so, with `HEAD` already on the new revision. `git status` shows which
   files still have the old contents.
@@ -88,8 +90,8 @@ to make room. A checkout of very many files can also run into the broker's limit
 ## Working on it
 
 CI runs neither `tests/verify_fetch_example.py` nor `tests/verify_broker.py`, which try the plugin in a real
-broker. Run both when you change `git.fetch` or the example. The second takes only the broker version it
-names at its top: put that one's path in `DEKOPON_BROKERD`. The component comes from `build.sh` in
+broker. The second takes only the broker version it names at its top. Set `DEKOPON_BROKERD` to that
+binary's path. The component comes from `build.sh` in
 [provider-workflows](https://github.com/dekopon-agents/provider-workflows).
 
 ## Licence
