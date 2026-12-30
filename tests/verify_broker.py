@@ -1127,7 +1127,7 @@ def verify_github(scratch):
         temporary.cleanup()
 
 
-def check(broker, repo, at, argv, label=None, stdin=None):
+def check(broker, repo, at, argv, label=None, stdin=None, *, success_line=None):
     """Runs `git -C at argv` through the broker and asserts native git's stdout and status."""
     expected, expected_status = native(repo, argv)
     stdout, response, elapsed = broker.run(["-C", at, *argv], stdin)
@@ -1136,6 +1136,8 @@ def check(broker, repo, at, argv, label=None, stdin=None):
     assert outcome["capability"] == "git.read", response
     assert (stdout, status_of(result)) == (expected, expected_status), (
         label or argv, len(stdout), len(expected), status_of(result), expected_status, response)
+    if success_line is not None:
+        assert expected_status == 0 and success_line in stdout.splitlines(), (argv, stdout, response)
     return elapsed, result
 
 
@@ -1187,8 +1189,6 @@ def main():
                 ["log", "--oneline", "-n", "3", HEAD],
                 ["log", "--oneline", "--decorate", "--all", "--date=short", "-n", "3"],
                 ["diff", "--stat", BASE, HEAD],
-                ["show", "--stat", HEAD],
-                ["show", "-s", HEAD],
             ]:
                 check(broker, source, at, argv)
             stdout, response, _ = broker.run(["-C", at, "diff", "--stat=40", BASE, HEAD])
@@ -1201,6 +1201,8 @@ def main():
             assert stdout == b"ce013625030ba8dba906f756967f9e9ca394464a\n", (stdout, response)
             print("pr976 fixture: byte-identical to native git through the broker")
             if STAGE:
+                check(broker, source, at, ["show", "--stat", HEAD])
+                check(broker, source, at, ["show", "-s", HEAD])
                 warm_diffs = []
                 for _ in range(5):
                     warm_diffs.append(check(broker, source, at, ["diff", *STUDY, BASE, HEAD])[0])
@@ -1235,6 +1237,9 @@ def main():
         try:
             check(broker, heavy, "repos/heavy.git", ["diff", "main~1", "main"])
             check(broker, heavy, "repos/heavy.git", ["diff", "main~1", "main", "--", "small.txt"])
+            check(broker, heavy, "repos/heavy.git", ["show", "--stat", "HEAD"], success_line=b" small.txt |   1 +")
+            print("show --stat HEAD: small.txt gained one line, byte-identical to native git")
+            check(broker, heavy, "repos/heavy.git", ["show", "-s", "HEAD"])
             stdout, response, _ = broker.run(["hash-object", "--stdin"], stdin=b"")
             assert stdout == b"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\n", response
         finally:
