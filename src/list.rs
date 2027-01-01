@@ -27,7 +27,7 @@ pub(crate) fn files<P: Pool>(
 ) -> Result<(), GitError> {
     let paths = match args {
         [] => Pathspec::default(),
-        [dash, rest @ ..] if dash == "--" => Pathspec::parse("ls-files", rest)?,
+        [dash, rest @ ..] if dash == "--" => Pathspec::literal("ls-files", rest)?,
         [arg, ..] => return Err(refuse("ls-files", arg, "; use git ls-files [-- PATH...]")),
     };
     for (path, entry) in &index::load(gitdir)? {
@@ -53,7 +53,7 @@ pub(crate) fn tree<P: Pool>(
             "-r" => recursive = true,
             "--name-only" => names_only = true,
             "--" => {
-                paths = Pathspec::parse("ls-tree", &args[at + 1..])?;
+                paths = Pathspec::literal("ls-tree", &args[at + 1..])?;
                 break;
             }
             rev if !rev.starts_with('-') && revision.is_none() => revision = Some(rev),

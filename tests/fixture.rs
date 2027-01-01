@@ -322,6 +322,39 @@ fn ls_files_tracks_each_index_independently_of_head_and_disk() -> std::io::Resul
 }
 
 #[test]
+fn listings_match_literal_names_without_expanding_patterns() {
+    let repo = bare("list-literal.git");
+    let root = tree(
+        &repo,
+        &[
+            file("pages/[id].tsx", b"route"),
+            file("pages/i.tsx", b"i"),
+            file("pages/d.tsx", b"d"),
+            file("pages/[id]-old/a", b"old"),
+            file("pages/i-old/a", b"other"),
+        ],
+        "",
+    );
+    let head = commit(&repo, &root, &[], "routes\n", "1700000000 +0000");
+    set_ref(&repo, "refs/heads/main", &head);
+    piped(&repo, &["read-tree", "HEAD"], b"", &[]);
+
+    for path in ["pages/[id].tsx", "pages/[id]-old/", "pages/*.tsx"] {
+        for args in [
+            &["ls-tree", "HEAD", "--", path][..],
+            &["ls-files", "--", path],
+            &["ls-tree", "-r", "--name-only", "HEAD", "--", path],
+        ] {
+            let expected = native(&repo, &[&["--literal-pathspecs"], args].concat());
+            assert_eq!(expected.status, 0, "{}", expected.stderr);
+            let got = run(&repo, args);
+            assert_eq!(status(&got), 0, "{args:?}: {}", message(&got));
+            assert_eq!(got.stdout, expected.stdout, "{args:?}");
+        }
+    }
+}
+
+#[test]
 fn ls_tree_lists_bare_revisions_without_blobs() {
     let origin = bare("list-tree.git");
     let base = tree(&origin, &[file("src/old", b"old")], "");

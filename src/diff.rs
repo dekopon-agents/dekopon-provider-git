@@ -120,20 +120,31 @@ pub(crate) struct Pathspec {
     items: Vec<(Vec<u8>, bool)>,
 }
 
+enum Patterns<'a> {
+    Refuse,
+    Literal,
+    RequireMatch(&'a Entries),
+}
+
 impl Pathspec {
     pub(crate) fn parse(command: &str, args: &[String]) -> Result<Self, GitError> {
-        Self::parse_paths(command, args, None)
+        Self::parse_paths(command, args, Patterns::Refuse)
+    }
+
+    pub(crate) fn literal(command: &str, args: &[String]) -> Result<Self, GitError> {
+        Self::parse_paths(command, args, Patterns::Literal)
     }
 
     pub(crate) fn checkout(args: &[String], target: &Entries) -> Result<Self, GitError> {
-        Self::parse_paths("checkout", args, Some(target))
+        Self::parse_paths("checkout", args, Patterns::RequireMatch(target))
     }
 
     fn parse_paths(
         command: &str,
         args: &[String],
-        target: Option<&Entries>,
+        patterns: Patterns<'_>,
     ) -> Result<Self, GitError> {
+        let pattern_part = |part: &str| !matches!(patterns, Patterns::Literal) && is_pattern(part);
         let mut items = Vec::with_capacity(args.len());
         let mut missed = Vec::new();
         for arg in args {
@@ -147,7 +158,7 @@ impl Pathspec {
                     "error: git {command}: pathspec magic '{arg}' is not supported by this provider; name files and directories relative to the repository root"
                 )));
             }
-            let pattern = arg.split('/').any(is_pattern);
+            let pattern = arg.split('/').any(pattern_part);
             let invalid = || {
                 if pattern {
                     GitError::unsupported(format!(
@@ -157,7 +168,7 @@ impl Pathspec {
                     GitError::fatal(format!("{arg}: '{arg}' is outside repository"))
                 }
             };
-            if arg.starts_with('/') || (pattern && target.is_none()) {
+            if arg.starts_with('/') || (pattern && matches!(patterns, Patterns::Refuse)) {
                 return Err(invalid());
             }
             let mut parts: Vec<&str> = Vec::new();
@@ -166,7 +177,7 @@ impl Pathspec {
                     "" | "." => {}
                     ".." => {
                         // Never let an unverified pattern like `*/..` turn into a restore of `.`.
-                        if parts.pop().is_none_or(is_pattern) {
+                        if parts.pop().is_none_or(pattern_part) {
                             return Err(invalid());
                         }
                     }
@@ -176,7 +187,7 @@ impl Pathspec {
             let dir_only = !parts.is_empty()
                 && (arg.ends_with('/') || arg.ends_with("/.") || arg.ends_with("/.."));
             let item = parts.join("/").into_bytes();
-            if let Some(target) = target
+            if let Patterns::RequireMatch(target) = patterns
                 && !target
                     .keys()
                     .any(|path| Self::matches_file(path, &item, dir_only))
