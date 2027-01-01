@@ -12,6 +12,8 @@ pub enum ReadCommand {
     Show,
     Diff,
     Status,
+    LsFiles,
+    LsTree,
 }
 
 impl ReadCommand {
@@ -22,6 +24,8 @@ impl ReadCommand {
             "show" => Self::Show,
             "diff" => Self::Diff,
             "status" => Self::Status,
+            "ls-files" => Self::LsFiles,
+            "ls-tree" => Self::LsTree,
             _ => return None,
         })
     }
@@ -31,7 +35,7 @@ impl ReadCommand {
             Self::RevParse => "",
             Self::Log => "; walk fewer commits, with -n N or a range as BASE..HEAD",
             Self::Show => "; for part of a commit, use git show COMMIT -- PATH",
-            Self::Diff => "; narrow it, for example with -- PATH",
+            Self::Diff | Self::LsFiles | Self::LsTree => "; narrow it, for example with -- PATH",
             Self::Status => "; for part of a checkout, use git status -- PATH",
         }
     }
@@ -40,7 +44,7 @@ impl ReadCommand {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 #[schemars(
-    description = "Run one read-only git command (rev-parse, log, show, diff or status) on a repository in the conversation's workspace. Nothing is written."
+    description = "Run one read-only git command (rev-parse, log, show, diff, status, ls-files or ls-tree) on a repository in the conversation's workspace. Nothing is written."
 )]
 pub struct ReadInput {
     /// The repository's or working tree's directory, as `git -C` takes it; the workspace root when absent. A leading `/` is the workspace root, so `/repo` is `repo`. No `..`.

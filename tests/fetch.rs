@@ -2597,6 +2597,33 @@ fn component_read(pool: &Dir, input: serde_json::Value) -> (Vec<u8>, String, u8)
 }
 
 #[test]
+fn the_component_lists_filtered_paths_with_read_only_storage() {
+    let fx = fixture();
+    let root = fx.dir("pool");
+    succeeded(&run(
+        &Dir::new(&root),
+        &fx,
+        None,
+        FetchCommand::Clone,
+        &[FILTER, "acme/app", "app"],
+    ));
+    assert!(!root.join("app/data/big.txt").exists());
+    for (command, args) in [
+        ("ls-files", &["--", "data/big.txt"][..]),
+        (
+            "ls-tree",
+            &["-r", "--name-only", "HEAD", "--", "data/big.txt"],
+        ),
+    ] {
+        let input = serde_json::json!({"repository": "app", "command": command, "args": args});
+        assert_eq!(
+            component_read(&Dir::new(&root), input),
+            (b"data/big.txt\n".to_vec(), String::new(), 0)
+        );
+    }
+}
+
+#[test]
 fn the_component_writes_the_line_to_stderr_and_succeeds() {
     let fx = fixture();
     let root = fx.dir("pool");

@@ -260,6 +260,200 @@ fn rev_parse_matches_native() {
 }
 
 #[test]
+fn ls_files_tracks_each_index_independently_of_head_and_disk() -> std::io::Result<()> {
+    let root = tmp().join("fixture/list-index");
+    if root.exists() {
+        std::fs::remove_dir_all(&root)?;
+    }
+    std::fs::create_dir_all(&root)?;
+    piped(&root, &["init", "-q", "-b", "main", "repo"], b"", &[]);
+    let repo = root.join("repo");
+    let linked = root.join("linked");
+    let base = tree(&repo, &[file("dir/keep", b"a"), file("removed", b"b")], "");
+    let head = commit(&repo, &base, &[], "base\n", "1700000000 +0000");
+    piped(&repo, &["reset", "--hard", &head], b"", &[]);
+    piped(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--relative-paths",
+            "--detach",
+            "../linked",
+        ],
+        b"",
+        &[],
+    );
+    for (at, path) in [(&repo, "dir/staged"), (&linked, "other")] {
+        write(&at.join(path), b"new");
+        piped(at, &["add", path], b"", &[]);
+    }
+    std::fs::remove_file(repo.join("removed"))?;
+    write(&repo.join("untracked"), b"local");
+    assert_eq!(
+        same(&repo, &["ls-files"]).stdout,
+        b"dir/keep\ndir/staged\nremoved\n"
+    );
+    assert_eq!(
+        same(&linked, &["ls-files"]).stdout,
+        b"dir/keep\nother\nremoved\n"
+    );
+    assert_eq!(
+        same(&repo, &["ls-tree", "-r", "--name-only", "HEAD"]).stdout,
+        b"dir/keep\nremoved\n"
+    );
+    let link = format!("160000,{head},module");
+    piped(
+        &repo,
+        &["update-index", "--add", "--cacheinfo", &link],
+        b"",
+        &[],
+    );
+    same(&repo, &["ls-files", "--", "module/"]);
+    for args in [&["ls-files", "--"][..], &["ls-tree", "HEAD", "--"]] {
+        for path in ["dir/keep", "dir/", "dir", "removed", "dir/staged"] {
+            same(&repo, &[args, &[path]].concat());
+        }
+        let none = same(&repo, &[args, &["absent"]].concat());
+        assert!(none.stdout.is_empty() && none.error.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn listings_match_literal_names_without_expanding_patterns() {
+    let repo = bare("list-literal.git");
+    let root = tree(
+        &repo,
+        &[
+            file("pages/[id].tsx", b"route"),
+            file("pages/i.tsx", b"i"),
+            file("pages/d.tsx", b"d"),
+            file("pages/[id]-old/a", b"old"),
+            file("pages/i-old/a", b"other"),
+        ],
+        "",
+    );
+    let head = commit(&repo, &root, &[], "routes\n", "1700000000 +0000");
+    set_ref(&repo, "refs/heads/main", &head);
+    piped(&repo, &["read-tree", "HEAD"], b"", &[]);
+
+    for path in ["pages/[id].tsx", "pages/[id]-old/", "pages/*.tsx"] {
+        for args in [
+            &["ls-tree", "HEAD", "--", path][..],
+            &["ls-files", "--", path],
+            &["ls-tree", "-r", "--name-only", "HEAD", "--", path],
+        ] {
+            let expected = native(&repo, &[&["--literal-pathspecs"], args].concat());
+            assert_eq!(expected.status, 0, "{}", expected.stderr);
+            let got = run(&repo, args);
+            assert_eq!(status(&got), 0, "{args:?}: {}", message(&got));
+            assert_eq!(got.stdout, expected.stdout, "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn ls_tree_lists_bare_revisions_without_blobs() {
+    let origin = bare("list-tree.git");
+    let base = tree(&origin, &[file("src/old", b"old")], "");
+    let first = commit(&origin, &base, &[], "first\n", "1700000000 +0000");
+    let root = tree(
+        &origin,
+        &[
+            file("src/a/file", b"missing"),
+            file("src/a.txt", b"one"),
+            entry("src/run", "100755", b"two"),
+            entry("link", "120000", b"src/run"),
+            entry("module", "160000", first.as_bytes()),
+            file("tab\té", b"three"),
+            file("-r", b"four"),
+        ],
+        "",
+    );
+    let head = commit(&origin, &root, &[&first], "second\n", "1700000001 +0000");
+    set_ref(&origin, "refs/heads/main", &head);
+    piped(
+        &origin,
+        &["config", "uploadpack.allowFilter", "true"],
+        b"",
+        &[],
+    );
+    let url = format!("file://{}", origin.display());
+    piped(
+        &origin,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            "--filter=blob:none",
+            &url,
+            "filtered",
+        ],
+        b"",
+        &[],
+    );
+    let repo = origin.join("filtered");
+    let blob = piped(&origin, &["rev-parse", "HEAD:src/a/file"], b"", &[]);
+    assert_eq!(
+        native(&repo, &["--no-lazy-fetch", "cat-file", "-e", &blob]).status,
+        1
+    );
+    for rev in ["HEAD", "HEAD~1"] {
+        for flags in [&[][..], &["-r"], &["--name-only"], &["-r", "--name-only"]] {
+            let args = [&["ls-tree"], flags, &[rev]].concat();
+            same(&repo, &args);
+            for paths in [
+                &["src"][..],
+                &["src/"],
+                &["src/a/file"],
+                &["src/a/", "-r"],
+                &["src/a", "link"],
+                &["module/"],
+            ] {
+                same(&repo, &[&args[..], &["--"], paths].concat());
+            }
+        }
+    }
+    let names = same(
+        &repo,
+        &["ls-tree", "-r", "--name-only", "HEAD", "--", "src/a/"],
+    );
+    assert_eq!(names.stdout, b"src/a/file\n");
+    assert!(same(&repo, &["ls-files"]).stdout.is_empty());
+}
+
+#[test]
+fn listings_over_the_output_limit_suggest_a_path_and_write_nothing() {
+    let repo = bare("list-limit.git");
+    let blob = piped(&repo, &["hash-object", "-w", "--stdin"], b"", &[]);
+    let long = "é".repeat(100);
+    let mut entries = String::new();
+    for n in 0..11_000 {
+        entries.push_str(&format!("100644 blob {blob}\t{n:05}-{long}\0"));
+    }
+    let tree = piped(&repo, &["mktree", "-z"], entries.as_bytes(), &[]);
+    piped(&repo, &["read-tree", &tree], b"", &[]);
+    for args in [&["ls-files"][..], &["ls-tree", "--name-only", &tree]] {
+        let got = refused(&repo, args, 128, "8 MiB");
+        assert!(message(&got).contains("-- PATH"));
+        same(&repo, &[args, &["--", &format!("00000-{long}")]].concat());
+    }
+}
+
+#[test]
+fn listing_refusals_name_the_argument_or_missing_revision() {
+    let repo = bare("list-errors.git");
+    refused(&repo, &["ls-files", "-s"], 129, "-s");
+    refused(&repo, &["ls-tree", "-l", "HEAD"], 129, "-l");
+    refused(&repo, &["ls-tree"], 129, "REV");
+    refused(&repo, &["ls-tree", "unknown"], 128, "unknown");
+    write(&repo.join("index"), b"broken");
+    refused(&repo, &["ls-files"], 128, "index file corrupt");
+}
+
+#[test]
 fn rev_parse_describes_the_checkout_as_native() {
     let (origin, _) = moves();
     let root = tmp().join("fixture/queries");
@@ -1304,7 +1498,10 @@ fn a_missing_subtree_fails_only_walks_that_need_it() -> std::io::Result<()> {
     assert_eq!(status(&log), 0, "{}", message(&log));
     assert_eq!(log.stdout, b"second\n");
 
+    same(repo, &["ls-tree", "HEAD"]);
+    same(repo, &["ls-tree", "-r", "HEAD", "--", "a"]);
     let missing = format!("unable to read tree ({subtree})");
+    refused(repo, &["ls-tree", "-r", "HEAD", "--", "z"], 128, &missing);
     refused(repo, &["diff", "HEAD~1", "HEAD"], 128, &missing);
     refused(repo, &["diff", "HEAD", "HEAD~1", "--", "z"], 128, &missing);
     refused(repo, &["log", "--", "z"], 128, &missing);
@@ -2764,6 +2961,13 @@ fn a_patch_names_the_oversized_file_and_how_to_see_the_rest() {
         }
     }
     let base = format!("{last}^1");
+    same(repo, &["ls-tree", "-r", "HEAD"]);
+    refused(
+        repo,
+        &["ls-tree", "HEAD:dir/huge"],
+        128,
+        "not a tree object",
+    );
     assert_eq!(
         same(repo, &["diff", "--name-only", &base, &last]).stdout,
         b"dir/huge\nsmall\n"

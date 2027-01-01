@@ -88,6 +88,12 @@ pub(crate) fn write(entries: &Entries) -> Result<Vec<u8>, GitError> {
     Ok(out)
 }
 
+pub(crate) fn load<P: Pool>(gitdir: &Io<'_, P>) -> Result<Entries, GitError> {
+    gitdir
+        .read_file("index")?
+        .map_or_else(|| Ok(Entries::new()), |bytes| read(&bytes))
+}
+
 fn corrupt() -> GitError {
     GitError::fatal("index file corrupt")
 }

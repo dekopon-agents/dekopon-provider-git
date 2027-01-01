@@ -5,6 +5,9 @@ its conversation keeps. It can clone and fetch from GitHub or a git server you c
 revision, and read history, diffs and status. It can't commit or push, and it never sees your token:
 Dekopon's broker adds it to each request on the way out.
 
+Use `git ls-files` for this checkout's index or `git ls-tree -r --name-only HEAD` for committed paths,
+even in a bare clone.
+
 `git --help` lists the commands. This isn't git itself, and what it leaves out it refuses by name.
 
 ## Try it
