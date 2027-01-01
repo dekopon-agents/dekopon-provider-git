@@ -18,7 +18,7 @@ use crate::run::{Out, SHORTHAND};
 use crate::stat::{self, Row, Size};
 
 pub(crate) const MODE_TYPE: u32 = 0o170_000;
-const MODE_TREE: u32 = 0o040_000;
+pub(crate) const MODE_TREE: u32 = 0o040_000;
 pub(crate) const MODE_REGULAR: u32 = 0o100_000;
 const MODE_GITLINK: u32 = 0o160_000;
 const FUNCNAME_CAP: usize = 80;
@@ -226,6 +226,12 @@ impl Pathspec {
                 .items
                 .iter()
                 .any(|(item, _)| path == item.as_slice() || Self::under(path, item))
+    }
+
+    pub(crate) fn selects_children(&self, dir: &[u8]) -> bool {
+        self.items
+            .iter()
+            .any(|(item, dir_only)| (*dir_only && item == dir) || Self::under(item, dir))
     }
 
     pub(crate) fn dir(&self, path: &[u8]) -> bool {

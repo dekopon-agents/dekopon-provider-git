@@ -76,12 +76,45 @@ fn the_manifest_names_two_read_only_capabilities_and_a_write_one_with_closed_inp
     assert_eq!(read["required"], json!(["command"]));
     assert_eq!(
         read["properties"]["command"]["enum"],
-        json!(["rev-parse", "log", "show", "diff", "status"])
+        json!([
+            "rev-parse",
+            "log",
+            "show",
+            "diff",
+            "status",
+            "ls-files",
+            "ls-tree"
+        ])
     );
     assert_eq!(read["properties"]["args"]["maxItems"], 256);
     let hash = &manifest.capabilities[1].input_schema;
     assert!(hash.get("required").is_none());
     assert!(hash.get("properties").is_none());
+}
+
+#[test]
+fn listing_paths_proposes_only_git_read() {
+    for (command, args) in [
+        ("ls-files", &["--", "src/", "-r"][..]),
+        ("ls-tree", &["-r", "--name-only", "HEAD", "--", "src/"]),
+    ] {
+        let argv = [&["-C", "repo", command], args].concat();
+        let argv = argv.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let dekopon_provider_sdk::CommandRunOutcome::Proposed {
+            capability,
+            input,
+            secret_use,
+        } = provider::command::<GitProvider>(&argv, false)
+        else {
+            panic!("expected git.read for {argv:?}");
+        };
+        assert_eq!(capability.as_str(), "git.read");
+        assert!(secret_use.is_none());
+        assert_eq!(
+            input,
+            json!({"repository":"repo", "command":command, "args":args})
+        );
+    }
 }
 
 #[test]

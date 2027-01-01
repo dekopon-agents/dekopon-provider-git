@@ -116,6 +116,8 @@ fn a_leading_slash_names_the_workspace_root_for_every_command() {
             ("show", "git.read"),
             ("diff", "git.read"),
             ("status", "git.read"),
+            ("ls-files", "git.read"),
+            ("ls-tree", "git.read"),
             ("clone", "git.fetch"),
             ("fetch", "git.fetch"),
             ("checkout", "git.fetch"),
@@ -232,6 +234,10 @@ fn hash_object_stdin_is_its_own_capability() {
 
 #[test]
 fn other_git_commands_are_refused_by_name() {
+    let supported = usage(&["push"]);
+    for name in ["ls-files", "ls-tree"] {
+        assert!(supported.contains(name), "{supported}");
+    }
     for command in ["push", "commit", "add", "blame", "pull", "switch"] {
         assert!(
             usage(&[command]).contains(&format!("'{command}'")),
@@ -247,6 +253,8 @@ fn other_git_commands_are_refused_by_name() {
         &["clone", "--help"],
         &["checkout", "--help"],
         &["log", "-h"],
+        &["ls-files", "-h"],
+        &["ls-tree", "--help"],
     ] {
         let CommandRunOutcome::Rendered { status, stdout, .. } = propose(words, false) else {
             panic!("{words:?} prints the help page");
@@ -263,6 +271,8 @@ fn other_git_commands_are_refused_by_name() {
             "diff --stat BASE HEAD and show --stat COMMIT",
             "show -s",
             "status [--short] [-- PATH...]",
+            "git ls-files",
+            "git ls-tree -r --name-only HEAD",
             "diff --check BASE HEAD",
             "It doesn't read .gitignore",
             "A leading / is the workspace root",

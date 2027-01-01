@@ -85,9 +85,7 @@ pub(crate) fn status<P: Pool>(
         }
     }
     let pathspec = Pathspec::parse("status", &paths)?;
-    let tracked = root
-        .read_file(&join(gitdir, "index"))?
-        .map_or_else(|| Ok(Entries::new()), |bytes| index::read(&bytes))?;
+    let tracked = index::load(&root.at(gitdir))?;
     let head = match odb.revision("HEAD")? {
         Ok(id) => Some(
             odb.peel(id, Kind::Tree)?
